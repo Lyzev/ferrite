@@ -87,6 +87,11 @@ pub enum Detail {
     },
 }
 
+/// Memoized track-list snapshot: (source ptr, len, version, rows).
+type TrackSnap = Option<(usize, usize, u64, std::rc::Rc<[TrackRow]>)>;
+/// Memoized filtered Liked snapshot: (query, version, source ptr, len, rows).
+type LikedFilterSnap = Option<(String, u64, usize, usize, std::rc::Rc<[TrackRow]>)>;
+
 pub struct State {
     pub page: Page,
     pub display_name: Option<String>,
@@ -111,6 +116,11 @@ pub struct State {
     pub home_top_tracks: Vec<TrackRow>,
     pub home_top_artists: Vec<ArtistSummary>,
     pub liked: Vec<TrackRow>,
+    /// Memoized track-list snapshots for virtual-row rendering, keyed by
+    /// (source ptr, len, version). Without these every view rebuild cloned
+    /// every row (and its strings) just to hand closures an owned snapshot.
+    pub track_snap: std::cell::RefCell<TrackSnap>,
+    pub liked_filter_snap: std::cell::RefCell<LikedFilterSnap>,
     pub liked_total: u32,
     pub albums: Vec<AlbumSummary>,
     pub albums_total: u32,
@@ -243,6 +253,8 @@ impl State {
             home_top_tracks: Vec::new(),
             home_top_artists: Vec::new(),
             liked: Vec::new(),
+            track_snap: std::cell::RefCell::new(None),
+            liked_filter_snap: std::cell::RefCell::new(None),
             liked_total: 0,
             albums: Vec::new(),
             albums_total: 0,
@@ -358,6 +370,47 @@ impl State {
 
     pub fn handle(&self) -> Option<AppHandle<State>> {
         self.handle.clone()
+    }
+
+    /// Rows snapshot for virtual-row rendering: cloned once per
+    /// (source, version) change, refcount-cloned thereafter.
+    pub fn track_snapshot(&self, tracks: &[TrackRow]) -> std::rc::Rc<[TrackRow]> {
+        let key = (tracks.as_ptr() as usize, tracks.len(), self.version);
+        if let Some((p, l, v, data)) = &*self.track_snap.borrow()
+            && (*p, *l, *v) == key
+        {
+            return data.clone();
+        }
+        let data: std::rc::Rc<[TrackRow]> = std::rc::Rc::from(tracks);
+        *self.track_snap.borrow_mut() = Some((key.0, key.1, key.2, data.clone()));
+        data
+    }
+
+    /// Filtered Liked Songs snapshot, memoized by (query, version, source).
+    pub fn liked_filtered_snapshot(&self, query: &str) -> std::rc::Rc<[TrackRow]> {
+        let key = (
+            query.to_string(),
+            self.version,
+            self.liked.as_ptr() as usize,
+            self.liked.len(),
+        );
+        if let Some((q, v, p, l, data)) = &*self.liked_filter_snap.borrow()
+            && q == &key.0
+            && *v == key.1
+            && *p == key.2
+            && *l == key.3
+        {
+            return data.clone();
+        }
+        let owned: Vec<TrackRow> = self
+            .liked
+            .iter()
+            .filter(|t| crate::model::track_matches_query(t, query))
+            .cloned()
+            .collect();
+        let data: std::rc::Rc<[TrackRow]> = std::rc::Rc::from(owned);
+        *self.liked_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
+        data
     }
 
     pub fn liked_context_uri(&self) -> String {

@@ -221,7 +221,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     .child(tracklist::tracklist(
                         s,
                         ListKind::DetailTracks,
-                        tracks,
+                        &s.track_snapshot(tracks),
                         &ctx,
                         t,
                         true,
@@ -269,7 +269,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     .child(tracklist::tracklist(
                         s,
                         ListKind::DetailTracks,
-                        tracks,
+                        &s.track_snapshot(tracks),
                         &ctx,
                         t,
                         false,

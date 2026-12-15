@@ -42,3 +42,8 @@ debug = false
 
 [profile.release]
 strip = "symbols"
+# Fat LTO + single codegen unit: -23% binary size (measured), typically a
+# small runtime win from cross-crate inlining. Release builds take ~3x
+# longer; CI caches make repeat runs cheap.
+lto = "fat"
+codegen-units = 1

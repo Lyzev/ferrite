@@ -126,13 +126,15 @@ impl State {
                         if offset == 0 {
                             s.liked_unlisted_likes.clear();
                         }
+                        let mut seen: std::collections::HashSet<String> =
+                            s.liked.iter().map(|x| x.uri.clone()).collect();
                         for t in tracks {
                             // Post-completion window: a successful unlike leaves
                             // like_state=false -- a stale fetch landing after the
                             // tombstone cleared must still not resurrect the row.
                             if s.liked_removals.contains(&t.uri)
                                 || s.like_state.get(&t.uri) == Some(&false)
-                                || s.liked.iter().any(|x| x.uri == t.uri)
+                                || seen.contains(&t.uri)
                             {
                                 continue;
                             }
@@ -140,11 +142,12 @@ impl State {
                                 s.like_state.insert(t.uri.clone(), true);
                             }
                             s.liked_unlisted_likes.remove(&t.uri);
+                            seen.insert(t.uri.clone());
                             s.liked.push(t);
                         }
                         recompute_liked_total(s);
                         s.version += 1;
-                        save_cache("liked", s.liked_total, &s.liked.clone(), s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+                        save_cache("liked", s.liked_total, &s.liked, s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
                         if s.liked_load_all && s.liked_server_offset < total {
                             let next = s.liked_server_offset;
                             s.fetch_liked(next);
@@ -203,7 +206,7 @@ impl State {
                         }
                         s.playlists.extend(page.items);
                         s.version += 1;
-                        save_cache("playlists", page.total, &s.playlists.clone(), 0, &[]);
+                        save_cache("playlists", page.total, &s.playlists, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -247,7 +250,7 @@ impl State {
                         }
                         s.albums.extend(albums);
                         s.version += 1;
-                        save_cache("albums", total, &s.albums.clone(), 0, &[]);
+                        save_cache("albums", total, &s.albums, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -291,7 +294,7 @@ impl State {
                         }
                         s.artists.extend(artists);
                         s.version += 1;
-                        save_cache("artists", total, &s.artists.clone(), 0, &[]);
+                        save_cache("artists", total, &s.artists, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -394,9 +397,8 @@ impl State {
             {
                 self.focused_row = None;
             }
-            let snapshot = self.liked.clone();
             let total = self.liked_total;
-            save_cache("liked", total, &snapshot, self.liked_server_offset, &self.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+            save_cache("liked", total, &self.liked, self.liked_server_offset, &self.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
         }
         self.like_state.insert(uri.clone(), !was);
         self.version += 1;
@@ -456,9 +458,8 @@ impl State {
                 }
                 recompute_liked_total(s);
                 if rolled_back || result.is_ok() {
-                    let snapshot = s.liked.clone();
                     let total = s.liked_total;
-                    save_cache("liked", total, &snapshot, s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+                    save_cache("liked", total, &s.liked, s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
                 }
                 // Resume LAST (after rollback): drain a blocked fetch intent,
                 // else continue load-all at the reconciled offset.

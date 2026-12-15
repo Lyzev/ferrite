@@ -402,11 +402,7 @@ impl State {
             let filtered: Vec<&TrackRow> = self
                 .liked
                 .iter()
-                .filter(|track| {
-                    track.title.to_lowercase().contains(&query)
-                        || track.artist.to_lowercase().contains(&query)
-                        || track.album_title.to_lowercase().contains(&query)
-                })
+                .filter(|track| crate::model::track_matches_query(track, &query))
                 .collect();
             let end = range.end.min(filtered.len());
             let start = range.start.min(end);
