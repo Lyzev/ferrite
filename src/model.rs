@@ -174,6 +174,45 @@ pub fn track_matches_query(track: &TrackRow, needle_lower: &str) -> bool {
         || contains_ci(&track.album_title, needle_lower)
 }
 
+/// Lowercased search blob for the Liked filter: per row, ASCII-lowercased
+/// title/artist/album bytes joined by `'\n'`, plus the byte offset where
+/// each row starts. Non-ASCII bytes pass through unchanged (the blob path
+/// is only used for ASCII needles without `'\n'`, preserving `contains_ci`
+/// semantics on every field it can match).
+pub fn build_liked_blob(rows: &[TrackRow]) -> (String, Vec<u32>) {
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(rows.len());
+    for row in rows {
+        offsets.push(blob.len() as u32);
+        for field in [&row.title, &row.artist, &row.album_title] {
+            blob.extend(field.bytes().map(|b| b.to_ascii_lowercase()));
+            blob.push(b'\n');
+        }
+    }
+    (String::from_utf8(blob).unwrap_or_default(), offsets)
+}
+
+/// Row indices whose blob segment contains the needle, via one `find` loop
+/// that skips to the next row after each hit (one report per row). Needle
+/// must be ASCII and contain no `'\n'` (callers fall back otherwise).
+pub fn blob_match_indices(blob: &str, offsets: &[u32], needle_lower: &str) -> Vec<u32> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < blob.len() {
+        let Some(found) = blob[pos..].find(needle_lower) else {
+            break;
+        };
+        let start = pos + found;
+        let row = offsets.partition_point(|&o| (o as usize) <= start) - 1;
+        out.push(row as u32);
+        pos = (row + 1)
+            .lt(&offsets.len())
+            .then(|| offsets[row + 1] as usize)
+            .unwrap_or(blob.len());
+    }
+    out
+}
+
 pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<TrackRow> {
     if raw.id.is_empty() {
         return None; // local/unavailable item with no id — nothing to play or key by
@@ -491,22 +530,45 @@ mod tests {
         assert!(!track_matches_query(&t, "zzz"));
     }
 
+    #[test]
+    fn blob_indices_match_predicate() {
+        let rows = vec![
+            sample_row("Midnight Run", "The Example Band", "Night Drive"),
+            sample_row("Blue Sky", "Someone Else", "Daylight"),
+            sample_row("Runaway", "The Example Band", "Night Drive"),
+        ];
+        let (blob, offsets) = build_liked_blob(&rows);
+        for needle in ["run", "example", "night", "zzz", "e", "the"] {
+            let via_blob = blob_match_indices(&blob, &offsets, needle);
+            let via_pred: Vec<u32> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| track_matches_query(t, needle))
+                .map(|(i, _)| i as u32)
+                .collect();
+            assert_eq!(via_blob, via_pred, "needle {needle}");
+        }
+    }
+
     /// Old-vs-new filter/snapshot cost at liked-list scale (1097 rows).
     /// Run: cargo test --release bench_filter_1097 -- --ignored --nocapture
     #[test]
     #[ignore = "benchmark"]
     fn bench_filter_1097() {
         use std::time::Instant;
+        let titles = ["Midnight Run", "Blue Sky", "Runaway", "Golden Hour", "Static Bloom"];
+        let artists = ["The Example Band", "Someone Else", "Night Owls", "Blue Notes"];
+        let albums = ["Night Drive", "Daylight", "Afterglow"];
         let rows: Vec<TrackRow> = (0..1097)
             .map(|i| {
                 sample_row(
-                    &format!("Track {i} Midnight Run"),
-                    "The Example Band",
-                    "Night Drive",
+                    &format!("{} {i}", titles[i % titles.len()]),
+                    artists[i % artists.len()],
+                    albums[i % albums.len()],
                 )
             })
             .collect();
-        for needle in ["run", "the", "zzz"] {
+        for needle in ["run", "the", "night", "zzz"] {
             let t0 = Instant::now();
             for _ in 0..200 {
                 let n = rows
@@ -555,5 +617,30 @@ mod tests {
             refs_t.as_secs_f64() * 1000.0,
             clone_t.as_secs_f64() / refs_t.as_secs_f64()
         );
+        // Warm blob search vs per-row predicate (build excluded).
+        let (blob, offsets) = build_liked_blob(&rows);
+        for needle in ["run", "the", "night", "zzz"] {
+            let t0 = Instant::now();
+            for _ in 0..200 {
+                let n = rows
+                    .iter()
+                    .filter(|t| track_matches_query(t, needle))
+                    .count();
+                std::hint::black_box(n);
+            }
+            let pred = t0.elapsed();
+            let t1 = Instant::now();
+            for _ in 0..200 {
+                let v = blob_match_indices(&blob, &offsets, needle);
+                std::hint::black_box(&v);
+            }
+            let bl = t1.elapsed();
+            println!(
+                "blob {needle:?}: predicate {:.2}ms blob {:.2}ms speedup {:.1}x",
+                pred.as_secs_f64() * 1000.0,
+                bl.as_secs_f64() * 1000.0,
+                pred.as_secs_f64() / bl.as_secs_f64()
+            );
+        }
     }
 }
