@@ -75,43 +75,75 @@ fn recompute_liked_total(s: &mut State) {
 
 impl State {
     pub(crate) fn ensure_liked(&mut self) {
-        if self.liked.is_empty() && !self.liked_loading {
-            let mut cached_offset = 0u32;
-            let mut cached_unlisted: Vec<String> = Vec::new();
-            let fresh = load_cache::<TrackRow>(
-                "liked",
-                &mut self.liked,
-                &mut self.liked_total,
-                &mut cached_offset,
-                &mut cached_unlisted,
-            );
-            self.liked_unlisted_likes = cached_unlisted.into_iter().collect();
-            self.liked_server_offset = if cached_offset == 0 && !self.liked.is_empty() {
-                // Pre-offset caches: items were fetched contiguously from 0.
-                self.liked.len() as u32
-            } else {
-                cached_offset
-            };
-            self.liked_raw_total = self.liked_total;
-            self.liked_gen += 1;
-            for uri in &self.liked_unlisted_likes {
-                self.like_state.entry(uri.clone()).or_insert(true);
-            }
-            if fresh && (!self.liked.is_empty() || self.liked_total == 0) {
-                for t in &self.liked {
-                    self.like_state.insert(t.uri.clone(), true);
-                }
-                self.version += 1;
-                return;
-            }
-            if !self.liked.is_empty() {
-                for t in &self.liked {
-                    self.like_state.insert(t.uri.clone(), true);
-                }
-                self.version += 1;
-            }
-            self.fetch_liked(0);
+        if self.liked_cache_done || self.liked_cache_loading || self.liked_loading {
+            return;
         }
+        if !self.liked.is_empty() {
+            // Already populated in memory (fixture seeding / completed fetch).
+            self.liked_cache_done = true;
+            return;
+        }
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        // Parse the disk cache off the UI thread (~1ms at 1097 rows, more on
+        // a cold page cache); the landing applies the restore/fetch semantics
+        // under the liked_seq guard, like every other landing.
+        self.liked_cache_loading = true;
+        self.liked_loading = true;
+        self.liked_seq += 1;
+        let seq = self.liked_seq;
+        let _ = rune::task::spawn("ferrite-liked-cache", move || {
+            let loaded = store::load_cached::<TrackRow>("liked");
+            handle.update_if(move |s, _| {
+                if s.liked_seq != seq {
+                    return false;
+                }
+                s.liked_cache_loading = false;
+                s.liked_loading = false;
+                match loaded {
+                    Some(cached) => {
+                        let fresh = store::now_unix().saturating_sub(cached.saved_at)
+                            < CACHE_TTL_SECS;
+                        s.liked_total = cached.total;
+                        s.liked_server_offset = if cached.server_offset == 0
+                            && !cached.items.is_empty()
+                        {
+                            // Pre-offset caches: items were fetched contiguously from 0.
+                            cached.items.len() as u32
+                        } else {
+                            cached.server_offset
+                        };
+                        s.liked_raw_total = s.liked_total;
+                        s.liked_gen += 1;
+                        s.liked_unlisted_likes = cached.unlisted.into_iter().collect();
+                        for uri in &s.liked_unlisted_likes {
+                            s.like_state.entry(uri.clone()).or_insert(true);
+                        }
+                        s.liked = cached.items;
+                        s.liked_cache_done = true;
+                        if fresh && (!s.liked.is_empty() || s.liked_total == 0) {
+                            for t in &s.liked {
+                                s.like_state.insert(t.uri.clone(), true);
+                            }
+                            s.version += 1;
+                            return true;
+                        }
+                        if !s.liked.is_empty() {
+                            for t in &s.liked {
+                                s.like_state.insert(t.uri.clone(), true);
+                            }
+                            s.version += 1;
+                        }
+                        s.fetch_liked(0);
+                    }
+                    None => {
+                        s.fetch_liked(0);
+                    }
+                }
+                true
+            });
+        });
     }
 
     /// Queue a Liked cache save on the FIFO writer thread instead of

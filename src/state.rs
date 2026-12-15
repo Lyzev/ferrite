@@ -93,6 +93,15 @@ type TrackSnap = Option<(usize, usize, u64, std::sync::Arc<[TrackRow]>)>;
 type LikedFilterSnap = Option<(String, u64, usize, usize, std::sync::Arc<[u32]>)>;
 /// Memoized unfiltered Liked snapshot: (liked_gen, source ptr, len, rows).
 type LikedSnap = Option<(u64, usize, usize, std::sync::Arc<[TrackRow]>)>;
+/// Warm lowercase search blob: (liked_gen, ptr, len, passes, (blob, offsets)
+/// once built on the second pass of a generation).
+type LikedBlob = Option<(
+    u64,
+    usize,
+    usize,
+    u32,
+    Option<(std::sync::Arc<str>, std::sync::Arc<[u32]>)>,
+)>;
 
 pub struct State {
     pub page: Page,
@@ -130,6 +139,10 @@ pub struct State {
     /// FIFO off-thread writer for Liked cache saves (serialize + write).
     pub liked_writer:
         std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::library::LikedSaveMsg>>>,
+    pub liked_blob: std::cell::RefCell<LikedBlob>,
+    /// Liked disk-cache load (async): in flight / attempted this session.
+    pub liked_cache_loading: bool,
+    pub liked_cache_done: bool,
     pub liked_total: u32,
     pub albums: Vec<AlbumSummary>,
     pub albums_total: u32,
@@ -267,6 +280,9 @@ impl State {
             liked_snap: std::cell::RefCell::new(None),
             liked_gen: 0,
             liked_writer: std::sync::Mutex::new(None),
+            liked_blob: std::cell::RefCell::new(None),
+            liked_cache_loading: false,
+            liked_cache_done: false,
             liked_total: 0,
             albums: Vec::new(),
             albums_total: 0,
@@ -401,6 +417,37 @@ impl State {
     /// Filtered Liked Songs snapshot, memoized by (query, version, source).
     /// Indices into `liked` matching the query (construction clones no rows:
     /// O(matches) once per (query, gen), resolved against `liked_snapshot()`).
+    /// Blob-backed indices when due: the lowercase blob is built lazily on
+    /// the second filter pass of a generation (a cold single pass loses to
+    /// build cost; repeated keystrokes win 2-3x). None -> baseline pass.
+    fn blob_indices_for(&self, query: &str) -> Option<std::sync::Arc<[u32]>> {
+        let mut slot = self.liked_blob.borrow_mut();
+        let key = (self.liked_gen, self.liked.as_ptr() as usize, self.liked.len());
+        match &mut *slot {
+            Some((g, p, l, passes, blob)) if (*g, *p, *l) == key => {
+                *passes += 1;
+                if blob.is_none() {
+                    if *passes < 2 {
+                        return None;
+                    }
+                    let (text, offsets) = crate::model::build_liked_blob(&self.liked);
+                    if text.is_empty() && !self.liked.is_empty() {
+                        return None;
+                    }
+                    *blob = Some((std::sync::Arc::from(text), std::sync::Arc::from(offsets)));
+                }
+                let (text, offsets) = blob.as_ref().unwrap();
+                Some(std::sync::Arc::from(crate::model::blob_match_indices(
+                    text, offsets, query,
+                )))
+            }
+            _ => {
+                *slot = Some((key.0, key.1, key.2, 1, None));
+                None
+            }
+        }
+    }
+
     pub fn liked_filtered_indices(&self, query: &str) -> std::sync::Arc<[u32]> {
         let key = (
             query.to_string(),
@@ -416,14 +463,22 @@ impl State {
         {
             return data.clone();
         }
-        let owned: Vec<u32> = self
-            .liked
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| crate::model::track_matches_query(t, query))
-            .map(|(i, _)| i as u32)
-            .collect();
-        let data: std::sync::Arc<[u32]> = std::sync::Arc::from(owned);
+        let blobbed = (query.is_ascii() && !query.contains('\n'))
+            .then(|| self.blob_indices_for(query))
+            .flatten();
+        let data: std::sync::Arc<[u32]> = match blobbed {
+            Some(indices) => indices,
+            None => {
+                let owned: Vec<u32> = self
+                    .liked
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| crate::model::track_matches_query(t, query))
+                    .map(|(i, _)| i as u32)
+                    .collect();
+                std::sync::Arc::from(owned)
+            }
+        };
         *self.liked_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
         data
     }
@@ -622,6 +677,8 @@ impl State {
         self.playlists.clear();
         self.liked.clear();
         self.liked_gen += 1;
+        self.liked_cache_loading = false;
+        self.liked_cache_done = false;
         self.albums.clear();
         self.artists.clear();
         self.detail = None;
