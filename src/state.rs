@@ -94,6 +94,9 @@ pub enum Detail {
 pub struct DetailCacheEntry {
     pub saved_at: u64,
     pub detail: Detail,
+    /// Server raw offset the cached tracks were fetched up to (load-more resumes here).
+    #[serde(default)]
+    pub next_offset: u32,
 }
 
 /// Memoized track-list snapshot: (source ptr, len, version, rows).
@@ -156,6 +159,11 @@ pub struct State {
     pub liked_blob: std::cell::RefCell<LikedBlob>,
     /// Detail prefetches in flight: (kind, id), kind 0=playlist 1=album 2=artist.
     pub detail_prefetching: std::sync::Mutex<std::collections::HashSet<(u8, String)>>,
+    /// Detail prefetches queued behind the concurrency cap (FIFO).
+    pub detail_prefetch_queue:
+        std::sync::Mutex<std::collections::VecDeque<(u8, String)>>,
+    /// Details already warm this session (prefetch landed or disk cache hit).
+    pub detail_prefetch_done: std::sync::Mutex<std::collections::HashSet<(u8, String)>>,
     /// Liked disk-cache load (async): in flight / attempted this session.
     pub liked_cache_loading: bool,
     pub liked_cache_done: bool,
@@ -300,6 +308,8 @@ impl State {
             liked_writer: std::sync::Mutex::new(None),
             liked_blob: std::cell::RefCell::new(None),
             detail_prefetching: std::sync::Mutex::new(std::collections::HashSet::new()),
+            detail_prefetch_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            detail_prefetch_done: std::sync::Mutex::new(std::collections::HashSet::new()),
             liked_cache_loading: false,
             liked_cache_done: false,
             liked_total: 0,
@@ -700,6 +710,18 @@ impl State {
         self.liked_cache_done = false;
         self.liked_cache_seq += 1;
         self.detail_gen += 1;
+        self.detail_prefetching
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.detail_prefetch_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.detail_prefetch_done
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.albums.clear();
         self.artists.clear();
         self.detail = None;
