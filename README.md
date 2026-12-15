@@ -1,10 +1,14 @@
+<p align="center">
+  <img src="assets/ferrite.svg" width="128" height="128" alt="Ferrite icon">
+</p>
+
 # Ferrite
 
 A native Spotify client in Rust on [Rune](https://github.com/anomalyco/rune) — browse your
 library, search, and play music on this machine or control your other devices, with a
 built-in 10-band equalizer (presets + custom). Windows and Linux.
 
-**Status: M3 built + live-verified.** Ferrite is its own Spotify Connect device: local
+**Status: 0.1.0 built, live-verified, and packaged** (Linux AppImage/tarball; Windows zip via CI). Ferrite is its own Spotify Connect device: local
 playback (librespot, in-process) with a 10-band EQ (built-in + custom presets), plus
 library/search browsing with disk-cached art and library lists. Play a track and it plays
 *here*. See [PLAN.md](PLAN.md) for the full design, milestones, and spike results.
