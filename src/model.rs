@@ -205,10 +205,11 @@ pub fn blob_match_indices(blob: &str, offsets: &[u32], needle_lower: &str) -> Ve
         let start = pos + found;
         let row = offsets.partition_point(|&o| (o as usize) <= start) - 1;
         out.push(row as u32);
-        pos = (row + 1)
-            .lt(&offsets.len())
-            .then(|| offsets[row + 1] as usize)
-            .unwrap_or(blob.len());
+        pos = if row + 1 < offsets.len() {
+            offsets[row + 1] as usize
+        } else {
+            blob.len()
+        };
     }
     out
 }
