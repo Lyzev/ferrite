@@ -1,0 +1,6 @@
+[bundle]
+name = "Ferrite"
+id = "dev.ferrite.Ferrite"
+icon = "assets/ferrite.svg"
+category = "AudioVideo"
+formats = ["appimage", "tar-gz"]
