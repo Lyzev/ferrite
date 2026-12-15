@@ -206,7 +206,9 @@ impl Sink for EqSink {
             self.rebuild_active(settings.gains);
             self.last = settings;
         }
-        if !settings.bypass {
+        // Flat identity (no active bands, unity preamp) skips processing
+        // entirely — semantically identical to the bypass path.
+        if !settings.bypass && (self.active_len > 0 || settings.preamp_db != 0.0) {
             let preamp = 10f64.powf(settings.preamp_db as f64 / 20.0);
             if let AudioPacket::Samples(samples) = &mut packet {
                 match self.active_len {

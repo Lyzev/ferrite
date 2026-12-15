@@ -136,6 +136,11 @@ pub struct State {
     /// Bumped at every Liked-list mutation; snapshot-cache key (the global
     /// `version` also bumps on unrelated changes and would re-clone needlessly).
     pub liked_gen: u64,
+    /// Bumped at every detail-track mutation; detail snapshot-cache key.
+    pub detail_gen: u64,
+    /// Sequence for the async liked-cache load (split from fetch `liked_seq`
+    /// so a toggle during the load can't strand `liked_cache_loading`).
+    pub liked_cache_seq: u64,
     /// FIFO off-thread writer for Liked cache saves (serialize + write).
     pub liked_writer:
         std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::library::LikedSaveMsg>>>,
@@ -279,6 +284,8 @@ impl State {
             liked_filter_snap: std::cell::RefCell::new(None),
             liked_snap: std::cell::RefCell::new(None),
             liked_gen: 0,
+            detail_gen: 0,
+            liked_cache_seq: 0,
             liked_writer: std::sync::Mutex::new(None),
             liked_blob: std::cell::RefCell::new(None),
             liked_cache_loading: false,
@@ -403,7 +410,7 @@ impl State {
     /// Rows snapshot for virtual-row rendering: cloned once per
     /// (source, version) change, refcount-cloned thereafter.
     pub fn track_snapshot(&self, tracks: &[TrackRow]) -> std::sync::Arc<[TrackRow]> {
-        let key = (tracks.as_ptr() as usize, tracks.len(), self.version);
+        let key = (tracks.as_ptr() as usize, tracks.len(), self.detail_gen);
         if let Some((p, l, v, data)) = &*self.track_snap.borrow()
             && (*p, *l, *v) == key
         {
@@ -679,6 +686,8 @@ impl State {
         self.liked_gen += 1;
         self.liked_cache_loading = false;
         self.liked_cache_done = false;
+        self.liked_cache_seq += 1;
+        self.detail_gen += 1;
         self.albums.clear();
         self.artists.clear();
         self.detail = None;
