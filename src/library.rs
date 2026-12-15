@@ -166,15 +166,23 @@ impl State {
                         if offset == 0 {
                             s.liked_unlisted_likes.clear();
                         }
-                        let mut seen: std::collections::HashSet<String> =
-                            s.liked.iter().map(|x| x.uri.clone()).collect();
+                        // Dedupe against the snapshot's borrowed URIs (no
+                        // clones); collect accepted first, then extend once
+                        // (the set borrows the snapshot, not `liked`, so the
+                        // extend after the loop is borrow-clean). Duplicates
+                        // within the <=50-row page are caught by the scan.
+                        let snapshot = s.liked_snapshot();
+                        let seen: std::collections::HashSet<&str> =
+                            snapshot.iter().map(|x| x.uri.as_str()).collect();
+                        let mut accepted: Vec<TrackRow> = Vec::new();
                         for t in tracks {
                             // Post-completion window: a successful unlike leaves
                             // like_state=false -- a stale fetch landing after the
                             // tombstone cleared must still not resurrect the row.
                             if s.liked_removals.contains(&t.uri)
                                 || s.like_state.get(&t.uri) == Some(&false)
-                                || seen.contains(&t.uri)
+                                || seen.contains(t.uri.as_str())
+                                || accepted.iter().any(|x| x.uri == t.uri)
                             {
                                 continue;
                             }
@@ -182,12 +190,16 @@ impl State {
                                 s.like_state.insert(t.uri.clone(), true);
                             }
                             s.liked_unlisted_likes.remove(&t.uri);
-                            seen.insert(t.uri.clone());
-                            s.liked.push(t);
+                            accepted.push(t);
                         }
+                        s.liked.extend(accepted);
                         recompute_liked_total(s);
                         s.version += 1;
-                        s.enqueue_liked_save();
+                        // Load-all intermediate pages skip the save; the final
+                        // landing persists everything (crash window <=1 page).
+                        if !(s.liked_load_all && s.liked_server_offset < total) {
+                            s.enqueue_liked_save();
+                        }
                         if s.liked_load_all && s.liked_server_offset < total {
                             let next = s.liked_server_offset;
                             s.fetch_liked(next);

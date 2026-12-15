@@ -399,11 +399,11 @@ impl State {
         // pagination bookkeeping (load-all, driven by the filter edit, fetches).
         if kind == ListKind::Liked && !self.liked_filter_input.text.trim().is_empty() {
             let query = self.liked_filter_input.text.trim().to_lowercase();
-            let filtered = self.liked_filtered_snapshot(&query);
-            let end = range.end.min(filtered.len());
+            let indices = self.liked_filtered_indices(&query);
+            let end = range.end.min(indices.len());
             let start = range.start.min(end);
-            for track in &filtered[start..end] {
-                if let Some(url) = track.art(64) {
+            for &idx in &indices[start..end] {
+                if let Some(url) = self.liked[idx as usize].art(64) {
                     self.art.request(&url, 40.0, &handle);
                 }
             }
