@@ -2,6 +2,25 @@ use crate::model::*;
 use crate::state::{Detail, ListKind, Page, State};
 use std::ops::Range;
 
+fn detail_cache_name(kind: &str, id: &str) -> String {
+    format!("detail-{kind}-{id}")
+}
+
+fn load_detail_cache(kind: &str, id: &str) -> Option<Detail> {
+    crate::store::load_json_cache::<crate::state::DetailCacheEntry>(&detail_cache_name(kind, id))
+        .map(|e| e.detail)
+}
+
+fn save_detail_cache(kind: &str, id: &str, detail: &Detail) {
+    crate::store::save_json_cache(
+        &detail_cache_name(kind, id),
+        &crate::state::DetailCacheEntry {
+            saved_at: crate::store::now_unix(),
+            detail: detail.clone(),
+        },
+    );
+}
+
 impl State {
     fn detail_identity(detail: &Detail) -> (u8, String) {
         match detail {
@@ -136,16 +155,94 @@ impl State {
         self.open_page(target);
     }
 
-    pub fn open_playlist(&mut self, id: String) {
+    /// Warm the disk detail cache for a likely click (visible list rows):
+    /// deduped, at most 2 concurrent, first page only. Landing persists to
+    /// disk only -- it never touches the visible detail.
+    pub(crate) fn prefetch_detail(&self, kind: u8, id: String) {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
+        {
+            let mut in_flight = self
+                .detail_prefetching
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if in_flight.len() >= 2 || !in_flight.insert((kind, id.clone())) {
+                return;
+            }
+        }
+        let tag = match kind {
+            0 => "playlist",
+            1 => "album",
+            _ => "artist",
+        };
+        let _ = rune::task::spawn("ferrite-prefetch", move || {
+            let result: Option<Detail> = match kind {
+                0 => api.playlist(&id, 0).ok().map(|page| Detail::Playlist {
+                    id: id.clone(),
+                    name: page.name,
+                    description: page.description,
+                    owner: page.owner,
+                    images: page.images,
+                    total: page.total,
+                    tracks: page.tracks,
+                }),
+                1 => api.album(&id, 0).ok().map(|page| Detail::Album {
+                    total: page.album.total_tracks,
+                    tracks: page.tracks,
+                    album: page.album,
+                }),
+                _ => api
+                    .artist(&id)
+                    .and_then(|artist| {
+                        api.artist_albums(&id, 0).map(|page| Detail::Artist {
+                            artist,
+                            albums: page.items,
+                            total: page.total,
+                        })
+                    })
+                    .ok(),
+            };
+            handle.update_if(move |s, _| {
+                s.detail_prefetching
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&(kind, id.clone()));
+                if let Some(detail) = result {
+                    save_detail_cache(tag, &id, &detail);
+                }
+                true
+            });
+        });
+    }
+
+    pub fn open_playlist(&mut self, id: String) {
         self.note_detail_origin(0, &id);
         self.begin_detail(false);
         self.detail_pending = Some((0, id.clone()));
         self.page = Page::Detail;
-        self.detail = None;
-        self.detail_loading = true;
+        // Cache-first: render the disk-cached detail instantly, then
+        // revalidate over the network below (landing replaces it). On a
+        // refresh failure the cached copy stays on screen.
+        if let Some(cached) = load_detail_cache("playlist", &id) {
+            let uris: Vec<String> = match &cached {
+                Detail::Playlist { tracks, .. } => {
+                    tracks.iter().map(|t| t.uri.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            self.detail_gen += 1;
+            self.detail = Some(cached);
+            self.detail_loading = false;
+            self.version += 1;
+            self.request_like_states(uris);
+        } else {
+            self.detail = None;
+            self.detail_loading = true;
+        }
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            return;
+        };
         self.detail_seq += 1;
         let seq = self.detail_seq;
         let _ = rune::task::spawn("ferrite-playlist", move || {
@@ -161,8 +258,7 @@ impl State {
                         s.detail_next_offset = page.raw_count;
                         let uris: Vec<String> = page.tracks.iter().map(|t| t.uri.clone()).collect();
                         let header_url = pick_image(&page.images, 300);
-                        s.detail_gen += 1;
-                        s.detail = Some(Detail::Playlist {
+                        let detail = Detail::Playlist {
                             id: id.clone(),
                             name: page.name,
                             description: page.description,
@@ -170,7 +266,10 @@ impl State {
                             images: page.images,
                             total: page.total,
                             tracks: page.tracks,
-                        });
+                        };
+                        s.detail_gen += 1;
+                        save_detail_cache("playlist", &id, &detail);
+                        s.detail = Some(detail);
                         s.version += 1;
                         if let (Some(url), Some(handle)) = (header_url, s.handle()) {
                             s.art.request(&url, 168.0, &handle);
@@ -178,8 +277,11 @@ impl State {
                         s.request_like_states(uris);
                     }
                     Err(e) => {
-                        s.detail = None;
-                        s.detail_error = Some(e);
+                        if s.detail.is_none() {
+                            s.detail_error = Some(e);
+                        } else {
+                            s.status = Some(format!("Couldn't refresh: {e}"));
+                        }
                     }
                 }
                 true
@@ -188,15 +290,30 @@ impl State {
     }
 
     pub fn open_album(&mut self, id: String) {
-        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
-            return;
-        };
         self.note_detail_origin(1, &id);
         self.begin_detail(false);
         self.detail_pending = Some((1, id.clone()));
         self.page = Page::Detail;
-        self.detail = None;
-        self.detail_loading = true;
+        // Cache-first (see open_playlist): instant render, async revalidate.
+        if let Some(cached) = load_detail_cache("album", &id) {
+            let uris: Vec<String> = match &cached {
+                Detail::Album { tracks, .. } => {
+                    tracks.iter().map(|t| t.uri.clone()).collect()
+                }
+                _ => Vec::new(),
+            };
+            self.detail_gen += 1;
+            self.detail = Some(cached);
+            self.detail_loading = false;
+            self.version += 1;
+            self.request_like_states(uris);
+        } else {
+            self.detail = None;
+            self.detail_loading = true;
+        }
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            return;
+        };
         self.detail_seq += 1;
         let seq = self.detail_seq;
         let _ = rune::task::spawn("ferrite-album", move || {
@@ -212,12 +329,14 @@ impl State {
                         s.detail_next_offset = page.raw_count;
                         let total = page.album.total_tracks;
                         let header_url = pick_image(&page.album.images, 300);
-                        s.detail_gen += 1;
-                        s.detail = Some(Detail::Album {
+                        let detail = Detail::Album {
                             album: page.album,
                             total,
                             tracks: page.tracks,
-                        });
+                        };
+                        s.detail_gen += 1;
+                        save_detail_cache("album", &id, &detail);
+                        s.detail = Some(detail);
                         s.version += 1;
                         if let (Some(url), Some(handle)) = (header_url, s.handle()) {
                             s.art.request(&url, 168.0, &handle);
@@ -232,8 +351,11 @@ impl State {
                         s.request_like_states(uris);
                     }
                     Err(e) => {
-                        s.detail = None;
-                        s.detail_error = Some(e);
+                        if s.detail.is_none() {
+                            s.detail_error = Some(e);
+                        } else {
+                            s.status = Some(format!("Couldn't refresh: {e}"));
+                        }
                     }
                 }
                 true
@@ -242,15 +364,23 @@ impl State {
     }
 
     pub fn open_artist(&mut self, id: String) {
-        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
-            return;
-        };
         self.note_detail_origin(2, &id);
         self.begin_detail(true);
         self.detail_pending = Some((2, id.clone()));
         self.page = Page::Detail;
-        self.detail = None;
-        self.detail_loading = true;
+        // Cache-first (see open_playlist): instant render, async revalidate.
+        if let Some(cached) = load_detail_cache("artist", &id) {
+            self.detail_gen += 1;
+            self.detail = Some(cached);
+            self.detail_loading = false;
+            self.version += 1;
+        } else {
+            self.detail = None;
+            self.detail_loading = true;
+        }
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            return;
+        };
         self.detail_seq += 1;
         let seq = self.detail_seq;
         let _ = rune::task::spawn("ferrite-artist", move || {
@@ -270,20 +400,25 @@ impl State {
                         s.detail_pending = None;
                         s.detail_next_offset = raw;
                         let header_url = pick_image(&artist.images, 300);
-                        s.detail_gen += 1;
-                        s.detail = Some(Detail::Artist {
+                        let detail = Detail::Artist {
                             artist,
                             albums,
                             total,
-                        });
+                        };
+                        s.detail_gen += 1;
+                        save_detail_cache("artist", &id, &detail);
+                        s.detail = Some(detail);
                         s.version += 1;
                         if let (Some(url), Some(handle)) = (header_url, s.handle()) {
                             s.art.request(&url, 168.0, &handle);
                         }
                     }
                     Err(e) => {
-                        s.detail = None;
-                        s.detail_error = Some(e);
+                        if s.detail.is_none() {
+                            s.detail_error = Some(e);
+                        } else {
+                            s.status = Some(format!("Couldn't refresh: {e}"));
+                        }
                     }
                 }
                 true
@@ -413,6 +548,27 @@ impl State {
                 }
             }
             return false;
+        }
+        // Warm detail caches for rows entering the viewport (deduped, max 2
+        // concurrent inside prefetch_detail): clicking one then renders from
+        // disk/memory instead of waiting on the network.
+        match kind {
+            ListKind::Playlists => {
+                for p in &self.playlists[range.clone()] {
+                    self.prefetch_detail(0, p.id.clone());
+                }
+            }
+            ListKind::Albums => {
+                for a in &self.albums[range.clone()] {
+                    self.prefetch_detail(1, a.id.clone());
+                }
+            }
+            ListKind::Artists => {
+                for a in &self.artists[range.clone()] {
+                    self.prefetch_detail(2, a.id.clone());
+                }
+            }
+            _ => {}
         }
         let art_requests: Vec<(String, f32)> = match kind {
             ListKind::Liked => self.liked[range.clone()]

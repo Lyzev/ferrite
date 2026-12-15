@@ -242,12 +242,12 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     if has_track {
         shuffle_btn = shuffle_btn.on_press(|s: &mut State| s.toggle_shuffle());
     }
-    let mut prev_btn = widgets::icon_btn_state(&icons::PREV, "Previous", 40.0, t, false, !has_track)
+    let mut prev_btn = widgets::icon_btn_state(&icons::PREV, "Previous", 42.0, t, false, !has_track)
         .key("prev");
     if has_track {
         prev_btn = prev_btn.on_press(|s: &mut State| s.prev_track());
     }
-    let mut next_btn = widgets::icon_btn_state(&icons::NEXT, "Next", 40.0, t, false, !has_track)
+    let mut next_btn = widgets::icon_btn_state(&icons::NEXT, "Next", 42.0, t, false, !has_track)
         .key("next");
     if has_track {
         next_btn = next_btn.on_press(|s: &mut State| s.next_track());

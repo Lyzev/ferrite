@@ -117,15 +117,19 @@ pub fn toggle_btn(ic: &'static Icon, label: &str, t: &Theme, active: bool, repea
         .role("button")
         .label(label)
         .checked(active)
-        .size(36.0, 36.0)
-        .radius(18.0)
+        .size(42.0, 42.0)
+        .radius(21.0)
         .center()
         .child(
             col()
                 .gap(1.0)
+                // Top pad equal to the badge row lifts the icon to the
+                // button's optical center (badge stays reserved below it,
+                // so toggling never shifts the glyph).
+                .pt(11.0)
                 .center()
-                .child(icon(ic, 16.0).color(color))
-                .child(el().h(12.0).center().child(badge)),
+                .child(icon(ic, 18.0).color(color))
+                .child(el().h(10.0).center().child(badge)),
         );
     if disabled {
         b = b.disabled(true);
