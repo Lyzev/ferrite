@@ -1,0 +1,499 @@
+//! Virtualized track rows: only visible rows build, art/pagination are driven by
+//! `on_visible_rows`, and double-click plays the row's context at that track.
+
+use crate::icons;
+use crate::model::{TrackRow, fmt_duration};
+use crate::state::{Detail, ListKind, State, TrackMenu};
+use crate::theme::{Theme, ty};
+use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+
+pub fn column_header(t: &Theme, show_album: bool) -> El {
+    row()
+        .key("column-header")
+        .h(32.0)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            el()
+                .w(36.0)
+                .center()
+                .child(text("#").font(ty::LABEL_CAPS).color(t.text_faint)),
+        )
+        .child(el().w(40.0))
+        .child(
+            text("Title")
+                .font(ty::LABEL_CAPS)
+                .color(t.text_faint)
+                .grow(2.0)
+                .min_w(0.0)
+                .single_line()
+                .truncate(),
+        )
+        .child(if show_album {
+            text("Album")
+                .font(ty::LABEL_CAPS)
+                .color(t.text_faint)
+                .grow(1.0)
+                .min_w(120.0)
+                .single_line()
+                .truncate()
+        } else {
+            el()
+        })
+        .child(el().w(32.0))
+        .child(
+            row()
+                .w(52.0)
+                .justify_end()
+                .child(icon(&icons::CLOCK, 14.0).color(t.text_faint)),
+        )
+}
+
+pub fn tracklist(
+    s: &State,
+    kind: ListKind,
+    tracks: &[TrackRow],
+    context_uri: &str,
+    t: &Theme,
+    show_album: bool,
+) -> El {
+    let key = match kind {
+        ListKind::Liked => "liked-scroll",
+        ListKind::DetailTracks => "detail-scroll",
+        _ => "list-scroll",
+    };
+    let context = context_uri.to_string();
+    let playing_id = s.playback.track().map(|t| t.id.clone());
+    let theme = *t;
+    // Rows come from the caller's slice (e.g. filtered Liked Songs), not from State,
+    // so filtering/pagination views control exactly what is shown.
+    let owned = std::rc::Rc::new(tracks.to_vec());
+    let rows = col()
+        .key("rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .role("listbox")
+        .focus_group()
+        .focus_follows()
+        .virtual_rows(
+            tracks.len(),
+            56.0,
+            {
+                let owned = owned.clone();
+                move |_s: &State, i| std::borrow::Cow::Owned(format!("{}#{i}", owned[i].id))
+            },
+            {
+                let owned = owned.clone();
+                let scope = key.to_string();
+                move |s: &State, i| {
+                    let tr = &owned[i];
+                    track_row(
+                        s,
+                        tr,
+                        i,
+                        &context,
+                        playing_id.as_deref(),
+                        &theme,
+                        show_album,
+                        true,
+                        &scope,
+                    )
+                }
+            },
+        )
+        .virtual_rows_version(s.version)
+        .virtual_row_heights_version(s.version)
+        .virtual_overscan(0.5, 0.25)
+        .on_visible_rows(move |s: &mut State, range| s.on_visible_list(kind, range));
+    col()
+        .key(key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(rows)
+}
+
+/// Non-virtual column of rows (search results are capped at 10 — virtualization never
+/// pays for itself there, and nested scroll regions fight flex layout).
+pub fn simple_rows(
+    s: &State,
+    tracks: &[TrackRow],
+    context_uri: &str,
+    t: &Theme,
+    show_album: bool,
+    show_number: bool,
+    scope: &str,
+) -> El {
+    let playing_id = s.playback.track().map(|track| track.id.clone());
+    let mut out = col()
+        .key(scope)
+        .w_full()
+        .role("listbox")
+        .focus_group()
+        .focus_follows();
+    for (i, tr) in tracks.iter().enumerate() {
+        out = out.child(track_row(
+            s,
+            tr,
+            i,
+            context_uri,
+            playing_id.as_deref(),
+            t,
+            show_album,
+            show_number,
+            scope,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn track_row(
+    s: &State,
+    tr: &TrackRow,
+    index: usize,
+    context_uri: &str,
+    playing_id: Option<&str>,
+    t: &Theme,
+    show_album: bool,
+    show_number: bool,
+    scope: &str,
+) -> El {
+    let is_current_track = playing_id == Some(tr.id.as_str());
+    let ctx_match = context_uri.is_empty()
+        || s.playback
+            .context_uri
+            .as_deref()
+            .is_some_and(|c| crate::playback::same_context(c, context_uri));
+    let show_current = is_current_track && ctx_match;
+    let actually_playing = s.playback.is_playing();
+    let eq_active = show_current && actually_playing;
+    let paused_current = show_current && !actually_playing;
+    let is_selected = s
+        .selected_id
+        .as_ref()
+        .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
+    let is_hovered = s
+        .hovered_id
+        .as_ref()
+        .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
+    let is_focused = s
+        .focused_row
+        .as_ref()
+        .is_some_and(|f| f.scope == scope && f.id == tr.id);
+    let liked: Option<bool> = s.is_liked(&tr.uri);
+    // Owned captures only: memo closures must not borrow State.
+    let id = tr.id.clone();
+    let uri = tr.uri.clone();
+    let title = tr.title.clone();
+    let artist = if tr.played_at_label.is_empty() {
+        tr.artist.clone()
+    } else {
+        format!("{} \u{00b7} {}", tr.artist, tr.played_at_label)
+    };
+    let album_title = tr.album_title.clone();
+    let duration = fmt_duration(tr.duration_ms);
+    let art = tr.art(64).and_then(|u| s.art.image(&u).cloned());
+    let art_ready = art.is_some();
+    let ctx = context_uri.to_string();
+    let like_uri = tr.uri.clone();
+    let theme = *t;
+    let menu_track = tr.clone();
+    let menu_ctx = context_uri.to_string();
+    let menu_playlist = match &s.detail {
+        Some(Detail::Playlist { id, .. }) => Some(id.clone()),
+        _ => None,
+    };
+    let show_heart = liked == Some(true) || is_hovered || is_selected || is_focused;
+    let scope_owned = scope.to_string();
+    let art_url = tr.art(64).unwrap_or_default();
+    // The version must cover EVERYTHING the closure captures -- index, strings,
+    // context/scope, theme -- or rows silently go stale (renumbering after a
+    // filter, old context closures after a detail hop, old palette on theme switch).
+    // (std tuples cap Hash at 12 elements, hence the nested pair.)
+    rune::memo(
+        format!("{scope}|{}#{index}", tr.id),
+        (
+            (
+                liked,
+                show_current,
+                eq_active,
+                is_selected,
+                is_hovered,
+                is_focused,
+                art_ready,
+                index,
+                show_number,
+                show_album,
+                ctx.clone(),
+                menu_playlist.clone(),
+            ),
+            (
+                t.dark,
+                title.clone(),
+                artist.clone(),
+                album_title.clone(),
+                duration.clone(),
+                art_url,
+            ),
+        ),
+        move || {
+            let t = &theme;
+            // Index slot is the play button: transport icon when current, play glyph
+            // on hover/select/focus, plain number otherwise.
+            let cell_label = if eq_active {
+                format!("Pause {title}")
+            } else {
+                format!("Play {title}")
+            };
+            let cell_content: El = if eq_active {
+                icon(&icons::PAUSE, 16.0).color(t.accent)
+            } else if paused_current {
+                icon(&icons::PLAY, 16.0).color(t.accent)
+            } else if is_hovered || is_selected || is_focused {
+                icon(&icons::PLAY, 16.0).color(t.text)
+            } else if show_number {
+                text((index + 1).to_string()).font(ty::BODY).color(t.text_secondary)
+            } else {
+                // Unnumbered surfaces (search/recent): a faint play glyph at rest
+                // so the row's primary action is visible without hunting.
+                icon(&icons::PLAY, 15.0).color(t.text_faint)
+            };
+            let play_cell = el()
+                .key(format!("play-{id}"))
+                .role("button")
+                .label(cell_label)
+                .focusable(true)
+                .press_on_return()
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.raised)
+                .on_press({
+                    let id = id.clone();
+                    let ctx = ctx.clone();
+                    let uri = uri.clone();
+                    let scope = scope_owned.clone();
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        if tx.press_clicks() > 1 || tx.key_repeat() {
+                            return;
+                        }
+                        s.selected_id = Some((scope.clone(), id.clone()));
+                        s.play_track_in_context(&ctx, &uri);
+                    }
+                })
+                .on_double_press(|_s: &mut State| {})
+                .child(cell_content);
+            let mut art_el = el()
+                .size(40.0, 40.0)
+                .radius(4.0)
+                .clip_rounded(4.0)
+                .fill(t.art_placeholder)
+                .center();
+            art_el = match &art {
+                Some(img) => art_el.pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+                None => art_el.child(icon(&icons::MUSIC, 18.0).color(t.text_faint)),
+            };
+            let suffix = if eq_active {
+                " (playing)"
+            } else if paused_current {
+                " (paused)"
+            } else if is_selected {
+                " (selected)"
+            } else {
+                ""
+            };
+            let heart: El = if show_heart {
+                let (heart_icon, heart_label, heart_color) = match liked {
+                    Some(true) => (&icons::HEART_FILLED, format!("Unlike {title}"), t.accent),
+                    Some(false) => (&icons::HEART, format!("Like {title}"), t.text_secondary),
+                    None => (&icons::HEART, "Like status loading".to_string(), t.text_faint),
+                };
+                let mut btn = el()
+                    .key("like")
+                    .role("button")
+                    .label(heart_label)
+                    .checked(liked == Some(true))
+                    .size(32.0, 32.0)
+                    .radius(16.0)
+                    .center()
+                    .child(icon(heart_icon, 17.0).color(heart_color));
+                if liked.is_some() {
+                    btn = btn
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(rune::Cursor::Pointer)
+                        .hover(t.raised)
+                        .on_press({
+                            let like_uri = like_uri.clone();
+                            move |s: &mut State, tx: &mut rune::Tx| {
+                                if tx.press_clicks() > 1 || tx.key_repeat() {
+                                    return;
+                                }
+                                // Same-point guard: after an unlike-removal the
+                                // next row slides under the cursor and its heart
+                                // arrives as press_clicks==1 on a NEW path -- only
+                                // position+time can tell it from a fresh click.
+                                if let Some(point) = tx.press_point() {
+                                    let dup = s.last_heart_press.is_some_and(|(at, x, y)| {
+                                        at.elapsed().as_secs_f64() < tx.double_click_interval()
+                                            && (point.window_x - x).abs() <= 16.0
+                                            && (point.window_y - y).abs() <= 16.0
+                                    });
+                                    if dup {
+                                        return;
+                                    }
+                                    s.last_heart_press =
+                                        Some((std::time::Instant::now(), point.window_x, point.window_y));
+                                }
+                                s.toggle_like(like_uri.clone())
+                            }
+                        });
+                } else {
+                    // Unknown state must read as inert, not as a dead button.
+                    btn = btn.disabled(true);
+                }
+                btn
+            } else {
+                el().size(32.0, 32.0)
+            };
+            let mut row_el = row()
+                .role("option")
+                .label(format!("{title} — {artist}{suffix}"))
+                .checked(is_selected)
+                .focusable(true)
+                .cursor(rune::Cursor::Pointer)
+                .w_full()
+                .h(56.0)
+                .px(12.0)
+                .gap(12.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if show_current {
+                    t.selected
+                } else if is_selected {
+                    t.raised
+                } else if is_focused {
+                    t.hover
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .focus_ring(2.0, 2.0, t.accent)
+                .on_press({
+                    let id = id.clone();
+                    let scope = scope_owned.clone();
+                    move |s: &mut State| s.selected_id = Some((scope.clone(), id.clone()))
+                })
+                .on_double_press({
+                    let ctx = ctx.clone();
+                    let uri = uri.clone();
+                    move |s: &mut State| s.play_track_in_context(&ctx, &uri)
+                })
+                .on_secondary_press({
+                    let menu_track = menu_track.clone();
+                    let menu_ctx = menu_ctx.clone();
+                    let menu_playlist = menu_playlist.clone();
+                    move |s: &mut State, press: rune::PointerPress, _tx| {
+                        s.ensure_playlists();
+                        s.context_menu = Some(TrackMenu {
+                            track: menu_track.clone(),
+                            press,
+                            context_uri: menu_ctx.clone(),
+                            playlist_id: menu_playlist.clone(),
+                            add_playlist_open: false,
+                        });
+                    }
+                })
+                .on_hover_change({
+                    let id = id.clone();
+                    let scope = scope_owned.clone();
+                    move |s: &mut State, inside, _tx| {
+                        if inside {
+                            s.hovered_id = Some((scope.clone(), id.clone()));
+                        } else if s
+                            .hovered_id
+                            .as_ref()
+                            .is_some_and(|(sc, hid)| sc == &scope && hid == &id)
+                        {
+                            s.hovered_id = None;
+                        }
+                    }
+                })
+                .on_focus_within_change({
+                    let id = id.clone();
+                    let uri = uri.clone();
+                    let ctx = ctx.clone();
+                    let scope = scope_owned.clone();
+                    move |s: &mut State, focused, _tx| {
+                        if focused {
+                            s.focused_row = Some(crate::state::FocusedRow {
+                                id: id.clone(),
+                                uri: uri.clone(),
+                                context_uri: ctx.clone(),
+                                scope: scope.clone(),
+                            });
+                        } else if s
+                            .focused_row
+                            .as_ref()
+                            .is_some_and(|f| f.scope == scope && f.id == id)
+                        {
+                            s.focused_row = None;
+                        }
+                    }
+                })
+                .child(el().w(36.0).center().child(play_cell))
+                .child(art_el)
+                .child(
+                    col()
+                        .grow(2.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title.clone())
+                                .font(ty::ROW_TITLE)
+                                .color(if show_current { t.accent } else { t.text })
+                                .single_line()
+                                .truncate(),
+                        )
+                        .child(
+                            text(artist.clone())
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary)
+                                .single_line()
+                                .truncate(),
+                        ),
+                )
+                .child(if show_album {
+                    text(album_title.clone())
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .min_w(120.0)
+                        .single_line()
+                        .truncate()
+                } else {
+                    el()
+                })
+                .child(heart)
+                .child(
+                    row()
+                        .w(52.0)
+                        .justify_end()
+                        .child(
+                            text(duration.clone())
+                                .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                                .color(t.text_secondary),
+                        ),
+                );
+            if !show_current {
+                row_el = row_el.hover(t.hover);
+            }
+            row_el
+        },
+    )
+}

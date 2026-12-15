@@ -1,0 +1,44 @@
+[package]
+name = "ferrite"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+description = "A native Spotify client built with Rune (Windows and Linux)"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30", default-features = true, features = ["tooling"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30", default-features = false }
+ureq = { version = "2", default-features = false, features = ["tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+rand = "0.9"
+dirs = "6"
+# Pinned git rev (dev adds Spirc::add_to_queue missing from the 0.8 crates.io release).
+librespot = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend", "with-libmdns", "rustls-tls-webpki-roots"] }
+librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+async-io = "2"
+
+# Cargo does not inherit patches from dependencies: copy Rune's block verbatim,
+# same git URL and rev as the `rune` dependency above. Bump all revs together.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
+
+# Line tables keep backtraces at a fraction of full-debuginfo cost (Rune does the same).
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = "symbols"

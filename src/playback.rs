@@ -1,0 +1,737 @@
+//! Playback routing + now-playing state. Ferrite is its own Spotify Connect device
+//! (local, via the player thread) by default — that's the point of the app. Explicitly
+//! transferring to another device in the picker switches commands to the Web API
+//! remote path until you transfer back.
+
+use crate::api::Client;
+use crate::model::{PlayerSnapshot, RepeatMode, TrackRow};
+use crate::player::{PlayerCfg, PlayerCmd};
+use crate::state::State;
+use crate::store;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq, Default)]
+pub enum Target {
+    #[default]
+    Local,
+    Remote(String),
+}
+
+#[derive(Default)]
+pub struct PlaybackState {
+    pub snapshot: Option<PlayerSnapshot>,
+    /// Device the snapshot came from (identity/display), regardless of command target.
+    pub device_id: Option<String>,
+    pub volume: f32,
+    pub display_ms: u64,
+    pub(crate) anchor_ms: u64,
+    pub(crate) anchor_at: Option<Instant>,
+    next_poll_at: f64,
+    loading: bool,
+    seq: u64,
+    /// Desired play state awaiting confirmation from the player (button spinner).
+    pub play_pending: Option<bool>,
+    pub play_pending_since: Option<Instant>,
+    /// Context (playlist/album/artist/collection URI) currently loaded, if known.
+    pub context_uri: Option<String>,
+    /// Volume before muting, restored on unmute.
+    pub prev_volume: f32,
+    /// (context_uri, target) captured before an optimistic context load, restored
+    /// if the load fails to start or times out unsettled. Outer None = no load pending.
+    pub pending_prev_context: Option<Option<String>>,
+    pub pending_prev_target: Option<Target>,
+    /// Context the pending load WANTED (stamped onto its TrackStarted snapshot
+    /// even if a timeout already restored the previous identity).
+    pub pending_wanted_context: Option<Option<String>>,
+    /// A context/queue load is in flight (survives timeout-restore until its
+    /// confirmation/failure settles it) -- distinct from the prev pair.
+    pub load_in_flight: bool,
+    /// Desired state of a timed-out pending command, retained so the timeout
+    /// status clears only when a snapshot/event actually confirms that state
+    /// (not on the next unrelated poll).
+    pub timed_out_desired: Option<bool>,
+    pub volume_before_drag: Option<f32>,
+    pub load_seq: u64,
+    /// Every transport command generation (remote_cmd stale-error guard).
+    /// Distinct from load_seq, which only load entry points bump -- plain
+    /// play/pause must not invalidate the seq stamped on Load events.
+    pub cmd_seq: u64,
+    /// Scrub preview position while dragging the seek slider (wins over the
+    /// polled/interpolated position so drags don't snap back mid-drag).
+    pub seek_preview: Option<u64>,
+}
+
+/// Context identity with collection-URI canonicalization: Spotify spells Liked
+/// Songs several ways (`spotify:collection:liked`, `spotify:user:{id}:collection`);
+/// all of them are the same context.
+pub(crate) fn same_context(a: &str, b: &str) -> bool {
+    fn canonical(u: &str) -> &str {
+        if u.contains(":collection") {
+            "spotify:collection:liked"
+        } else {
+            u
+        }
+    }
+    canonical(a) == canonical(b)
+}
+
+pub(crate) const PENDING_TIMEOUT_MSG: &str =
+    "That didn't take effect \u{2014} the player may be busy. Try again.";
+
+/// One rounded-percent definition shared by the bar display, mute icon, and
+/// toggle_mute (truncation vs rounding disagreed below 1%).
+pub(crate) fn volume_pct(v: f32) -> u32 {
+    (v * 100.0).round().clamp(0.0, 100.0) as u32
+}
+
+impl PlaybackState {
+    pub fn is_playing(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .map(|s| s.is_playing)
+            .unwrap_or(false)
+    }
+
+    pub fn track(&self) -> Option<&TrackRow> {
+        self.snapshot.as_ref().and_then(|s| s.track.as_ref())
+    }
+
+    /// Install a snapshot as the interpolation anchor (remote poll results and scenes).
+    pub fn show(&mut self, snapshot: PlayerSnapshot) {
+        let new_uri = snapshot.track.as_ref().map(|t| t.uri.clone());
+        let old_uri = self
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.track.as_ref())
+            .map(|t| t.uri.clone());
+        if new_uri != old_uri {
+            self.seek_preview = None;
+        }
+        if let Some(dev) = &snapshot.device {
+            self.device_id = Some(dev.id.clone());
+            if let Some(v) = dev.volume_percent {
+                self.volume = v as f32 / 100.0;
+            }
+        }
+        if let Some(pending) = self.play_pending
+            && pending == snapshot.is_playing
+        {
+            self.play_pending = None;
+            self.play_pending_since = None;
+            self.pending_prev_context = None;
+            self.pending_prev_target = None;
+            self.pending_wanted_context = None;
+            self.load_in_flight = false;
+        }
+        // Unconditional: a null context (queue/explicit-URI playback) must CLEAR
+        // identity, not leave the previous context stale.
+        self.context_uri = snapshot.context_uri.clone();
+        self.anchor_ms = snapshot.progress_ms;
+        self.anchor_at = Some(Instant::now());
+        self.display_ms = snapshot.progress_ms;
+        self.snapshot = Some(snapshot);
+    }
+}
+
+impl State {
+    /// Our own Connect device id (generated + persisted on first local start).
+    pub fn our_device_id(&self) -> Option<String> {
+        self.settings.device_id.clone()
+    }
+
+    pub fn is_local_target(&self) -> bool {
+        matches!(self.target, Target::Local)
+    }
+
+    pub(crate) fn remote_device(&self) -> Option<&str> {
+        match &self.target {
+            Target::Remote(id) => Some(id.as_str()),
+            Target::Local => None,
+        }
+    }
+
+    /// Start the local player thread (idempotent). First start may prompt one browser
+    /// login for playback credentials; the resulting blob is cached by librespot.
+    pub fn start_local_player(&mut self) {
+        if self.player_tx.is_some() {
+            return;
+        }
+        let device_id = store::ensure_device_id(&mut self.settings);
+        let cfg = PlayerCfg {
+            device_id,
+            device_name: self.settings.device_name.clone(),
+            volume: self.playback.volume,
+            bitrate: self.settings.bitrate,
+            gapless: self.settings.gapless,
+            normalisation: self.settings.normalisation,
+            normalisation_type: self.settings.normalisation_type.clone(),
+            normalisation_pregain_db: self.settings.normalisation_pregain_db,
+        };
+        let (tx, rx) = crate::player::channel();
+        let Some(handle) = self.handle() else { return };
+        crate::player::spawn(rx, handle, self.eq_params.clone(), cfg);
+        self.player_tx = Some(tx);
+        self.audio_dirty = false;
+        self.restart_at = None;
+    }
+
+    pub(crate) fn local_cmd(&self, cmd: PlayerCmd) {
+        if let Some(tx) = &self.player_tx {
+            crate::player::send(tx, cmd);
+        }
+    }
+
+    /// Called from `poll`: interpolate seek position between anchors (1 Hz commits
+    /// while playing) and, when not locally targeted, poll remote device state.
+    pub fn poll_playback(&mut self, clock: f64) -> bool {
+        let mut changed = false;
+        if let Some(since) = self.playback.play_pending_since
+            && since.elapsed() > Duration::from_secs(10)
+        {
+            self.playback.timed_out_desired = self.playback.play_pending;
+            self.playback.play_pending = None;
+            self.playback.play_pending_since = None;
+            self.settle_load_keep(true, true);
+            if self.player_tx.is_some() {
+                // Don't let the timed-out load start playing later under the
+                // restored identity.
+                self.local_cmd(PlayerCmd::Pause);
+            }
+            self.status = Some(PENDING_TIMEOUT_MSG.to_string());
+            changed = true;
+        }
+        if self.playback.is_playing()
+            && let Some(at) = self.playback.anchor_at
+        {
+            let duration = self
+                .playback
+                .snapshot
+                .as_ref()
+                .map(|s| s.duration_ms)
+                .unwrap_or(0);
+            let ms = self.playback.anchor_ms + at.elapsed().as_millis() as u64;
+            let shown = ms.min(if duration == 0 { ms } else { duration });
+            if shown / 1000 != self.playback.display_ms / 1000 {
+                self.playback.display_ms = shown;
+                changed = true;
+            }
+        }
+        let should_poll_remote = self.player_tx.is_none() || !self.is_local_target();
+        if should_poll_remote
+            && self.api().is_some()
+            && !self.playback.loading
+            && clock >= self.playback.next_poll_at
+        {
+            self.playback.next_poll_at = clock + 5.0;
+            self.refresh_player();
+        }
+        changed
+    }
+
+    pub fn refresh_player(&mut self) {
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            return;
+        };
+        self.playback.loading = true;
+        self.playback.seq += 1;
+        let seq = self.playback.seq;
+        let _ = rune::task::spawn("ferrite-player-state", move || {
+            let result = api.player();
+            handle.update_if(move |s, _| {
+                if s.playback.seq != seq {
+                    return false;
+                }
+                s.playback.loading = false;
+                match result {
+                    Ok(snapshot) => {
+                        s.status_dismissed = None;
+                        if snapshot.is_none() {
+                            s.playback.anchor_ms = 0;
+                            s.playback.display_ms = 0;
+                            s.playback.context_uri = None;
+                            s.playback.seek_preview = None;
+                            s.playback.snapshot = None;
+                        } else if let Some(snap) = &snapshot {
+                            let device_is_ours = snap
+                                .device
+                                .as_ref()
+                                .map(|d| Some(&d.id) == s.our_device_id().as_ref())
+                                .unwrap_or(false);
+                            if s.player_tx.is_none()
+                                && !device_is_ours
+                                && let Some(dev) = &snap.device
+                            {
+                                s.target = Target::Remote(dev.id.clone());
+                            }
+                            if let Some(track) = &snap.track {
+                                s.request_like_states(vec![track.uri.clone()]);
+                                if let Some(url) = track.art(300)
+                                    && let Some(handle) = s.handle()
+                                {
+                                    s.art.request(&url, 48.0, &handle);
+                                }
+                            }
+                            if s.player_tx.is_none() || !s.is_local_target() {
+                                s.playback.show(snap.clone());
+                                if s.playback.timed_out_desired == Some(snap.is_playing) {
+                                    s.playback.timed_out_desired = None;
+                                    if s.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
+                                        s.status = None;
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            s.publish_mpris();
+                        }
+                    }
+                    Err(e) => {
+                        if s.status_dismissed.as_deref() != Some(e.as_str()) {
+                            s.status = Some(e);
+                        }
+                    }
+                }
+                true
+            });
+        });
+    }
+
+    pub(crate) fn remote_cmd<F>(&mut self, name: &'static str, clear_pending: bool, work: F)
+    where
+        F: FnOnce(Arc<Client>) -> Result<(), String> + Send + 'static,
+    {
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            return;
+        };
+        let load_seq = self.playback.cmd_seq;
+        let _ = rune::task::spawn(name, move || {
+            let result = work(api);
+            handle.update(move |s, _| match result {
+                Ok(()) => s.refresh_player(),
+                Err(e) => {
+                    // Only settle when this command is still the newest load;
+                    // a stale error must not roll back a newer load.
+                    if clear_pending && s.playback.cmd_seq == load_seq {
+                        s.playback.play_pending = None;
+                        s.playback.play_pending_since = None;
+                        s.settle_load(true);
+                    }
+                    s.status = Some(if e == "NO_DEVICE" {
+                        "No active device — open Spotify somewhere, or pick a device below."
+                            .to_string()
+                    } else {
+                        e
+                    });
+                }
+            });
+        });
+    }
+
+    // -- transport commands (routed local vs remote) -----------------------------
+
+    pub fn play_context(&mut self, context_uri: String, offset_uri: Option<String>) {
+        if self.playback.pending_prev_context.is_none() {
+            self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+            self.playback.pending_prev_target = Some(self.target.clone());
+        }
+        self.supersede_pending(true);
+        let prev_load_seq = self.playback.load_seq;
+        self.playback.load_seq += 1;
+        self.playback.pending_wanted_context = Some(Some(context_uri.clone()));
+        self.playback.load_in_flight = true;
+        self.target = Target::Local;
+        self.playback.context_uri = Some(context_uri.clone());
+        self.start_local_player();
+        if !self.local_ready() {
+            self.playback.load_seq = prev_load_seq;
+            return;
+        }
+        // The Web API only accepts album/artist/playlist contexts; the Liked
+        // collection URI is librespot-internal. Locally it works as a context,
+        // remotely we fall back to the loaded tracks as an explicit list.
+        if context_uri.contains(":collection") && !self.liked.is_empty() {
+            let mut uris: Vec<String> = self.liked.iter().map(|t| t.uri.clone()).collect();
+            if let Some(offset) = &offset_uri {
+                uris.retain(|u| u != offset);
+                uris.insert(0, offset.clone());
+            }
+            self.local_cmd(PlayerCmd::Load {
+                context: None,
+                tracks: Some(uris),
+                offset_uri: None,
+                seq: self.playback.load_seq,
+            });
+            return;
+        }
+        self.local_cmd(PlayerCmd::Load {
+            context: Some(context_uri),
+            tracks: None,
+            offset_uri,
+            seq: self.playback.load_seq,
+        });
+    }
+
+    pub fn play_uris(&mut self, uris: Vec<String>) {
+        if self.playback.pending_prev_context.is_none() {
+            self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+            self.playback.pending_prev_target = Some(self.target.clone());
+        }
+        self.supersede_pending(true);
+        let prev_load_seq = self.playback.load_seq;
+        self.playback.load_seq += 1;
+        self.playback.pending_wanted_context = Some(None);
+        self.playback.load_in_flight = true;
+        self.target = Target::Local;
+        self.playback.context_uri = None;
+        self.start_local_player();
+        if !self.local_ready() {
+            self.playback.load_seq = prev_load_seq;
+            return;
+        }
+        self.local_cmd(PlayerCmd::Load {
+            context: None,
+            tracks: Some(uris),
+            offset_uri: None,
+            seq: self.playback.load_seq,
+        });
+    }
+
+    /// Settle an optimistic context load: restore=(context_uri,target) rolled back
+    /// to the pre-load origin (failure/timeout paths), discard=captured origin
+    /// dropped (confirmation paths). Also drops the wanted-context stamp.
+    pub(crate) fn settle_load(&mut self, restore: bool) {
+        self.settle_load_keep(restore, false);
+    }
+
+    /// keep_wanted: timeout restore preserves the wanted-context stamp so a
+    /// late TrackStarted still stamps the load's own context, not the origin's.
+    pub(crate) fn settle_load_keep(&mut self, restore: bool, keep_wanted: bool) {
+        if restore {
+            if let Some(prev) = self.playback.pending_prev_context.take() {
+                self.playback.context_uri = prev;
+            }
+            if let Some(prev_target) = self.playback.pending_prev_target.take() {
+                self.target = prev_target;
+            }
+        } else {
+            self.playback.pending_prev_context = None;
+            self.playback.pending_prev_target = None;
+        }
+        if !keep_wanted {
+            self.playback.pending_wanted_context = None;
+            self.playback.load_in_flight = false;
+        }
+    }
+
+    /// Every new play/pause command supersedes any timed-out command: drop the
+    /// retained timeout state (and its message) so it can't outlive its command
+    /// or clear a newer command's pending state.
+    /// Transferring devices invalidates any in-flight command state: pending
+    /// spinner, rollback pair, and seqs (late local events become stale).
+    pub(crate) fn invalidate_pending(&mut self) {
+        self.clear_timed_out();
+        self.playback.play_pending = None;
+        self.playback.play_pending_since = None;
+        self.playback.cmd_seq += 1;
+        self.playback.load_seq += 1;
+        self.settle_load(false);
+    }
+
+    /// Drop retained timeout state (a skip/transfer is a newer command than
+    /// whatever timed out; its resolution must not outlive it).
+    pub(crate) fn clear_timed_out(&mut self) {
+        self.playback.timed_out_desired = None;
+        if self.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
+            self.status = None;
+        }
+    }
+
+    pub(crate) fn supersede_pending(&mut self, desired: bool) {
+        // A timed-out load still in flight keeps its wanted stamp: the timeout
+        // message invites a transport retry press, and that press must not
+        // destroy the context the loader's late confirmation will stamp.
+        // (Load sites overwrite wanted right after superseding, so preserving
+        // here only affects transport presses; thread FIFO keeps Load first.)
+        let keep_wanted =
+            self.playback.load_in_flight && self.playback.timed_out_desired.is_some();
+        self.playback.timed_out_desired = None;
+        if !keep_wanted {
+            self.playback.pending_wanted_context = None;
+        }
+        if self.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
+            self.status = None;
+        }
+        self.playback.play_pending = Some(desired);
+        self.playback.play_pending_since = Some(Instant::now());
+        self.playback.cmd_seq += 1;
+    }
+
+    /// After a start attempt: if the local player thread couldn't start, fail the
+    /// pending command loudly instead of spinning until the timeout.
+    pub(crate) fn local_ready(&mut self) -> bool {
+        if self.player_tx.is_some() {
+            return true;
+        }
+        self.playback.play_pending = None;
+        self.playback.play_pending_since = None;
+        self.settle_load(true);
+        self.status = Some("Local player unavailable \u{2014} try again in a moment.".to_string());
+        false
+    }
+
+    fn mark_pending(&mut self, playing: bool) {
+        self.supersede_pending(playing);
+    }
+
+    fn nothing_to_play(&self) -> bool {
+        self.playback.track().is_none()
+            && self.is_local_target()
+            && self.queue_uris.is_empty()
+            && self.playback.play_pending.is_none()
+    }
+
+    pub fn play(&mut self) {
+        if self.nothing_to_play() {
+            self.status = Some("Nothing to play — choose a track first".to_string());
+            return;
+        }
+        // Locally, a redundant Play (already playing, or already pending-play)
+        // produces no player event to clear pending -- return without touching
+        // the deadline instead of trapping the spinner for 10s.
+        if self.is_local_target()
+            && (self.playback.play_pending == Some(true)
+                || (self.playback.is_playing() && self.playback.play_pending.is_none()))
+        {
+            return;
+        }
+        self.mark_pending(true);
+        if self.is_local_target() {
+            self.start_local_player();
+            if !self.local_ready() {
+                return;
+            }
+            self.local_cmd(PlayerCmd::Play);
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-play", true, move |api| api.resume(device.as_deref()));
+    }
+
+    pub fn pause(&mut self) {
+        if self.playback.track().is_none() && self.playback.play_pending.is_none() {
+            return;
+        }
+        if self.is_local_target()
+            && (self.playback.play_pending == Some(false)
+                || (!self.playback.is_playing() && self.playback.play_pending.is_none()))
+        {
+            return;
+        }
+        self.mark_pending(false);
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Pause);
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-pause", true, move |api| api.pause(device.as_deref()));
+    }
+
+    pub fn play_track_in_context(&mut self, context_uri: &str, uri: &str) {
+        let is_current = self.playback.track().map(|t| t.uri == uri).unwrap_or(false);
+        let ctx_matches = context_uri.is_empty()
+            || self
+                .playback
+                .context_uri
+                .as_deref()
+                .is_some_and(|c| same_context(c, context_uri));
+        if is_current && ctx_matches {
+            self.toggle_play();
+        } else if context_uri.is_empty() {
+            self.play_uris(vec![uri.to_string()]);
+        } else {
+            self.play_context(context_uri.to_string(), Some(uri.to_string()));
+        }
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.nothing_to_play() {
+            self.status = Some("Nothing to play — choose a track first".to_string());
+            return;
+        }
+        let want = self
+            .playback
+            .play_pending
+            .map(|pending| !pending)
+            .unwrap_or_else(|| !self.playback.is_playing());
+        if want {
+            self.play();
+        } else {
+            self.pause();
+        }
+    }
+
+    /// Play a track inside a context (row button / double-click / Enter): toggles if
+    /// it is already the current track, otherwise loads the context at that track.
+    pub fn next_track(&mut self) {
+        self.clear_timed_out();
+        if self.playback.track().is_none() {
+            return;
+        }
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Next);
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-next", false, move |api| api.next(device.as_deref()));
+    }
+
+    pub fn prev_track(&mut self) {
+        self.clear_timed_out();
+        if self.playback.track().is_none() {
+            return;
+        }
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Prev);
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-prev", false, move |api| api.previous(device.as_deref()));
+    }
+
+    pub fn seek_ms(&mut self, position_ms: u64) {
+        self.playback.seek_preview = None;
+        self.playback.display_ms = position_ms;
+        self.playback.anchor_ms = position_ms;
+        self.playback.anchor_at = Some(Instant::now());
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Seek(position_ms));
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-seek", false, move |api| {
+            api.seek(device.as_deref(), position_ms)
+        });
+    }
+
+    pub fn set_volume_percent(&mut self, percent: u32) {
+        self.playback.volume = percent as f32 / 100.0;
+        self.settings.volume = self.playback.volume;
+        store::save_settings(&self.settings.clone());
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Volume(self.playback.volume));
+            #[cfg(target_os = "linux")]
+            self.publish_mpris();
+            return;
+        }
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd("ferrite-volume", false, move |api| {
+            api.set_volume(device.as_deref(), percent)
+        });
+        #[cfg(target_os = "linux")]
+        self.publish_mpris();
+    }
+
+    pub fn set_shuffle_direct(&mut self, on: bool) {
+        if let Some(snap) = &mut self.playback.snapshot {
+            snap.shuffle = on;
+        }
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Shuffle(on));
+        } else {
+            let device = self.remote_device().map(str::to_string);
+            self.remote_cmd("ferrite-shuffle", false, move |api| {
+                api.set_shuffle(device.as_deref(), on)
+            });
+        }
+        #[cfg(target_os = "linux")]
+        self.publish_mpris();
+    }
+
+    pub fn toggle_shuffle(&mut self) {
+        if self.playback.track().is_none() {
+            return;
+        }
+        let on = self
+            .playback
+            .snapshot
+            .as_ref()
+            .map(|s| !s.shuffle)
+            .unwrap_or(true);
+        self.set_shuffle_direct(on);
+    }
+
+    pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        if let Some(snap) = &mut self.playback.snapshot {
+            snap.repeat = mode;
+        }
+        if self.is_local_target() {
+            self.local_cmd(PlayerCmd::Repeat(mode));
+        } else {
+            let device = self.remote_device().map(str::to_string);
+            self.remote_cmd("ferrite-repeat", false, move |api| {
+                api.set_repeat(device.as_deref(), mode)
+            });
+        }
+        #[cfg(target_os = "linux")]
+        self.publish_mpris();
+    }
+
+    pub fn cycle_repeat(&mut self) {
+        if self.playback.track().is_none() {
+            return;
+        }
+        let next = match self.playback.snapshot.as_ref().map(|s| s.repeat) {
+            Some(RepeatMode::Off) => RepeatMode::Context,
+            Some(RepeatMode::Context) => RepeatMode::Track,
+            _ => RepeatMode::Off,
+        };
+        self.set_repeat_mode(next);
+    }
+
+    pub fn transfer(&mut self, device_id: String) {
+        self.invalidate_pending();
+        let ours = store::ensure_device_id(&mut self.settings);
+        if device_id == ours {
+            self.target = Target::Local;
+            self.start_local_player();
+            self.local_cmd(PlayerCmd::TransferHere(self.playback.load_seq));
+            if self.audio_dirty {
+                // Delayed well past activate()'s 900ms settle + transfer send
+                // so the rebuild can't abort the transfer mid-flight.
+                self.schedule_player_restart_after(Duration::from_millis(2500));
+            }
+            return;
+        }
+        self.target = Target::Remote(device_id.clone());
+        self.local_cmd(PlayerCmd::Pause);
+        self.remote_cmd("ferrite-transfer", false, move |api| api.transfer(&device_id));
+    }
+
+    /// "Play on this computer" from the device picker (before Ferrite's device exists).
+    pub fn play_here(&mut self) {
+        self.invalidate_pending();
+        self.target = Target::Local;
+        self.start_local_player();
+        self.local_cmd(PlayerCmd::TransferHere(self.playback.load_seq));
+        if self.audio_dirty {
+            self.schedule_player_restart_after(Duration::from_millis(2500));
+        }
+    }
+
+    pub fn toggle_mute(&mut self) {
+        let pct = volume_pct(self.playback.volume);
+        if pct > 0 {
+            self.playback.prev_volume = self.playback.volume;
+            self.set_volume_percent(0);
+        } else {
+            let restore_pct = if self.playback.prev_volume > 0.0 {
+                volume_pct(self.playback.prev_volume).max(1)
+            } else {
+                50
+            };
+            self.set_volume_percent(restore_pct);
+        }
+    }
+
+    // -- local player events -------------------------------------------------------
+}

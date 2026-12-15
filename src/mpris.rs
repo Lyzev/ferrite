@@ -1,0 +1,405 @@
+//! Linux MPRIS player (`org.mpris.MediaPlayer2.ferrite`): hardware media keys,
+//! shell media widgets, and `playerctl` control Ferrite unfocused. Methods land in
+//! `State` via `AppHandle`; property getters read the snapshot `State` publishes on
+//! every playback change (Position interpolates from the anchor, clients poll it).
+
+use crate::state::State;
+use rune::AppHandle;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use zbus::object_server::SignalEmitter;
+use zbus::zvariant::{ObjectPath, OwnedValue, Value};
+use zbus::{Connection, interface};
+
+#[derive(Clone, Default)]
+pub struct MprisSnapshot {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub art_url: String,
+    pub track_id: String,
+    pub duration_ms: u64,
+    pub playing: bool,
+    pub shuffle: bool,
+    pub repeat: String, // "None" | "Playlist" | "Track"
+    pub volume: f64,
+    pub anchor_ms: u64,
+    pub anchor_at: Option<Instant>,
+}
+
+impl MprisSnapshot {
+    pub fn position_ms(&self) -> u64 {
+        let pos = match self.anchor_at {
+            Some(at) if self.playing => self.anchor_ms + at.elapsed().as_millis() as u64,
+            _ => self.anchor_ms,
+        };
+        pos.min(if self.duration_ms == 0 {
+            pos
+        } else {
+            self.duration_ms
+        })
+    }
+
+    pub fn playback_status(&self) -> &'static str {
+        if self.track_id.is_empty() {
+            "Stopped"
+        } else if self.playing {
+            "Playing"
+        } else {
+            "Paused"
+        }
+    }
+
+    fn fingerprint(&self) -> String {
+        format!(
+            "{}|{}|{}|{}|{}|{:.3}|{}",
+            self.track_id,
+            self.playing,
+            self.shuffle,
+            self.repeat,
+            self.duration_ms,
+            self.volume,
+            self.title
+        )
+    }
+}
+
+pub type SharedSnapshot = Arc<Mutex<MprisSnapshot>>;
+
+impl State {
+    pub fn start_mpris(&mut self) {
+        if self.mpris_started {
+            return;
+        }
+        self.mpris_started = true;
+        let Some(handle) = self.handle() else { return };
+        spawn(handle, self.mpris.clone());
+    }
+
+    /// Copy current playback state into the snapshot MPRIS getters read.
+    pub fn publish_mpris(&self) {
+        let snap = &self.playback.snapshot;
+        let (title, artist, album, art_url, track_id, duration_ms) =
+            match snap.as_ref().and_then(|sn| sn.track.as_ref()) {
+                Some(tr) => (
+                    tr.title.clone(),
+                    tr.artist.clone(),
+                    tr.album_title.clone(),
+                    tr.art(300).unwrap_or_default(),
+                    tr.id.clone(),
+                    tr.duration_ms,
+                ),
+                None => (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    0,
+                ),
+            };
+        let mut out = self.mpris.lock().unwrap_or_else(|e| e.into_inner());
+        out.title = title;
+        out.artist = artist;
+        out.album = album;
+        out.art_url = art_url;
+        out.track_id = track_id;
+        out.duration_ms = duration_ms;
+        out.playing = self.playback.is_playing();
+        out.shuffle = snap.as_ref().map(|sn| sn.shuffle).unwrap_or(false);
+        out.repeat = match snap.as_ref().map(|sn| sn.repeat) {
+            Some(crate::model::RepeatMode::Context) => "Playlist".to_string(),
+            Some(crate::model::RepeatMode::Track) => "Track".to_string(),
+            _ => "None".to_string(),
+        };
+        out.volume = self.playback.volume as f64;
+        out.anchor_ms = self.playback.anchor_ms;
+        out.anchor_at = self.playback.anchor_at;
+    }
+}
+
+struct PlayerIface {
+    handle: AppHandle<State>,
+    snap: SharedSnapshot,
+}
+
+impl PlayerIface {
+    fn update<F>(&self, f: F)
+    where
+        F: FnOnce(&mut State, &mut rune::Tx) + Send + 'static,
+    {
+        self.handle.update(f);
+    }
+    fn snapshot(&self) -> MprisSnapshot {
+        self.snap.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[interface(name = "org.mpris.MediaPlayer2.Player")]
+impl PlayerIface {
+    fn play(&self) {
+        self.update(|s, _| s.play());
+    }
+    fn pause(&self) {
+        self.update(|s, _| s.pause());
+    }
+    fn play_pause(&self) {
+        self.update(|s, _| s.toggle_play());
+    }
+    fn stop(&self) {
+        self.update(|s, _| s.pause());
+    }
+    fn next(&self) {
+        self.update(|s, _| s.next_track());
+    }
+    fn previous(&self) {
+        self.update(|s, _| s.prev_track());
+    }
+    fn seek(&self, offset: i64) {
+        let pos = self.snapshot().position_ms() as i64 + offset / 1000;
+        let pos = pos.max(0) as u64;
+        self.update(move |s, _| s.seek_ms(pos));
+    }
+    fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
+        let snap = self.snapshot();
+        let path = track_id.as_str();
+        if !snap.track_id.is_empty() && path.ends_with(&snap.track_id) {
+            let pos = (position / 1000).max(0) as u64;
+            self.update(move |s, _| s.seek_ms(pos));
+        }
+    }
+    fn open_uri(&self, uri: String) {
+        self.update(move |s, _| {
+            if let Some(id) = uri.strip_prefix("spotify:track:") {
+                s.play_uris(vec![format!("spotify:track:{id}")]);
+            } else if uri.starts_with("spotify:playlist:") || uri.starts_with("spotify:album:") {
+                s.play_context(uri.clone(), None);
+            } else if let Some(id) = uri.strip_prefix("spotify:artist:") {
+                s.open_artist(id.to_string());
+            }
+        });
+    }
+
+    #[zbus(property)]
+    fn playback_status(&self) -> String {
+        self.snapshot().playback_status().to_string()
+    }
+
+    #[zbus(property)]
+    fn loop_status(&self) -> String {
+        self.snapshot().repeat.clone()
+    }
+    #[zbus(property)]
+    fn set_loop_status(&self, value: String) {
+        let mode = match value.as_str() {
+            "Playlist" => crate::model::RepeatMode::Context,
+            "Track" => crate::model::RepeatMode::Track,
+            _ => crate::model::RepeatMode::Off,
+        };
+        self.update(move |s, _| s.set_repeat_mode(mode));
+    }
+
+    #[zbus(property)]
+    fn shuffle(&self) -> bool {
+        self.snapshot().shuffle
+    }
+    #[zbus(property)]
+    fn set_shuffle(&self, value: bool) {
+        self.update(move |s, _| s.set_shuffle_direct(value));
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> HashMap<String, OwnedValue> {
+        let snap = self.snapshot();
+        let mut m: HashMap<String, OwnedValue> = HashMap::new();
+        let mut put = |k: &str, v: Value<'_>| {
+            if let Ok(owned) = OwnedValue::try_from(v) {
+                m.insert(k.to_string(), owned);
+            }
+        };
+        if !snap.track_id.is_empty() {
+            let path = format!("/com/ferrite/track/{}", snap.track_id);
+            if let Ok(path) = ObjectPath::try_from(path.as_str()) {
+                put("mpris:trackid", Value::ObjectPath(path));
+            }
+            put("mpris:length", Value::I64(snap.duration_ms as i64 * 1000));
+            put("xesam:title", Value::from(snap.title.clone()));
+            put("xesam:artist", Value::from(vec![snap.artist.clone()]));
+            put("xesam:album", Value::from(snap.album.clone()));
+            put(
+                "xesam:url",
+                Value::from(format!("spotify:track:{}", snap.track_id)),
+            );
+            if !snap.art_url.is_empty() {
+                put("xesam:artUrl", Value::from(snap.art_url.clone()));
+            }
+        }
+        m
+    }
+
+    #[zbus(property)]
+    fn position(&self) -> i64 {
+        self.snapshot().position_ms() as i64 * 1000
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        1.0
+    }
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn volume(&self) -> f64 {
+        self.snapshot().volume
+    }
+    #[zbus(property)]
+    fn set_volume(&self, value: f64) {
+        let pct = (value.clamp(0.0, 1.0) * 100.0) as u32;
+        self.update(move |s, _| s.set_volume_percent(pct));
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        !self.snapshot().track_id.is_empty()
+    }
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        !self.snapshot().track_id.is_empty()
+    }
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        !self.snapshot().track_id.is_empty()
+    }
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        !self.snapshot().track_id.is_empty()
+    }
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        !self.snapshot().track_id.is_empty()
+    }
+    #[zbus(property)]
+    fn can_control(&self) -> bool {
+        true
+    }
+}
+
+struct RootIface {
+    handle: AppHandle<State>,
+}
+
+#[interface(name = "org.mpris.MediaPlayer2")]
+impl RootIface {
+    fn raise(&self) {}
+    fn quit(&self) {
+        self.handle.update(|_s, tx| tx.quit());
+    }
+
+    #[zbus(property)]
+    fn can_quit(&self) -> bool {
+        true
+    }
+    #[zbus(property)]
+    fn can_raise(&self) -> bool {
+        false
+    }
+    #[zbus(property)]
+    fn can_set_fullscreen(&self) -> bool {
+        false
+    }
+    #[zbus(property)]
+    fn has_track_list(&self) -> bool {
+        false
+    }
+    #[zbus(property)]
+    fn identity(&self) -> String {
+        "Ferrite".to_string()
+    }
+    #[zbus(property)]
+    fn desktop_entry(&self) -> String {
+        "dev.ferrite.Ferrite".to_string()
+    }
+    #[zbus(property)]
+    fn supported_uri_schemes(&self) -> Vec<String> {
+        vec!["spotify".to_string()]
+    }
+    #[zbus(property)]
+    fn supported_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub fn spawn(handle: AppHandle<State>, snap: SharedSnapshot) {
+    std::thread::spawn(move || {
+        async_io::block_on(async move {
+            if let Err(e) = serve(handle, snap).await {
+                eprintln!("ferrite: MPRIS unavailable: {e}");
+            }
+        });
+    });
+}
+
+async fn serve(handle: AppHandle<State>, snap: SharedSnapshot) -> zbus::Result<()> {
+    let conn = Connection::session().await?;
+    let server = conn.object_server();
+    server
+        .at(
+            "/org/mpris/MediaPlayer2",
+            PlayerIface {
+                handle: handle.clone(),
+                snap: snap.clone(),
+            },
+        )
+        .await?;
+    server
+        .at("/org/mpris/MediaPlayer2", RootIface { handle })
+        .await?;
+    conn.request_name("org.mpris.MediaPlayer2.ferrite").await?;
+    let emitter = SignalEmitter::new(&conn, "/org/mpris/MediaPlayer2")?;
+    let mut last = String::new();
+    loop {
+        async_io::Timer::after(std::time::Duration::from_millis(250)).await;
+        let cur = snap.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let fp = cur.fingerprint();
+        if fp != last {
+            last = fp;
+            let mut changed: HashMap<String, OwnedValue> = HashMap::new();
+            let mut put = |k: &str, v: Value<'_>| {
+                if let Ok(owned) = OwnedValue::try_from(v) {
+                    changed.insert(k.to_string(), owned);
+                }
+            };
+            put(
+                "PlaybackStatus",
+                Value::from(cur.playback_status().to_string()),
+            );
+            put("LoopStatus", Value::from(cur.repeat.clone()));
+            put("Shuffle", Value::Bool(cur.shuffle));
+            put("Volume", Value::from(cur.volume));
+            put("CanPlay", Value::Bool(!cur.track_id.is_empty()));
+            put("CanPause", Value::Bool(!cur.track_id.is_empty()));
+            put("CanGoNext", Value::Bool(!cur.track_id.is_empty()));
+            put("CanGoPrevious", Value::Bool(!cur.track_id.is_empty()));
+            put("CanSeek", Value::Bool(!cur.track_id.is_empty()));
+            emitter
+                .emit(
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(
+                        "org.mpris.MediaPlayer2.Player",
+                        changed,
+                        Vec::<String>::new(),
+                    ),
+                )
+                .await?;
+        }
+    }
+}

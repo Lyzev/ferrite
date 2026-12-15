@@ -1,0 +1,353 @@
+//! Persistence: settings.json in the platform config dir (atomic write), the Spotify
+//! refresh token in the OS credential store (file fallback where no keyring exists),
+//! and Ferrite's cache dir. Nothing secret ever lands in settings.json.
+
+use crate::eq::{CustomPreset, EqSettings};
+use rand::RngCore;
+use rune::credentials::{CredentialError, Credentials};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+const SERVICE: &str = "dev.ferrite.spotify";
+const ACCOUNT: &str = "refresh";
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
+    #[serde(default)]
+    pub force_dark: bool,
+    /// Persistent Spotify Connect device id (stable across launches so phones remember us).
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
+    #[serde(default = "default_bitrate")]
+    pub bitrate: u32,
+    #[serde(default = "default_true")]
+    pub gapless: bool,
+    #[serde(default)]
+    pub normalisation: bool,
+    /// "auto" | "track" | "album" (librespot NormalisationType).
+    #[serde(default = "default_normalisation_type")]
+    pub normalisation_type: String,
+    /// dB offset added to Spotify's per-track normalization gain.
+    #[serde(default)]
+    pub normalisation_pregain_db: f64,
+    #[serde(default)]
+    pub eq: EqSettings,
+    #[serde(default)]
+    pub custom_presets: Vec<CustomPreset>,
+    /// Cached /me profile so later logins skip the profile endpoint entirely
+    /// (it has its own small quota bucket and 429s long before others do).
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+}
+
+fn default_device_name() -> String {
+    "Ferrite".to_string()
+}
+
+fn default_volume() -> f32 {
+    0.8
+}
+
+fn default_bitrate() -> u32 {
+    320
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_normalisation_type() -> String {
+    "auto".to_string()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            client_id: None,
+            device_name: default_device_name(),
+            force_dark: false,
+            device_id: None,
+            volume: default_volume(),
+            bitrate: default_bitrate(),
+            gapless: true,
+            normalisation: false,
+            normalisation_type: default_normalisation_type(),
+            normalisation_pregain_db: 0.0,
+            eq: EqSettings::default(),
+            custom_presets: Vec::new(),
+            profile_name: None,
+            profile_id: None,
+        }
+    }
+}
+
+/// Returns the persisted device id, generating + saving a fresh UUIDv4 if absent.
+pub fn ensure_device_id(settings: &mut Settings) -> String {
+    if let Some(id) = &settings.device_id {
+        return id.clone();
+    }
+    let mut bytes = [0u8; 16];
+    rand::rng().fill_bytes(&mut bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let id = format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    );
+    settings.device_id = Some(id.clone());
+    save_settings(settings);
+    id
+}
+
+pub fn config_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("ferrite")
+}
+
+fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
+}
+
+pub fn load_settings() -> Settings {
+    let mut settings: Settings = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    // Normalize hand-edited values so the UI and player agree on what's set.
+    if !matches!(
+        settings.normalisation_type.as_str(),
+        "auto" | "track" | "album"
+    ) {
+        settings.normalisation_type = default_normalisation_type();
+    }
+    settings.normalisation_pregain_db =
+        settings.normalisation_pregain_db.clamp(-12.0, 12.0);
+    settings
+}
+
+pub fn save_settings(settings: &Settings) {
+    let dir = config_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let tmp = dir.join("settings.json.tmp");
+    if let Ok(raw) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(&tmp, raw);
+        let _ = std::fs::rename(&tmp, settings_path());
+    }
+}
+
+/// Refresh-token file, used only when the platform has no credential store
+/// (e.g. a Linux desktop with no Secret Service provider running).
+fn token_path() -> PathBuf {
+    config_dir().join("token.json")
+}
+
+fn encode_token(client_id: &str, refresh: &str) -> Vec<u8> {
+    format!("{client_id}\n{refresh}").into_bytes()
+}
+
+fn decode_token(bytes: &[u8]) -> Option<(String, String)> {
+    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let (client_id, refresh) = text.split_once('\n')?;
+    Some((client_id.to_string(), refresh.trim().to_string()))
+}
+
+/// Serializes every credential mutation (login save, token-refresh save,
+/// sign-out clear) and generations writes: clearing bumps the generation so a
+/// delayed save from a previous session can never resurrect a signed-out
+/// credential or overwrite a newer account's token.
+static TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static TOKEN_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bumped ONLY by clear_refresh_token (sign-out). Login saves key off this so a
+/// background refresh-save bumping TOKEN_GEN can't stale-out an explicit login.
+static CLEAR_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn token_generation() -> u64 {
+    let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TOKEN_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn clear_generation() -> u64 {
+    CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Login-path save: valid iff no sign-out clear happened since `clear_gen` was
+/// captured; successful writes bump TOKEN_GEN like any other save.
+pub fn save_refresh_token_clear_gen(
+    client_id: &str,
+    refresh: &str,
+    clear_gen: u64,
+) -> SaveOutcome {
+    let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if clear_gen != CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return SaveOutcome::Stale;
+    }
+    if save_refresh_token_locked(client_id, refresh) {
+        let new_gen = TOKEN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        SaveOutcome::Saved(new_gen)
+    } else {
+        SaveOutcome::Failed
+    }
+}
+
+/// Outcome of a generation-guarded credential save.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Written; carries the NEW generation the writer must adopt.
+    Saved(u64),
+    /// A clear/other save already invalidated this writer -- silently skip.
+    Stale,
+    /// The write itself failed (keyring error); the credential is not stored.
+    Failed,
+}
+
+pub fn save_refresh_token_gen(client_id: &str, refresh: &str, generation: u64) -> SaveOutcome {
+    let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if generation != TOKEN_GEN.load(std::sync::atomic::Ordering::SeqCst) {
+        return SaveOutcome::Stale;
+    }
+    if save_refresh_token_locked(client_id, refresh) {
+        let new_gen = TOKEN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        SaveOutcome::Saved(new_gen)
+    } else {
+        SaveOutcome::Failed
+    }
+}
+
+fn save_refresh_token_locked(client_id: &str, refresh: &str) -> bool {
+    let secret = encode_token(client_id, refresh);
+    match Credentials::system().write(SERVICE, ACCOUNT, &secret) {
+        Ok(()) => true,
+        Err(CredentialError::Unsupported) => {
+            let _ = std::fs::create_dir_all(config_dir());
+            let path = token_path();
+            if std::fs::write(&path, &secret).is_ok() {
+                restrict_permissions(&path);
+                true
+            } else {
+                eprintln!("ferrite: could not save refresh token file");
+                false
+            }
+        }
+        Err(e) => {
+            eprintln!("ferrite: could not save refresh token: {e}");
+            false
+        }
+    }
+}
+
+pub fn load_refresh_token() -> Option<(String, String)> {
+    match Credentials::system().read(SERVICE) {
+        Ok(Some(cred)) => decode_token(cred.secret()),
+        // No stored credential (or no store at all): fall back to the file copy.
+        Ok(None) | Err(CredentialError::Unsupported) => std::fs::read(token_path())
+            .ok()
+            .and_then(|b| decode_token(&b)),
+        Err(e) => {
+            eprintln!("ferrite: could not read refresh token: {e}");
+            None
+        }
+    }
+}
+
+pub fn clear_refresh_token() {
+    let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    TOKEN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    CLEAR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = Credentials::system().delete(SERVICE);
+    let _ = std::fs::remove_file(token_path());
+}
+
+#[cfg(unix)]
+fn restrict_permissions(path: &PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_permissions(_path: &PathBuf) {}
+
+/// A library list persisted to disk (stale-while-revalidate): Personal-tier endpoint
+/// quotas are small and exhausting one must degrade to last-known data, not empty pages.
+#[derive(Serialize, Deserialize)]
+pub struct CachedList<T> {
+    pub saved_at: u64,
+    pub total: u32,
+    pub items: Vec<T>,
+    /// Liked Songs only: server offset the items were fetched up to (0 elsewhere).
+    #[serde(default)]
+    pub server_offset: u32,
+    /// Liked Songs only: acked likes not yet present in `items` (snap total).
+    #[serde(default)]
+    pub unlisted: Vec<String>,
+}
+
+pub fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn cached_path(name: &str) -> PathBuf {
+    cache_dir().join(format!("{name}.json"))
+}
+
+pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedList<T>> {
+    let raw = std::fs::read_to_string(cached_path(name)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_cached<T: Serialize>(name: &str, list: &CachedList<T>) {
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(raw) = serde_json::to_string(list) {
+        let tmp = dir.join(format!("{name}.json.tmp"));
+        let _ = std::fs::write(&tmp, raw);
+        let _ = std::fs::rename(tmp, cached_path(name));
+    }
+}
+
+pub fn cache_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(|| PathBuf::from(".cache"))
+        .join("ferrite")
+}
+
+/// Raw album-art bytes keyed by a stable FNV-1a hash of the URL (decode stays in img.rs;
+/// the cache stores exactly what the CDN sent).
+fn art_path(url: &str) -> PathBuf {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in url.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    cache_dir().join("img").join(format!("{hash:016x}.bin"))
+}
+
+pub fn read_art(url: &str) -> Option<Vec<u8>> {
+    std::fs::read(art_path(url)).ok()
+}
+
+pub fn write_art(url: &str, bytes: &[u8]) {
+    let path = art_path(url);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, bytes);
+}

@@ -1,0 +1,157 @@
+use crate::api::Client;
+use crate::model::*;
+use serde::Deserialize;
+
+impl Client {
+    // -- player (remote devices; local engine arrives in M3) ----------------------
+
+    pub fn player(&self) -> Result<Option<PlayerSnapshot>, String> {
+        match self.request("GET", "/me/player", None) {
+            Ok(resp) => {
+                if resp.status() == 204 {
+                    return Ok(None);
+                }
+                let raw: RawPlayer = resp
+                    .into_json()
+                    .map_err(|_| "Couldn't read the player state. Try again in a moment.".to_string())?;
+                Ok(Some(raw.into_snapshot()))
+            }
+            Err(e) if e == "NO_DEVICE" => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn devices(&self) -> Result<Vec<Device>, String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            devices: Vec<RawDevice>,
+        }
+        let wrap: Wrap = self.get("/me/player/devices")?;
+        Ok(wrap.devices.iter().map(Device::from).collect())
+    }
+
+    pub fn pause(&self, device: Option<&str>) -> Result<(), String> {
+        self.send("PUT", &Self::with_device("/me/player/pause", device), None)
+    }
+
+    pub fn resume(&self, device: Option<&str>) -> Result<(), String> {
+        self.send(
+            "PUT",
+            &Self::with_device("/me/player/play", device),
+            Some("{}".to_string()),
+        )
+    }
+
+    pub fn next(&self, device: Option<&str>) -> Result<(), String> {
+        self.send("POST", &Self::with_device("/me/player/next", device), None)
+    }
+
+    pub fn previous(&self, device: Option<&str>) -> Result<(), String> {
+        self.send(
+            "POST",
+            &Self::with_device("/me/player/previous", device),
+            None,
+        )
+    }
+
+    pub fn seek(&self, device: Option<&str>, position_ms: u64) -> Result<(), String> {
+        let dev = device
+            .map(|d| format!("device_id={d}&"))
+            .unwrap_or_default();
+        self.send(
+            "PUT",
+            &format!("/me/player/seek?{dev}position_ms={position_ms}"),
+            None,
+        )
+    }
+
+    pub fn set_volume(&self, device: Option<&str>, percent: u32) -> Result<(), String> {
+        let dev = device
+            .map(|d| format!("&device_id={d}"))
+            .unwrap_or_default();
+        self.send(
+            "PUT",
+            &format!("/me/player/volume?volume_percent={percent}{dev}"),
+            None,
+        )
+    }
+
+    pub fn set_shuffle(&self, device: Option<&str>, on: bool) -> Result<(), String> {
+        let dev = device
+            .map(|d| format!("&device_id={d}"))
+            .unwrap_or_default();
+        self.send("PUT", &format!("/me/player/shuffle?state={on}{dev}"), None)
+    }
+
+    pub fn set_repeat(&self, device: Option<&str>, mode: RepeatMode) -> Result<(), String> {
+        let state = match mode {
+            RepeatMode::Off => "off",
+            RepeatMode::Context => "context",
+            RepeatMode::Track => "track",
+        };
+        let dev = device
+            .map(|d| format!("&device_id={d}"))
+            .unwrap_or_default();
+        self.send(
+            "PUT",
+            &format!("/me/player/repeat?state={state}{dev}"),
+            None,
+        )
+    }
+
+    pub fn transfer(&self, device_id: &str) -> Result<(), String> {
+        let body = serde_json::json!({ "device_ids": [device_id], "play": true }).to_string();
+        self.send("PUT", "/me/player", Some(body))
+    }
+
+    pub fn queue(&self) -> Result<(Option<TrackRow>, Vec<TrackRow>), String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            queue: Vec<RawTrack>,
+            #[serde(default)]
+            currently_playing: Option<RawTrack>,
+        }
+        let wrap: Wrap = self.get("/me/player/queue")?;
+        // Keep 1:1 alignment with the API's queue order: rows we cannot identify
+        // become placeholders instead of being dropped (dropping would shift every
+        // later row's index and make queue jumps land on the wrong track).
+        let placeholder = |raw: &RawTrack| TrackRow {
+            id: raw.id.clone(),
+            uri: raw.uri.clone(),
+            title: "Unavailable track".to_string(),
+            artist: String::new(),
+            album_title: String::new(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms: raw.duration_ms,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        };
+        let current = wrap
+            .currently_playing
+            .as_ref()
+            .and_then(|t| row_from(t, None).or_else(|| Some(placeholder(t))));
+        let tracks = wrap
+            .queue
+            .iter()
+            .map(|t| row_from(t, None).unwrap_or_else(|| placeholder(t)))
+            .collect();
+        Ok((current, tracks))
+    }
+}
+
+impl Client {
+    pub fn play_uris(&self, device: Option<&str>, uris: &[String]) -> Result<(), String> {
+        let body = serde_json::json!({ "uris": uris }).to_string();
+        self.send("PUT", &Self::with_device("/me/player/play", device), Some(body))
+    }
+
+    pub fn queue_add(&self, device: Option<&str>, uri: &str) -> Result<(), String> {
+        let dev = device
+            .map(|d| format!("&device_id={d}"))
+            .unwrap_or_default();
+        self.send("POST", &format!("/me/player/queue?uri={uri}{dev}"), None)
+    }
+}
