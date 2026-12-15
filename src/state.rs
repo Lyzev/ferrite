@@ -9,6 +9,7 @@ use crate::model::*;
 use crate::playback::PlaybackState;
 use crate::store::{self, Settings};
 use rune::{AppHandle, Latest, TextEdit, Tx};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,7 +65,7 @@ pub enum ListKind {
     ArtistAlbums,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Detail {
     Playlist {
         id: String,
@@ -85,6 +86,14 @@ pub enum Detail {
         albums: Vec<AlbumSummary>,
         total: u32,
     },
+}
+
+/// Disk-cache wrapper for a loaded detail page (stale-while-revalidate:
+/// rendered instantly on open, refreshed by the background fetch).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct DetailCacheEntry {
+    pub saved_at: u64,
+    pub detail: Detail,
 }
 
 /// Memoized track-list snapshot: (source ptr, len, version, rows).
@@ -145,6 +154,8 @@ pub struct State {
     pub liked_writer:
         std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::library::LikedSaveMsg>>>,
     pub liked_blob: std::cell::RefCell<LikedBlob>,
+    /// Detail prefetches in flight: (kind, id), kind 0=playlist 1=album 2=artist.
+    pub detail_prefetching: std::sync::Mutex<std::collections::HashSet<(u8, String)>>,
     /// Liked disk-cache load (async): in flight / attempted this session.
     pub liked_cache_loading: bool,
     pub liked_cache_done: bool,
@@ -288,6 +299,7 @@ impl State {
             liked_cache_seq: 0,
             liked_writer: std::sync::Mutex::new(None),
             liked_blob: std::cell::RefCell::new(None),
+            detail_prefetching: std::sync::Mutex::new(std::collections::HashSet::new()),
             liked_cache_loading: false,
             liked_cache_done: false,
             liked_total: 0,

@@ -346,6 +346,21 @@ pub fn save_cached_slice<T: Serialize>(
     }
 }
 
+pub fn load_json_cache<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
+    let raw = std::fs::read_to_string(cached_path(name)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_json_cache<T: Serialize>(name: &str, value: &T) {
+    let dir = cache_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(raw) = serde_json::to_string(value) {
+        let tmp = dir.join(format!("{name}.json.tmp"));
+        let _ = std::fs::write(&tmp, raw);
+        let _ = std::fs::rename(tmp, cached_path(name));
+    }
+}
+
 pub fn cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
