@@ -1,0 +1,796 @@
+//! App state: everything the view reads, plus login/library/search flows. Background
+//! work lands via `AppHandle::update_if` (per-resource seq guards); `poll` drains the
+//! search `Latest` and drives remote-player polling (see playback.rs).
+
+use crate::api::{Client, Profile};
+use crate::img::ArtStore;
+use crate::login::env_client_id;
+use crate::model::*;
+use crate::playback::PlaybackState;
+use crate::store::{self, Settings};
+use rune::{AppHandle, Latest, TextEdit, Tx};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Right-click menu anchored state: the track, where it was pressed, and the
+/// playback context it was pressed in (for Play / Remove-from-playlist).
+pub struct TrackMenu {
+    pub track: TrackRow,
+    pub press: rune::PointerPress,
+    pub context_uri: String,
+    pub playlist_id: Option<String>,
+    /// "Add to playlist…" submenu open (kit submenu state).
+    pub add_playlist_open: bool,
+}
+
+/// The track row holding keyboard focus (mirrored so Enter/Space can play it —
+/// the app-level key capture runs before the row's own handlers).
+#[derive(Clone)]
+pub struct FocusedRow {
+    pub id: String,
+    pub uri: String,
+    pub context_uri: String,
+    pub scope: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    Search,
+    Settings,
+    Eq,
+    Detail,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Pop {
+    Devices,
+    Queue,
+    Account,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ListKind {
+    Liked,
+    Playlists,
+    Albums,
+    Artists,
+    DetailTracks,
+    ArtistAlbums,
+}
+
+#[derive(Clone)]
+pub enum Detail {
+    Playlist {
+        id: String,
+        name: String,
+        description: String,
+        owner: String,
+        images: Vec<Img>,
+        total: u32,
+        tracks: Vec<TrackRow>,
+    },
+    Album {
+        album: AlbumSummary,
+        total: u32,
+        tracks: Vec<TrackRow>,
+    },
+    Artist {
+        artist: ArtistSummary,
+        albums: Vec<AlbumSummary>,
+        total: u32,
+    },
+}
+
+pub struct State {
+    pub page: Page,
+    pub display_name: Option<String>,
+    pub product: String,
+    pub user_id: String,
+    pub status: Option<String>,
+    pub busy: bool,
+    pub settings: Settings,
+    pub client_id_input: TextEdit,
+    pub device_name_input: TextEdit,
+    pub search_input: TextEdit,
+    pub liked_filter_input: TextEdit,
+    pub eq_name_input: TextEdit,
+    pub show_create_playlist: bool,
+    pub new_playlist_name: TextEdit,
+    pub search: Latest<Result<(String, SearchResults), (String, String)>>,
+    pub search_results: SearchResults,
+    pub search_ran: bool,
+    pub playlists: Vec<PlaylistSummary>,
+    pub playlists_total: u32,
+    pub home_recent: Vec<TrackRow>,
+    pub home_top_tracks: Vec<TrackRow>,
+    pub home_top_artists: Vec<ArtistSummary>,
+    pub liked: Vec<TrackRow>,
+    pub liked_total: u32,
+    pub albums: Vec<AlbumSummary>,
+    pub albums_total: u32,
+    pub artists: Vec<ArtistSummary>,
+    pub artists_total: u32,
+    pub detail: Option<Detail>,
+    pub detail_loading: bool,
+    pub devices: Vec<Device>,
+    pub queue_tracks: Vec<TrackRow>,
+    pub popover: Option<Pop>,
+    pub context_menu: Option<TrackMenu>,
+    pub origin_page: Option<Page>,
+    pub nav_history: Vec<(Page, Option<Detail>, u32)>,
+    /// Local queue URIs from Spirc SetQueue events (metadata fetched lazily).
+    pub queue_uris: Vec<String>,
+    pub playback: PlaybackState,
+    pub target: crate::playback::Target,
+    pub player_tx: Option<crate::player::CmdSender>,
+    pub eq_params: crate::eq::SharedEq,
+    #[cfg(target_os = "linux")]
+    pub mpris: crate::mpris::SharedSnapshot,
+    #[cfg(target_os = "linux")]
+    pub(crate) mpris_started: bool,
+    pub like_state: HashMap<String, bool>,
+    pub selected_id: Option<(String, String)>,
+    pub hovered_id: Option<(String, String)>,
+    pub focused_row: Option<FocusedRow>,
+    pub version: u64,
+    pub art: ArtStore,
+    api: Option<Arc<Client>>,
+    handle: Option<AppHandle<State>>,
+    pub(crate) seq: u64,
+    pub(crate) liked_seq: u64,
+    pub(crate) playlists_seq: u64,
+    pub(crate) albums_seq: u64,
+    pub(crate) artists_seq: u64,
+    pub(crate) detail_seq: u64,
+    pub devices_loading: bool,
+    pub queue_loading: bool,
+    pub creating_playlist: bool,
+    pub create_playlist_error: Option<String>,
+    pub confirm_sign_out: bool,
+    /// Account-menu-local sign-out confirm (separate from the Settings page's
+    /// `confirm_sign_out` so arming one surface never pre-arms the other).
+    pub account_confirm_sign_out: bool,
+    pub search_pending: bool,
+    pub search_query: String,
+    pub search_results_query: String,
+    pub search_filter: u8,
+    pub search_offset: u32,
+    pub search_append: bool,
+    pub home_recent_expanded: bool,
+    pub home_top_expanded: bool,
+    pub home_artists_expanded: bool,
+    pub liked_load_all: bool,
+    pub liked_removals: std::collections::HashSet<String>,
+    pub liked_raw_total: u32,
+    pub liked_unlisted_likes: std::collections::HashSet<String>,
+    pub like_gen: std::collections::HashMap<String, u64>,
+    pub liked_pending_toggles: std::collections::HashSet<String>,
+    pub liked_pending_offset: Option<u32>,
+    pub last_heart_press: Option<(Instant, f32, f32)>,
+    pub liked_server_offset: u32,
+    pub home_seq: u64,
+    pub restart_at: Option<Instant>,
+    pub audio_dirty: bool,
+    pub pending_add_uri: Option<String>,
+    pub eq_delete_confirm: Option<String>,
+    /// Curve-editor drag state: band being dragged + its pre-drag gain (cancel restore).
+    pub eq_drag_band: Option<usize>,
+    pub eq_drag_orig: Option<f32>,
+    pub login_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub login_cancelling: bool,
+    pub login_url: Option<String>,
+    pub queue_current: Option<TrackRow>,
+    pub status_dismissed: Option<String>,
+    pub status_set_at: Option<Instant>,
+    pub(crate) devices_seq: u64,
+    pub(crate) queue_seq: u64,
+    pub detail_error: Option<String>,
+    pub detail_is_artist: bool,
+    pub detail_pending: Option<(u8, String)>,
+    pub detail_next_offset: u32,
+    pub search_error: Option<String>,
+    pub search_pending_offset: u32,
+    pub search_failed_append: bool,
+    pub home_recent_failed: bool,
+    pub home_top_failed: bool,
+    pub home_artists_failed: bool,
+    pub home_recent_tried: bool,
+    pub home_top_tried: bool,
+    pub home_artists_tried: bool,
+    pub home_loading: bool,
+    pub(crate) liked_loading: bool,
+    pub(crate) playlists_loading: bool,
+    pub(crate) albums_loading: bool,
+    pub(crate) artists_loading: bool,
+    pub(crate) detail_more_loading: bool,
+}
+
+impl State {
+    pub fn new(handle: AppHandle<State>) -> Self {
+        let settings = store::load_settings();
+        let eq_params = crate::eq::shared(&settings.eq);
+        let mut playback0 = PlaybackState::default();
+        playback0.volume = settings.volume;
+        let client_id = env_client_id()
+            .or_else(|| settings.client_id.clone())
+            .unwrap_or_default();
+        Self {
+            page: Page::Liked,
+            display_name: None,
+            product: String::new(),
+            user_id: String::new(),
+            status: None,
+            busy: false,
+            device_name_input: TextEdit::new(&settings.device_name),
+            client_id_input: TextEdit::new(&client_id),
+            search_input: TextEdit::new(""),
+            liked_filter_input: TextEdit::new(""),
+            eq_name_input: TextEdit::new(""),
+            show_create_playlist: false,
+            new_playlist_name: TextEdit::new(""),
+            search: Latest::default().debounce(Duration::from_millis(150)),
+            search_results: SearchResults::default(),
+            search_ran: false,
+            playlists: Vec::new(),
+            playlists_total: 0,
+            home_recent: Vec::new(),
+            home_top_tracks: Vec::new(),
+            home_top_artists: Vec::new(),
+            liked: Vec::new(),
+            liked_total: 0,
+            albums: Vec::new(),
+            albums_total: 0,
+            artists: Vec::new(),
+            artists_total: 0,
+            detail: None,
+            detail_loading: false,
+            devices: Vec::new(),
+            queue_tracks: Vec::new(),
+            popover: None,
+            context_menu: None,
+            origin_page: None,
+            nav_history: Vec::new(),
+            queue_uris: Vec::new(),
+            playback: playback0,
+            target: crate::playback::Target::default(),
+            player_tx: None,
+            eq_params,
+            #[cfg(target_os = "linux")]
+            mpris: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::mpris::MprisSnapshot::default(),
+            )),
+            #[cfg(target_os = "linux")]
+            mpris_started: false,
+            like_state: HashMap::new(),
+            selected_id: None,
+            hovered_id: None,
+            focused_row: None,
+            version: 0,
+            art: ArtStore::default(),
+            settings,
+            api: None,
+            handle: Some(handle),
+            seq: 0,
+            liked_seq: 0,
+            playlists_seq: 0,
+            albums_seq: 0,
+            artists_seq: 0,
+            detail_seq: 0,
+            devices_loading: false,
+            queue_loading: false,
+            creating_playlist: false,
+            create_playlist_error: None,
+            confirm_sign_out: false,
+            account_confirm_sign_out: false,
+            search_pending: false,
+            search_query: String::new(),
+            search_results_query: String::new(),
+            search_filter: 0,
+            search_offset: 0,
+            search_append: false,
+            home_recent_expanded: false,
+            home_top_expanded: false,
+            home_artists_expanded: false,
+            liked_load_all: false,
+            liked_removals: std::collections::HashSet::new(),
+            liked_raw_total: 0,
+            liked_unlisted_likes: std::collections::HashSet::new(),
+            like_gen: std::collections::HashMap::new(),
+            liked_pending_toggles: std::collections::HashSet::new(),
+            liked_pending_offset: None,
+            last_heart_press: None,
+            liked_server_offset: 0,
+            home_seq: 0,
+            restart_at: None,
+            audio_dirty: false,
+            pending_add_uri: None,
+            eq_delete_confirm: None,
+            eq_drag_band: None,
+            eq_drag_orig: None,
+            login_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            login_cancelling: false,
+            login_url: None,
+            queue_current: None,
+            status_dismissed: None,
+            status_set_at: None,
+            devices_seq: 0,
+            queue_seq: 0,
+            detail_error: None,
+            detail_is_artist: false,
+            detail_pending: None,
+            detail_next_offset: 0,
+            search_error: None,
+            search_pending_offset: 0,
+            search_failed_append: false,
+            home_recent_failed: false,
+            home_top_failed: false,
+            home_artists_failed: false,
+            home_recent_tried: false,
+            home_top_tried: false,
+            home_artists_tried: false,
+            home_loading: false,
+            liked_loading: false,
+            playlists_loading: false,
+            albums_loading: false,
+            artists_loading: false,
+            detail_more_loading: false,
+        }
+    }
+
+    pub fn attach_setup(&mut self, waker: rune::Waker) {
+        self.search.set_waker(waker.clone());
+        self.art.attach_cache(rune::ImageCache::new(waker));
+    }
+
+    pub fn dark(&self, system_dark: bool) -> bool {
+        self.settings.force_dark || system_dark
+    }
+
+    pub fn api(&self) -> Option<Arc<Client>> {
+        self.api.clone()
+    }
+
+    pub fn handle(&self) -> Option<AppHandle<State>> {
+        self.handle.clone()
+    }
+
+    pub fn liked_context_uri(&self) -> String {
+        if self.user_id.is_empty() {
+            "spotify:collection:liked".to_string()
+        } else {
+            format!("spotify:user:{}:collection", self.user_id)
+        }
+    }
+
+    pub fn save_settings_from_inputs(&mut self) {
+        let client_id = self.client_id_input.text.trim().to_string();
+        self.settings.client_id = (!client_id.is_empty()).then_some(client_id);
+        let name = self.device_name_input.text.trim().to_string();
+        self.settings.device_name = if name.is_empty() {
+            "Ferrite".to_string()
+        } else {
+            name
+        };
+        store::save_settings(&self.settings.clone());
+    }
+
+    pub(crate) fn apply_login(&mut self, client: Arc<Client>, profile: Profile) {
+        self.user_id = profile.id.clone();
+        self.display_name = Some(profile.display_name.clone());
+        self.product = profile.product.clone();
+        if !profile.id.is_empty() && !profile.display_name.is_empty() {
+            self.settings.profile_id = Some(profile.id.clone());
+            self.settings.profile_name = Some(profile.display_name.clone());
+            store::save_settings(&self.settings.clone());
+        }
+        self.api = Some(client);
+        self.login_url = None;
+        self.queue_uris.clear();
+        self.status = None;
+        self.status_set_at = None;
+        self.busy = false;
+        // Land on a populated page (whichever is showing) with live playback state.
+        match self.page {
+            Page::Playlists => self.ensure_playlists(),
+            Page::Albums => self.ensure_albums(),
+            Page::Artists => self.ensure_artists(),
+            _ => self.ensure_liked(),
+        }
+        self.refresh_player();
+        #[cfg(target_os = "linux")]
+        self.start_mpris();
+    }
+
+    // -- navigation & library loads --------------------------------------------
+
+    pub fn open_page(&mut self, page: Page) {
+        self.context_menu = None;
+        self.status = None;
+        self.status_set_at = None;
+        self.confirm_sign_out = false;
+        self.account_confirm_sign_out = false;
+        self.selected_id = None;
+        self.hovered_id = None;
+        self.focused_row = None;
+        if page != Page::Detail {
+            self.detail_seq += 1;
+            self.detail_loading = false;
+            self.detail_more_loading = false;
+            self.detail_error = None;
+            self.detail_pending = None;
+        }
+        if page != Page::Detail {
+            self.nav_history.clear();
+        }
+        self.page = page;
+        self.popover = None;
+        match page {
+            Page::Home => self.ensure_home(),
+            Page::Liked => self.ensure_liked(),
+            Page::Playlists => self.ensure_playlists(),
+            Page::Albums => self.ensure_albums(),
+            Page::Artists => self.ensure_artists(),
+            _ => {}
+        }
+    }
+
+    pub fn on_search_edit(&mut self) {
+        self.focused_row = None;
+        let query = self.search_input.text.trim().to_string();
+        self.search_query = query.clone();
+        self.search_offset = 0;
+        self.search_pending_offset = 0;
+        self.search_append = false;
+        if query.chars().count() < 2 {
+            // Cancel in-flight work so a late landing can't resurrect results
+            // for a query the user has already cleared.
+            self.search.cancel();
+            self.search_pending = false;
+            self.search_error = None;
+            if self.search_ran || !self.search_results.tracks.is_empty() {
+                self.search_results = SearchResults::default();
+                self.search_results_query.clear();
+                self.search_ran = false;
+                self.version += 1;
+            }
+            return;
+        }
+        let Some(api) = self.api() else {
+            self.search.cancel();
+            self.search_pending = false;
+            self.search_append = false;
+            return;
+        };
+        self.search_pending = true;
+        self.search_error = None;
+        self.search.request(query.clone(), move |q| {
+            api.search(&q, 0)
+                .map(|r| (q.clone(), r))
+                .map_err(|e| (q, e))
+        });
+    }
+
+    pub fn show_more_search(&mut self) {
+        if self.search_pending
+            || self.search_query.chars().count() < 2
+            || self.search_results_query != self.search_query
+        {
+            return;
+        }
+        let Some(api) = self.api() else { return };
+        // Offset applies only when the page lands (poll); an error keeps the
+        // old offset so a retry re-requests the same page instead of skipping it.
+        self.search_pending_offset = self.search_offset + 10;
+        self.search_append = true;
+        self.search_pending = true;
+        self.search_error = None;
+        let query = self.search_query.clone();
+        let offset = self.search_pending_offset;
+        self.search.request(query, move |q| {
+            api.search(&q, offset)
+                .map(|r| (q.clone(), r))
+                .map_err(|e| (q, e))
+        });
+    }
+
+    /// Liked filter edits: filtering only covers loaded tracks, so a non-empty query
+    /// loads every remaining page first (meta line says "loading" until then).
+    pub fn on_liked_filter_change(&mut self) {
+        self.focused_row = None;
+        self.version += 1;
+        let query = self.liked_filter_input.text.trim().to_string();
+        if query.is_empty() {
+            self.liked_load_all = false;
+            return;
+        }
+        if self.liked_server_offset < self.liked_raw_total {
+            self.liked_load_all = true;
+            if !self.liked_loading {
+                self.fetch_liked(self.liked_server_offset);
+            }
+        }
+    }
+
+    pub fn close_create_playlist(&mut self) {
+        self.context_menu = None;
+        self.show_create_playlist = false;
+        self.new_playlist_name = TextEdit::new("");
+        self.create_playlist_error = None;
+        self.pending_add_uri = None;
+    }
+
+    // -- login ---------------------------------------------------------------------
+
+    pub fn sign_out(&mut self) {
+        self.api = None;
+        self.display_name = None;
+        self.product.clear();
+        self.user_id.clear();
+        self.status = None;
+        self.busy = false;
+        self.login_url = None;
+        self.confirm_sign_out = false;
+        self.account_confirm_sign_out = false;
+        self.seq += 1;
+        self.playlists.clear();
+        self.liked.clear();
+        self.albums.clear();
+        self.artists.clear();
+        self.detail = None;
+        self.detail_pending = None;
+        self.nav_history.clear();
+        self.detail_seq += 1;
+        self.detail_loading = false;
+        self.detail_more_loading = false;
+        self.detail_next_offset = 0;
+        self.origin_page = None;
+        self.detail_error = None;
+        self.detail_is_artist = false;
+        self.like_state.clear();
+        self.search_results = SearchResults::default();
+        self.search_ran = false;
+        self.playback = PlaybackState::default();
+        self.target = crate::playback::Target::default();
+        if let Some(tx) = self.player_tx.take() {
+            crate::player::send(&tx, crate::player::PlayerCmd::Shutdown);
+        }
+        self.devices.clear();
+        self.devices_seq += 1;
+        self.queue_seq += 1;
+        self.devices_loading = false;
+        self.queue_loading = false;
+        self.popover = None;
+        self.context_menu = None;
+        self.status_set_at = None;
+        self.search.cancel();
+        self.search_pending = false;
+        self.search_query.clear();
+        self.search_results_query.clear();
+        self.search_error = None;
+        self.search_append = false;
+        self.search_offset = 0;
+        self.search_pending_offset = 0;
+        self.search_filter = 0;
+        self.search_failed_append = false;
+        self.liked_total = 0;
+        self.search_input = TextEdit::new("");
+        self.liked_filter_input = TextEdit::new("");
+        self.home_recent_expanded = false;
+        self.home_top_expanded = false;
+        self.home_artists_expanded = false;
+        self.home_recent.clear();
+        self.home_top_tracks.clear();
+        self.home_top_artists.clear();
+        self.home_loading = false;
+        self.home_recent_tried = false;
+        self.home_top_tried = false;
+        self.home_artists_tried = false;
+        self.home_recent_failed = false;
+        self.home_top_failed = false;
+        self.home_artists_failed = false;
+        self.home_seq += 1;
+        self.liked_seq += 1;
+        self.liked_load_all = false;
+        self.liked_loading = false;
+        self.liked_removals.clear();
+        self.liked_raw_total = 0;
+        self.liked_unlisted_likes.clear();
+        self.like_gen.clear();
+        self.liked_pending_toggles.clear();
+        self.liked_pending_offset = None;
+        self.last_heart_press = None;
+        self.liked_server_offset = 0;
+        self.selected_id = None;
+        self.hovered_id = None;
+        self.focused_row = None;
+        self.show_create_playlist = false;
+        self.creating_playlist = false;
+        self.pending_add_uri = None;
+        self.new_playlist_name = TextEdit::new("");
+        self.queue_tracks.clear();
+        self.queue_uris.clear();
+        self.queue_current = None;
+        self.status_dismissed = None;
+        self.detail_error = None;
+        store::clear_refresh_token();
+    }
+
+    pub fn toggle_popover(&mut self, pop: Pop) {
+        // Switching/closing popovers never carries an armed account confirm.
+        self.account_confirm_sign_out = false;
+        self.popover = if self.popover == Some(pop) {
+            None
+        } else {
+            Some(pop)
+        };
+        if self.popover == Some(pop) {
+            match pop {
+                Pop::Devices => self.refresh_devices(),
+                Pop::Queue => self.refresh_queue(),
+                Pop::Account => {}
+            }
+        }
+    }
+}
+
+/// `AppSpec::poll` hook: drain search results, drive remote playback polling/interpolation.
+pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
+    let mut changed = false;
+    if let Some(api) = s.api()
+        && api.take_save_warning()
+    {
+        s.status = Some(
+            "Your sign-in couldn't be saved on this device \u{2014} you may be signed out next launch."
+                .to_string(),
+        );
+        changed = true;
+    }
+    if let Some(result) = s.search.take() {
+        match result {
+            Ok((landed_query, mut results)) => {
+                // Drop landings for a query the user has moved past (or cleared).
+                if landed_query == s.search_query && landed_query.chars().count() >= 2 {
+                    let urls: Vec<String> = results.tracks.iter().filter_map(|t| t.art(64)).collect();
+                    let like_uris: Vec<String> = results.tracks.iter().map(|t| t.uri.clone()).collect();
+                    if s.search_append && s.search_results_query == landed_query {
+                        s.search_offset = s.search_pending_offset;
+                        let mut seen: std::collections::HashSet<String> =
+                            s.search_results.tracks.iter().map(|t| t.id.clone()).collect();
+                        for t in results.tracks.drain(..) {
+                            if seen.insert(t.id.clone()) {
+                                s.search_results.tracks.push(t);
+                            }
+                        }
+                        let mut seen_a: std::collections::HashSet<String> =
+                            s.search_results.albums.iter().map(|a| a.id.clone()).collect();
+                        for a in results.albums.drain(..) {
+                            if seen_a.insert(a.id.clone()) {
+                                s.search_results.albums.push(a);
+                            }
+                        }
+                        let mut seen_r: std::collections::HashSet<String> =
+                            s.search_results.artists.iter().map(|a| a.id.clone()).collect();
+                        for a in results.artists.drain(..) {
+                            if seen_r.insert(a.id.clone()) {
+                                s.search_results.artists.push(a);
+                            }
+                        }
+                        let mut seen_p: std::collections::HashSet<String> =
+                            s.search_results.playlists.iter().map(|p| p.id.clone()).collect();
+                        for p in results.playlists.drain(..) {
+                            if seen_p.insert(p.id.clone()) {
+                                s.search_results.playlists.push(p);
+                            }
+                        }
+                        s.search_results.tracks_total = results.tracks_total;
+                        s.search_results.albums_total = results.albums_total;
+                        s.search_results.artists_total = results.artists_total;
+                        s.search_results.playlists_total = results.playlists_total;
+                    } else {
+                        s.search_offset = if s.search_append {
+                            s.search_pending_offset
+                        } else {
+                            0
+                        };
+                        s.search_results = results;
+                    }
+                    s.search_results_query = landed_query;
+                    s.search_pending = false;
+                    s.search_append = false;
+                    s.search_error = None;
+                    s.search_ran = true;
+                    s.request_like_states(like_uris);
+                    if let Some(handle) = s.handle() {
+                        for url in urls {
+                            s.art.request(&url, 40.0, &handle);
+                        }
+                        // Warm non-track section art too (summary rows are cache-only).
+                        let extra: Vec<(String, f32)> = s
+                            .search_results
+                            .albums
+                            .iter()
+                            .filter_map(|a| crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0)))
+                            .chain(
+                                s.search_results
+                                    .artists
+                                    .iter()
+                                    .filter_map(|a| crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0))),
+                            )
+                            .chain(
+                                s.search_results
+                                    .playlists
+                                    .iter()
+                                    .filter_map(|p| crate::model::pick_image(&p.images, 96).map(|u| (u, 44.0))),
+                            )
+                            .collect();
+                        for (url, size) in extra {
+                            s.art.request(&url, size, &handle);
+                        }
+                    }
+                } else if !s.search.is_pending() {
+                    // Dropped landing with no successor in flight: don't strand
+                    // the spinner/append state forever.
+                    s.search_pending = false;
+                    s.search_append = false;
+                }
+            }
+            Err((landed_query, e)) => {
+                if landed_query == s.search_query {
+                    // Rollback: offset/append only applied on a successful landing.
+                    s.search_failed_append = s.search_append;
+                    s.search_pending = false;
+                    s.search_append = false;
+                    s.search_error = Some(e);
+                } else if !s.search.is_pending() {
+                    s.search_pending = false;
+                    s.search_append = false;
+                }
+            }
+        }
+        s.version += 1;
+        changed = true;
+    }
+    if let Some(at) = s.restart_at
+        && Instant::now() >= at
+    {
+        s.restart_at = None;
+        s.restart_player_with_settings();
+        changed = true;
+    }
+    changed |= s.poll_playback(clock);
+    // Self-heal: a success timestamp whose status was overwritten/cleared
+    // elsewhere must not arm the 1Hz wake forever.
+    if s.status_set_at.is_some()
+        && !s.status.as_deref().is_some_and(|st| st.starts_with("Added to "))
+    {
+        s.status_set_at = None;
+    }
+    if s.restart_at.is_some() || s.playback.play_pending.is_some() || s.status_set_at.is_some() {
+        tx.wake_at(clock + 1.0);
+    }
+    // Success statuses ("Added to X") auto-expire; errors stay until dismissed.
+    if s.status.as_deref().is_some_and(|st| st.starts_with("Added to "))
+        && s.status_set_at.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
+    {
+        s.status = None;
+        s.status_set_at = None;
+        changed = true;
+    }
+    if s.api().is_some() && (s.player_tx.is_none() || !s.is_local_target()) {
+        // Keep poll re-entering only while remote polling is active (local playback
+        // pushes events instead). At rest the host draws no frames and would
+        // otherwise never poll again; 1s cadence drives the 5s remote fetch +
+        // seek interpolation without a wake loop.
+        tx.wake_at(clock + 1.0);
+    }
+    if changed {
+        tx.instant();
+    }
+    changed
+}

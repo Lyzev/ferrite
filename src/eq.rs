@@ -1,0 +1,288 @@
+//! 10-band graphic EQ inserted into librespot's audio path: a `Sink` wrapper that runs
+//! every f64 sample through persistent peaking biquads before delegating. Parameters are
+//! shared with the UI through a RwLock read once per packet (packets are ~10-20ms of
+//! audio, so contention is nil and band drags take effect click-free).
+
+use librespot::playback::audio_backend::{Sink, SinkResult};
+use librespot::playback::convert::Converter;
+use librespot::playback::decoder::AudioPacket;
+use serde::{Deserialize, Serialize};
+use std::sync::{Arc, RwLock};
+
+/// librespot's playback pipeline is fixed 44.1kHz stereo (its own constants).
+pub const SAMPLE_RATE: f64 = 44_100.0;
+pub const NUM_CHANNELS: usize = 2;
+pub const BAND_FREQS: [f64; 10] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1_000.0, 2_000.0, 4_000.0, 8_000.0, 16_000.0,
+];
+const BAND_Q: f64 = 1.41; // ~octave-spaced graphic EQ standard
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EqSettings {
+    #[serde(default)]
+    pub preamp_db: f32,
+    #[serde(default)]
+    pub gains: [f32; 10],
+    #[serde(default)]
+    pub bypass: bool,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            preamp_db: 0.0,
+            gains: [0.0; 10],
+            bypass: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CustomPreset {
+    pub name: String,
+    pub gains: [f32; 10],
+    pub preamp_db: f32,
+}
+
+/// (name, gains dB, preamp dB). Boost-heavy presets carry negative preamp because
+/// cascaded peaking bands stack above their nominal gain in overlap regions.
+pub const BUILTIN_PRESETS: [(&str, [f32; 10], f32); 5] = [
+    ("Flat", [0.0; 10], 0.0),
+    (
+        "Bass Boost",
+        [9.0, 7.0, 4.0, 1.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0],
+        -3.0,
+    ),
+    (
+        "Treble Boost",
+        [-4.0, -3.0, -1.0, 0.0, 1.0, 3.0, 5.0, 7.0, 8.0, 9.0],
+        -3.0,
+    ),
+    (
+        "Vocal",
+        [-3.0, -2.0, 0.0, 2.0, 4.0, 5.0, 4.0, 2.0, 0.0, -2.0],
+        -1.0,
+    ),
+    (
+        "Rock",
+        [6.0, 4.0, 2.0, 0.0, 1.0, 0.0, -1.0, 2.0, 4.0, 6.0],
+        -2.0,
+    ),
+];
+
+pub type SharedEq = Arc<RwLock<EqSettings>>;
+
+pub fn shared(settings: &EqSettings) -> SharedEq {
+    Arc::new(RwLock::new(*settings))
+}
+
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f64,
+    b1: f64,
+    b2: f64,
+    a1: f64,
+    a2: f64,
+    x1: f64,
+    x2: f64,
+    y1: f64,
+    y2: f64,
+}
+
+impl Biquad {
+    /// RBJ peaking filter coefficients (Direct Form I, normalized).
+    fn peaking(freq: f64, gain_db: f64) -> Self {
+        let a = 10f64.powf(gain_db / 40.0);
+        let w = 2.0 * std::f64::consts::PI * freq / SAMPLE_RATE;
+        let alpha = w.sin() / (2.0 * BAND_Q);
+        let cos = w.cos();
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: -2.0 * cos / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: -2.0 * cos / a0,
+            a2: (1.0 - alpha / a) / a0,
+            x1: 0.0,
+            x2: 0.0,
+            y1: 0.0,
+            y2: 0.0,
+        }
+    }
+
+    fn retune(&mut self, freq: f64, gain_db: f64) {
+        let fresh = Self::peaking(freq, gain_db);
+        self.b0 = fresh.b0;
+        self.b1 = fresh.b1;
+        self.b2 = fresh.b2;
+        self.a1 = fresh.a1;
+        self.a2 = fresh.a2;
+    }
+
+    #[inline]
+    fn run(&mut self, x: f64) -> f64 {
+        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+pub struct EqSink {
+    inner: Box<dyn Sink>,
+    eq: SharedEq,
+    bands: [[Biquad; 10]; NUM_CHANNELS],
+    last: EqSettings,
+}
+
+impl EqSink {
+    pub fn new(inner: Box<dyn Sink>, eq: SharedEq) -> Self {
+        let bands = [BAND_FREQS.map(|f| Biquad::peaking(f, 0.0)); NUM_CHANNELS];
+        // `last` starts at the all-zero default (matching the 0dB bands above) so the
+        // first write() retunes to the loaded settings instead of assuming they're live.
+        Self {
+            inner,
+            eq,
+            bands,
+            last: EqSettings::default(),
+        }
+    }
+}
+
+impl Sink for EqSink {
+    fn start(&mut self) -> SinkResult<()> {
+        self.inner.start()
+    }
+
+    fn stop(&mut self) -> SinkResult<()> {
+        self.inner.stop()
+    }
+
+    fn write(&mut self, mut packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
+        let settings = *self.eq.read().unwrap_or_else(|e| e.into_inner());
+        if settings != self.last {
+            for ch_bands in &mut self.bands {
+                for (i, freq) in BAND_FREQS.iter().enumerate() {
+                    ch_bands[i].retune(*freq, settings.gains[i] as f64);
+                }
+            }
+            self.last = settings;
+        }
+        if !settings.bypass {
+            let preamp = 10f64.powf(settings.preamp_db as f64 / 20.0);
+            if let AudioPacket::Samples(samples) = &mut packet {
+                for frame in samples.as_chunks_mut::<NUM_CHANNELS>().0 {
+                    for ch in 0..NUM_CHANNELS {
+                        let mut v = frame[ch] * preamp;
+                        for band in &mut self.bands[ch] {
+                            v = band.run(v);
+                        }
+                        frame[ch] = v.clamp(-1.0, 1.0);
+                    }
+                }
+            }
+        }
+        self.inner.write(packet, converter)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct CaptureSink {
+        out: Arc<Mutex<Vec<f64>>>,
+    }
+
+    impl Sink for CaptureSink {
+        fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
+            if let AudioPacket::Samples(samples) = packet {
+                self.out.lock().unwrap().extend(samples);
+            }
+            Ok(())
+        }
+    }
+
+    fn run_through(settings: EqSettings, input: &[f64]) -> Vec<f64> {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let inner = Box::new(CaptureSink {
+            out: captured.clone(),
+        });
+        let mut sink = EqSink::new(inner, shared(&settings));
+        let mut converter = Converter::new(None);
+        // Interleave mono test tone into stereo frames.
+        let stereo: Vec<f64> = input.iter().flat_map(|s| [*s, *s]).collect();
+        sink.write(AudioPacket::Samples(stereo), &mut converter)
+            .unwrap();
+        captured.lock().unwrap().clone()
+    }
+
+    fn sine(freq: f64, secs: f64) -> Vec<f64> {
+        let n = (SAMPLE_RATE * secs) as usize;
+        (0..n)
+            .map(|i| (2.0 * std::f64::consts::PI * freq * i as f64 / SAMPLE_RATE).sin() * 0.5)
+            .collect()
+    }
+
+    fn rms(v: &[f64]) -> f64 {
+        let tail = &v[v.len() / 2..];
+        (tail.iter().map(|s| s * s).sum::<f64>() / tail.len() as f64).sqrt()
+    }
+
+    #[test]
+    fn center_band_gain_is_nominal() {
+        let input = sine(1_000.0, 1.0);
+        let mut gains = [0.0f32; 10];
+        gains[5] = 6.0; // 1kHz band
+        let out = run_through(
+            EqSettings {
+                gains,
+                ..Default::default()
+            },
+            &input,
+        );
+        let ratio = rms(&out) / rms(&input);
+        let expected = 10f64.powf(6.0 / 20.0);
+        assert!(
+            (ratio / expected - 1.0).abs() < 0.15,
+            "ratio {ratio} vs expected {expected}"
+        );
+    }
+
+    #[test]
+    fn bypass_is_bit_exact() {
+        let input = sine(440.0, 0.1);
+        let mut gains = [0.0f32; 10];
+        gains[2] = 12.0;
+        let out = run_through(
+            EqSettings {
+                gains,
+                bypass: true,
+                ..Default::default()
+            },
+            &input,
+        );
+        let expected: Vec<f64> = input.iter().flat_map(|s| [*s, *s]).collect();
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn extreme_settings_stay_finite_and_clamped() {
+        let input = sine(100.0, 0.5);
+        let out = run_through(
+            EqSettings {
+                preamp_db: 12.0,
+                gains: [12.0; 10],
+                ..Default::default()
+            },
+            &input,
+        );
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+}

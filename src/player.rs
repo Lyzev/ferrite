@@ -1,0 +1,785 @@
+//! Local playback thread: owns a Tokio runtime running librespot's Session + Player +
+//! Spirc (Spotify Connect). UI sends `PlayerCmd`s over a channel; player events come
+//! back through `AppHandle::update_if` into `State::apply_player_event`.
+//!
+//! Auth is Path B (proven in spikes S1/S2): one browser login through librespot-oauth
+//! with Spotify's official client ID, blob credentials cached by librespot's Cache in
+//! `<cache_dir>/ferrite/librespot` and reused on every launch. Never prompts again.
+
+use crate::eq::{EqSink, SharedEq};
+use crate::model::RepeatMode;
+use crate::state::State;
+use librespot::connect::{
+    ConnectConfig, LoadContextOptions, LoadRequest, LoadRequestOptions, Options, PlayingTrack,
+    Spirc,
+};
+use librespot::core::SpotifyUri;
+use librespot::core::authentication::Credentials;
+use librespot::core::cache::Cache;
+use librespot::core::config::SessionConfig;
+use librespot::core::session::Session;
+use librespot::playback::audio_backend::{self, Sink};
+use librespot::playback::config::{AudioFormat, Bitrate, NormalisationType, PlayerConfig};
+use librespot::playback::mixer;
+use librespot::playback::player::{Player, PlayerEvent, PlayerEventChannel};
+use rune::AppHandle;
+use std::time::Duration;
+use tokio::sync::mpsc::error::TrySendError;
+
+#[derive(Clone)]
+pub struct PlayerCfg {
+    pub device_id: String,
+    pub device_name: String,
+    pub volume: f32,
+    pub bitrate: u32,
+    pub gapless: bool,
+    pub normalisation: bool,
+    pub normalisation_type: String,
+    pub normalisation_pregain_db: f64,
+}
+
+#[derive(Clone)]
+pub enum PlayerCmd {
+    Load {
+        context: Option<String>,
+        tracks: Option<Vec<String>>,
+        offset_uri: Option<String>,
+        seq: u64,
+    },
+    Play,
+    Pause,
+    Next,
+    Prev,
+    Seek(u64),
+    Volume(f32),
+    AddToQueue(String),
+    Shuffle(bool),
+    Repeat(RepeatMode),
+    TransferHere(u64),
+    Restart(PlayerCfg),
+    Shutdown,
+}
+
+#[derive(Clone)]
+pub enum PlayerEvt {
+    TrackStarted(String, u64),
+    Paused(u32, Option<String>),
+    Position(u32),
+    Seeked(u32),
+    Stopped(Option<String>),
+    Volume(u16),
+    QueueChanged(Vec<String>),
+    Failed(String, u64),
+    Ready,
+}
+
+pub type CmdSender = tokio::sync::mpsc::Sender<PlayerCmd>;
+
+pub fn channel() -> (CmdSender, tokio::sync::mpsc::Receiver<PlayerCmd>) {
+    tokio::sync::mpsc::channel(64)
+}
+
+pub fn send(tx: &CmdSender, cmd: PlayerCmd) {
+    match tx.try_send(cmd) {
+        Ok(()) | Err(TrySendError::Closed(_)) => {}
+        Err(TrySendError::Full(_)) => {}
+    }
+}
+
+fn volume_u16(v: f32) -> u16 {
+    (v.clamp(0.0, 1.0).powi(2) * u16::MAX as f32) as u16
+}
+
+struct Built {
+    spirc: Spirc,
+    task: tokio::task::JoinHandle<()>,
+    events: PlayerEventChannel,
+}
+
+pub fn spawn(
+    cmd_rx: tokio::sync::mpsc::Receiver<PlayerCmd>,
+    handle: AppHandle<State>,
+    eq: SharedEq,
+    cfg: PlayerCfg,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("player thread tokio runtime");
+        runtime.block_on(run(cmd_rx, handle, eq, cfg));
+    })
+}
+
+fn emit(handle: &AppHandle<State>, evt: PlayerEvt) {
+    handle.update_if(move |s, _| {
+        s.apply_player_event(evt);
+        true
+    });
+}
+
+fn bitrate_cfg(kbps: u32) -> Bitrate {
+    match kbps {
+        96 => Bitrate::Bitrate96,
+        160 => Bitrate::Bitrate160,
+        _ => Bitrate::Bitrate320,
+    }
+}
+
+async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Result<Built, String> {
+    let dir = crate::store::cache_dir().join("librespot");
+    let _ = std::fs::create_dir_all(&dir);
+    let make_cache = || {
+        Cache::new(
+            Some(dir.clone()),
+            Some(dir.clone()),
+            Some(dir.join("files")),
+            None,
+        )
+        .map_err(|e| { eprintln!("cache init failed: {e}"); "Local playback storage unavailable.".to_string() })
+    };
+
+    let session_config = SessionConfig {
+        device_id: cfg.device_id.clone(),
+        ..Default::default()
+    };
+
+    let cache = make_cache()?;
+    let (session, credentials) = match cache.credentials() {
+        Some(blob) => (Session::new(session_config.clone(), Some(cache)), blob),
+        None => {
+            handle.update(|s, _| {
+                s.status = Some(
+                    "Connecting local playback — approve Spotify in your browser…".to_string(),
+                );
+            });
+            let token = librespot_oauth::OAuthClientBuilder::new(
+                &session_config.client_id,
+                "http://127.0.0.1:8898/login",
+                vec!["streaming"],
+            )
+            .open_in_browser()
+            .build()
+            .map_err(|e| { eprintln!("playback login setup failed: {e}"); "Local playback sign-in could not start.".to_string() })?
+            .get_access_token_async()
+            .await
+            .map_err(|e| { eprintln!("playback login failed: {e}"); "Local playback sign-in failed \u{2014} try playing a track again.".to_string() })?;
+            let token_creds = Credentials::with_access_token(token.access_token);
+            // Exchange the one-shot token for reusable blob credentials (spotifyd pattern).
+            let boot_cache = make_cache()?;
+            let boot = Session::new(session_config.clone(), Some(boot_cache));
+            match boot.connect(token_creds.clone(), true).await {
+                Ok(()) => {
+                    let cache2 = make_cache()?;
+                    match cache2.credentials() {
+                        Some(blob) => (Session::new(session_config.clone(), Some(cache2)), blob),
+                        None => (
+                            Session::new(session_config.clone(), Some(cache)),
+                            token_creds,
+                        ),
+                    }
+                }
+                Err(_) => (
+                    Session::new(session_config.clone(), Some(cache)),
+                    token_creds,
+                ),
+            }
+        }
+    };
+
+    let mixer_config = mixer::MixerConfig::default();
+    let mixer = mixer::find(None).ok_or("No audio output device available.")?(mixer_config)
+        .map_err(|e| { eprintln!("mixer init failed: {e}"); "No audio output device available.".to_string() })?;
+    mixer.set_volume(volume_u16(cfg.volume));
+
+    let rodio_builder =
+        audio_backend::find(Some("rodio".to_string())).ok_or("No audio playback backend available.")?;
+    let eq_sink = eq.clone();
+    let player_config = PlayerConfig {
+        bitrate: bitrate_cfg(cfg.bitrate),
+        gapless: cfg.gapless,
+        normalisation: cfg.normalisation,
+        normalisation_type: match cfg.normalisation_type.as_str() {
+            "track" => NormalisationType::Track,
+            "album" => NormalisationType::Album,
+            _ => NormalisationType::Auto,
+        },
+        normalisation_pregain_db: cfg.normalisation_pregain_db.clamp(-12.0, 12.0),
+        position_update_interval: Some(Duration::from_millis(250)),
+        ..Default::default()
+    };
+    let player: std::sync::Arc<Player> = Player::new(
+        player_config,
+        session.clone(),
+        mixer.get_soft_volume(),
+        move || {
+            let inner = rodio_builder(None, AudioFormat::S16);
+            Box::new(EqSink::new(inner, eq_sink.clone())) as Box<dyn Sink>
+        },
+    );
+
+    let connect_config = ConnectConfig {
+        name: cfg.device_name.clone(),
+        emit_set_queue_events: true,
+        initial_volume: volume_u16(cfg.volume),
+        ..Default::default()
+    };
+    let (spirc, spirc_task) =
+        Spirc::new(connect_config, session, credentials, player.clone(), mixer)
+            .await
+            .map_err(|e| { eprintln!("local playback init failed: {e}"); "Local playback could not start.".to_string() })?;
+    let events = player.get_player_event_channel();
+    Ok(Built {
+        spirc,
+        task: tokio::spawn(spirc_task),
+        events,
+    })
+}
+
+enum Flow {
+    Continue,
+    Restart,
+    Shutdown,
+}
+
+async fn run(
+    mut cmd_rx: tokio::sync::mpsc::Receiver<PlayerCmd>,
+    handle: AppHandle<State>,
+    eq: SharedEq,
+    mut cfg: PlayerCfg,
+) {
+    let mut last_load: Option<PlayerCmd> = None;
+    let mut was_playing = false;
+    // Current-track resume point for Restart rebuilds: replaying the original
+    // Load would restart its FIRST track from 0 (and start playing even when
+    // paused, since LoadRequest always start_playing:true).
+    let mut last_track_uri: Option<String> = None;
+    let mut last_position_ms: u32 = 0;
+    let mut last_shuffle = false;
+    let mut last_repeat_ctx = false;
+    let mut last_repeat_track = false;
+    let mut last_queue_adds: Vec<String> = Vec::new();
+    let mut pending_queue_adds: Vec<String> = Vec::new();
+    let mut thread_load_seq: u64 = 0;
+    let mut thread_load_in_flight = false;
+    'outer: loop {
+        let mut built = match build(&cfg, &eq, &handle).await {
+            Ok(built) => built,
+            Err(message) => {
+                emit(&handle, PlayerEvt::Failed(message, thread_load_seq));
+                // Wait quietly for a Restart/Shutdown instead of retrying (and
+                // potentially re-prompting a browser login) in a spin loop.
+                loop {
+                    match cmd_rx.recv().await {
+                        Some(PlayerCmd::Restart(new_cfg)) => {
+                            cfg = new_cfg;
+                            continue 'outer;
+                        }
+                        Some(PlayerCmd::Shutdown) | None => return,
+                        _ => {}
+                    }
+                }
+            }
+        };
+        emit(&handle, PlayerEvt::Ready);
+
+        let mut activated = false;
+        let mut awaiting_playing = false;
+        let mut load_retries = 0u8;
+        if last_track_uri.is_none() && !thread_load_in_flight {
+            // Nothing was playing and no load is in flight (stopped/fresh).
+            last_load = None;
+        }
+        if let Some(orig) = last_load.clone() {
+            // Staged adds not yet confirmed by a SetQueue are still owed to the
+            // queue: replay consumes confirmed ++ staged, then promotes them.
+            let mut effective_adds = last_queue_adds.clone();
+            effective_adds.extend(pending_queue_adds.iter().cloned());
+            let (load, queue_incorporated) =
+                build_replay_load(&orig, &last_track_uri, &effective_adds);
+            // A fresh spirc drops commands while Not Active: activate (with its
+            // settle) BEFORE replaying, and keep last_load so a later rebuild
+            // can replay again instead of consuming it here.
+            activate(&built.spirc, &mut activated).await;
+            let load_ok = handle_load(
+                &built.spirc,
+                &load,
+                was_playing,
+                last_position_ms,
+                last_shuffle,
+                last_repeat_ctx,
+                last_repeat_track,
+            )
+            .await
+            .is_ok();
+            if load_ok {
+                let mut failed_adds: Vec<String> = Vec::new();
+                let mut promoted: Vec<String> = Vec::new();
+                for uri in if queue_incorporated { &[][..] } else { &effective_adds[..] } {
+                    let ok = librespot::core::SpotifyUri::from_uri(uri)
+                        .map(|p| built.spirc.add_to_queue(p).is_ok())
+                        .unwrap_or(false);
+                    if ok {
+                        promoted.push(uri.clone());
+                    } else {
+                        failed_adds.push(uri.clone());
+                    }
+                }
+                if queue_incorporated {
+                    promoted = effective_adds.clone();
+                }
+                last_queue_adds = promoted;
+                pending_queue_adds = failed_adds;
+            }
+            // last_load keeps the ORIGINAL load (offset override is replay-local).
+            awaiting_playing = true;
+            thread_load_in_flight = true;
+        }
+        let mut retry_deadline =
+            tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut prev_awaiting = false;
+        loop {
+            if awaiting_playing && !prev_awaiting {
+                retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            }
+            prev_awaiting = awaiting_playing;
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    let Some(cmd) = cmd else { return };
+                    if let PlayerCmd::Restart(new_cfg) = cmd {
+                        cfg = new_cfg;
+                        built.task.abort();
+                        let _ = built.spirc.shutdown();
+                        continue 'outer;
+                    }
+                    match handle_cmd(
+                        &built.spirc,
+                        cmd,
+                        &mut activated,
+                        &mut last_load,
+                        &mut awaiting_playing,
+                        &mut load_retries,
+                        &mut last_track_uri,
+                        &mut last_position_ms,
+                        &mut was_playing,
+                        &mut last_shuffle,
+                        &mut last_repeat_ctx,
+                        &mut last_repeat_track,
+                        &mut last_queue_adds,
+                        &mut pending_queue_adds,
+                        &mut thread_load_seq,
+                        &mut thread_load_in_flight,
+                        &mut retry_deadline,
+                    )
+                    .await {
+                        Flow::Continue => {}
+                        Flow::Restart => {
+                            built.task.abort();
+                            let _ = built.spirc.shutdown();
+                            continue 'outer;
+                        }
+                        Flow::Shutdown => {
+                            built.task.abort();
+                            let _ = built.spirc.shutdown();
+                            return;
+                        }
+                    }
+                }
+                evt = built.events.recv() => {
+                    match evt {
+                        Some(event) => {
+                            // Capture identity+position from the RAW event before
+                            // forwarding strips track_id (paused track changes
+                            // emit TrackChanged + Paused{new track}).
+                            match &event {
+                                PlayerEvent::Playing { track_id, position_ms, .. }
+                                | PlayerEvent::Paused { track_id, position_ms, .. } => {
+                                    last_track_uri = Some(track_id.to_string());
+                                    last_position_ms = *position_ms;
+                                    thread_load_in_flight = false;
+                                    if last_load.is_none() {
+                                        let uri = track_id.to_string();
+                                        last_load = Some(PlayerCmd::Load {
+                                            context: None,
+                                            tracks: Some(vec![uri.clone()]),
+                                            offset_uri: Some(uri),
+                                            seq: thread_load_seq,
+                                        });
+                                    }
+                                }
+                                PlayerEvent::Seeked { track_id, position_ms, .. }
+                                | PlayerEvent::PositionChanged { track_id, position_ms, .. } => {
+                                    if last_track_uri.as_deref() == Some(track_id.to_string().as_str()) {
+                                        last_position_ms = *position_ms;
+                                    }
+                                }
+                                PlayerEvent::TrackChanged { audio_item } => {
+                                    last_track_uri = Some(audio_item.uri.clone());
+                                    last_position_ms = 0;
+                                    if last_load.is_none() {
+                                        last_load = Some(PlayerCmd::Load {
+                                            context: None,
+                                            tracks: Some(vec![audio_item.uri.clone()]),
+                                            offset_uri: Some(audio_item.uri.clone()),
+                                            seq: thread_load_seq,
+                                        });
+                                    }
+                                }
+                                PlayerEvent::Stopped { track_id, .. } => {
+                                    if last_track_uri.as_deref() == Some(track_id.to_string().as_str()) {
+                                        last_track_uri = None;
+                                        last_position_ms = 0;
+                                        thread_load_in_flight = false;
+                                    }
+                                }
+                                PlayerEvent::SetQueue { next_tracks, .. } => {
+                                    // Count-aware presence anywhere in next_tracks:
+                                    // prune confirmed adds no longer queued, and
+                                    // promote staged adds the queue now contains.
+                                    let mut counts: std::collections::HashMap<&str, usize> =
+                                        std::collections::HashMap::new();
+                                    for t in next_tracks.iter() {
+                                        *counts.entry(t.uri.as_str()).or_insert(0) += 1;
+                                    }
+                                    let mut kept: Vec<String> = Vec::new();
+                                    for uri in last_queue_adds.drain(..) {
+                                        if let Some(c) = counts.get_mut(uri.as_str())
+                                            && *c > 0
+                                        {
+                                            *c -= 1;
+                                            kept.push(uri);
+                                        }
+                                    }
+                                    let mut still_pending: Vec<String> = Vec::new();
+                                    for uri in pending_queue_adds.drain(..) {
+                                        if let Some(c) = counts.get_mut(uri.as_str())
+                                            && *c > 0
+                                        {
+                                            *c -= 1;
+                                            kept.push(uri);
+                                        } else {
+                                            still_pending.push(uri);
+                                        }
+                                    }
+                                    last_queue_adds = kept;
+                                    pending_queue_adds = still_pending;
+                                }
+                                _ => {}
+                            }
+                            if let Some(player_evt) = forward_event(event, thread_load_seq) {
+                                match &player_evt {
+                                    PlayerEvt::TrackStarted(uri, _) => {
+                                        awaiting_playing = false;
+                                        load_retries = 0;
+                                        was_playing = true;
+                                        if last_load.is_none() {
+                                            last_load = Some(PlayerCmd::Load {
+                                                context: None,
+                                                tracks: Some(vec![uri.clone()]),
+                                                offset_uri: Some(uri.clone()),
+                                                seq: thread_load_seq,
+                                            });
+                                        }
+                                        last_track_uri = Some(uri.clone());
+                                    }
+                                    PlayerEvt::Paused(pos, _) => {
+                                        was_playing = false;
+                                        awaiting_playing = false;
+                                        load_retries = 0;
+                                        last_position_ms = *pos;
+                                    }
+                                    PlayerEvt::Stopped(_) => {
+                                        was_playing = false;
+                                        awaiting_playing = false;
+                                        load_retries = 0;
+                                    }
+                                    PlayerEvt::Position(_) | PlayerEvt::Seeked(_) => {}
+                                    _ => {}
+                                }
+                                emit(&handle, player_evt);
+                            }
+                        }
+                        None => {
+                            // Preserve was_playing/capture: the task-end arm
+                            // resumes paused/playing from the same state.
+                            continue 'outer;
+                        }
+                    }
+                }
+                _ = &mut built.task => {
+                    // Spirc task ended (disconnect): rebuild after a short backoff.
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue 'outer;
+                }
+                _ = tokio::time::sleep_until(retry_deadline), if awaiting_playing => {
+                    awaiting_playing = false;
+                    if load_retries < 2 {
+                        load_retries += 1;
+                        if let Some(orig) = &last_load {
+                            let mut effective_adds = last_queue_adds.clone();
+                            effective_adds.extend(pending_queue_adds.iter().cloned());
+                            let (load, queue_incorporated) =
+                                build_replay_load(orig, &last_track_uri, &effective_adds);
+                            let ok = handle_load(&built.spirc, &load, was_playing, last_position_ms, last_shuffle, last_repeat_ctx, last_repeat_track).await.is_ok();
+                            if ok {
+                                let mut failed_adds: Vec<String> = Vec::new();
+                                let mut promoted: Vec<String> = Vec::new();
+                                for uri in if queue_incorporated { &[][..] } else { &effective_adds[..] } {
+                                    let add_ok = SpotifyUri::from_uri(uri)
+                                        .map(|p| built.spirc.add_to_queue(p).is_ok())
+                                        .unwrap_or(false);
+                                    if add_ok {
+                                        promoted.push(uri.clone());
+                                    } else {
+                                        failed_adds.push(uri.clone());
+                                    }
+                                }
+                                if queue_incorporated {
+                                    promoted = effective_adds.clone();
+                                }
+                                last_queue_adds = promoted;
+                                pending_queue_adds = failed_adds;
+                            }
+                            awaiting_playing = true;
+                            thread_load_in_flight = true;
+                            retry_deadline =
+                                tokio::time::Instant::now() + Duration::from_secs(5);
+                        }
+                    } else {
+                        thread_load_in_flight = false;
+                        emit(&handle, PlayerEvt::Failed("Local playback did not start — try picking the track again.".to_string(), thread_load_seq));
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn activate(spirc: &Spirc, activated: &mut bool) {
+    if !*activated {
+        let _ = spirc.activate();
+        // Activation is asynchronous in the cluster; give it a beat before loading
+        // (spike S1 showed immediate loads can be silently ignored while Not Active).
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        *activated = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+/// Shared replay construction for rebuilds and retries: always override the
+/// offset with the captured current track; when it isn't in an explicit tracks
+/// list, rebuild the list around it (incorporating queued adds).
+fn build_replay_load(
+    orig: &PlayerCmd,
+    uri: &Option<String>,
+    queue_adds: &[String],
+) -> (PlayerCmd, bool) {
+    let mut load = orig.clone();
+    let mut incorporated = false;
+    if let PlayerCmd::Load {
+        context,
+        tracks,
+        offset_uri,
+        ..
+    } = &mut load
+        && let Some(uri) = uri
+    {
+        *offset_uri = Some(uri.clone());
+        if context.is_none()
+            && let Some(list) = tracks
+            && !list.contains(uri)
+        {
+            let mut rebuilt = vec![uri.clone()];
+            rebuilt.extend(queue_adds.iter().cloned());
+            *list = rebuilt;
+            incorporated = true;
+        }
+    }
+    (load, incorporated)
+}
+
+async fn handle_load(
+    spirc: &Spirc,
+    cmd: &PlayerCmd,
+    start_playing: bool,
+    seek_to: u32,
+    shuffle: bool,
+    repeat_ctx: bool,
+    repeat_track: bool,
+) -> Result<(), String> {
+    let PlayerCmd::Load {
+        context,
+        tracks,
+        offset_uri,
+        ..
+    } = cmd
+    else {
+        return Ok(());
+    };
+    // start_playing/seek_to come from the caller: fresh loads play from 0,
+    // Restart replays resume silently at the captured position/state.
+    // Shuffle/repeat ride via context_options (librespot resets them on load).
+    let options = LoadRequestOptions {
+        start_playing,
+        seek_to,
+        context_options: if shuffle || repeat_ctx || repeat_track {
+            Some(LoadContextOptions::Options(Options {
+                shuffle,
+                repeat: repeat_ctx,
+                repeat_track,
+            }))
+        } else {
+            None
+        },
+        playing_track: offset_uri.as_ref().map(|u| PlayingTrack::Uri(u.clone())),
+    };
+    let request = match (context, tracks) {
+        (_, Some(tracks)) => LoadRequest::from_tracks(tracks.clone(), options),
+        (Some(context), _) => LoadRequest::from_context_uri(context.clone(), options),
+        _ => LoadRequest::from_tracks(Vec::new(), options),
+    };
+    spirc.load(request).map_err(|e| { eprintln!("load failed: {e}"); "Local playback could not load that track.".to_string() })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_cmd(
+    spirc: &Spirc,
+    cmd: PlayerCmd,
+    activated: &mut bool,
+    last_load: &mut Option<PlayerCmd>,
+    awaiting_playing: &mut bool,
+    load_retries: &mut u8,
+    last_track_uri: &mut Option<String>,
+    last_position_ms: &mut u32,
+    was_playing: &mut bool,
+    last_shuffle: &mut bool,
+    last_repeat_ctx: &mut bool,
+    last_repeat_track: &mut bool,
+    last_queue_adds: &mut Vec<String>,
+    pending_queue_adds: &mut Vec<String>,
+    thread_load_seq: &mut u64,
+    thread_load_in_flight: &mut bool,
+    retry_deadline: &mut tokio::time::Instant,
+) -> Flow {
+    match cmd {
+        PlayerCmd::Restart(_) => Flow::Restart,
+        PlayerCmd::Shutdown => Flow::Shutdown,
+        PlayerCmd::Load { seq, .. } => {
+            *thread_load_seq = seq;
+            activate(spirc, activated).await;
+            if handle_load(spirc, &cmd, true, 0, *last_shuffle, *last_repeat_ctx, *last_repeat_track).await.is_ok() {
+                if let PlayerCmd::Load {
+                    tracks,
+                    offset_uri,
+                    ..
+                } = &cmd
+                {
+                    *last_track_uri = offset_uri
+                        .clone()
+                        .or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
+                    *last_position_ms = 0;
+                    *was_playing = true;
+                }
+                *last_load = Some(cmd);
+                last_queue_adds.clear();
+                pending_queue_adds.clear();
+                *thread_load_in_flight = true;
+                *load_retries = 0;
+                *awaiting_playing = true;
+                *retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            }
+            Flow::Continue
+        }
+        PlayerCmd::TransferHere(seq) => {
+            *thread_load_seq = seq;
+            activate(spirc, activated).await;
+            let _ = spirc.transfer(None);
+            Flow::Continue
+        }
+        PlayerCmd::Play => {
+            *was_playing = true;
+            let _ = spirc.play();
+            Flow::Continue
+        }
+        PlayerCmd::Pause => {
+            *was_playing = false;
+            *awaiting_playing = false;
+            *load_retries = 0;
+            let _ = spirc.pause();
+            Flow::Continue
+        }
+        PlayerCmd::Next => {
+            *awaiting_playing = false;
+            let _ = spirc.next();
+            Flow::Continue
+        }
+        PlayerCmd::Prev => {
+            *awaiting_playing = false;
+            let _ = spirc.prev();
+            Flow::Continue
+        }
+        PlayerCmd::Seek(position_ms) => {
+            *last_position_ms = position_ms as u32;
+            let _ = spirc.set_position_ms(position_ms as u32);
+            Flow::Continue
+        }
+        PlayerCmd::Volume(v) => {
+            let _ = spirc.set_volume(volume_u16(v));
+            Flow::Continue
+        }
+        PlayerCmd::AddToQueue(uri) => {
+            if let Ok(parsed) = SpotifyUri::from_uri(&uri)
+                && spirc.add_to_queue(parsed).is_ok()
+            {
+                pending_queue_adds.push(uri.clone());
+            }
+            Flow::Continue
+        }
+        PlayerCmd::Shuffle(on) => {
+            *last_shuffle = on;
+            let _ = spirc.shuffle(on);
+            Flow::Continue
+        }
+        PlayerCmd::Repeat(mode) => {
+            *last_repeat_ctx = mode == RepeatMode::Context;
+            *last_repeat_track = mode == RepeatMode::Track;
+            let _ = spirc.repeat(mode == RepeatMode::Context);
+            let _ = spirc.repeat_track(mode == RepeatMode::Track);
+            Flow::Continue
+        }
+    }
+}
+
+fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
+    match event {
+        PlayerEvent::Playing { track_id, .. } => {
+            Some(PlayerEvt::TrackStarted(track_id.to_string(), load_seq))
+        }
+        PlayerEvent::Paused { track_id, position_ms, .. } => {
+            Some(PlayerEvt::Paused(position_ms, Some(track_id.to_string())))
+        }
+        PlayerEvent::Stopped { track_id, .. } => {
+            Some(PlayerEvt::Stopped(Some(track_id.to_string())))
+        }
+        PlayerEvent::PositionChanged { position_ms, .. } => Some(PlayerEvt::Position(position_ms)),
+        PlayerEvent::Seeked { position_ms, .. } => Some(PlayerEvt::Seeked(position_ms)),
+        PlayerEvent::VolumeChanged { volume, .. } => Some(PlayerEvt::Volume(volume)),
+        PlayerEvent::SetQueue { next_tracks, .. } => {
+            // Upcoming-only: prev/current are history, not jump targets (the
+            // current track is shown as the popover's header row instead).
+            let uris: Vec<String> = next_tracks.iter().map(|t| t.uri.clone()).collect();
+            Some(PlayerEvt::QueueChanged(uris))
+        }
+        PlayerEvent::Unavailable { .. } => Some(PlayerEvt::Failed(
+            "That track is unavailable for local playback.".to_string(),
+            load_seq,
+        )),
+        PlayerEvent::SessionDisconnected { .. } => Some(PlayerEvt::Failed(
+            "Local playback session disconnected — it will reconnect.".to_string(),
+            load_seq,
+        )),
+        _ => None,
+    }
+}

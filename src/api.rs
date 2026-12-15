@@ -1,0 +1,521 @@
+//! Thin blocking Spotify Web API client (ureq on background threads only — never the
+//! UI thread). One endpoint fn per call; see model.rs for the DTOs.
+
+use crate::auth::{self, Token};
+use crate::model::*;
+use crate::store;
+use serde::Deserialize;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+pub struct Client {
+    token: Arc<Mutex<Token>>,
+    agent: ureq::Agent,
+    /// This client's credential generation (adopted on each successful save).
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    save_warning: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Profile {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub product: String,
+}
+
+#[derive(Deserialize)]
+struct PlaylistDetail {
+    #[serde(default)]
+    name: String,
+    #[serde(default, deserialize_with = "crate::model::de_string")]
+    description: String,
+    #[serde(default, deserialize_with = "crate::model::de_vec")]
+    images: Vec<Img>,
+    #[serde(default)]
+    owner: RawUser,
+    #[serde(default)]
+    tracks: TrackCount,
+}
+
+pub struct PlaylistPage {
+    pub name: String,
+    pub description: String,
+    pub images: Vec<Img>,
+    pub owner: String,
+    pub total: u32,
+    pub tracks: Vec<TrackRow>,
+    /// Raw server rows in the fetched page (before null/unavailable filtering) --
+    /// pagination must advance by this, not by the filtered row count.
+    pub raw_count: u32,
+}
+
+pub struct AlbumPage {
+    pub album: AlbumSummary,
+    pub tracks: Vec<TrackRow>,
+    pub raw_count: u32,
+}
+
+pub fn http_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(Duration::from_secs(30))
+        .build()
+}
+
+impl Client {
+    pub fn new(token: Token) -> Arc<Self> {
+        Arc::new(Self {
+            token: Arc::new(Mutex::new(token)),
+            agent: http_agent(),
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(
+                store::token_generation(),
+            )),
+            save_warning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    pub fn adopt_epoch(&self, generation: u64) {
+        self.epoch
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn take_save_warning(&self) -> bool {
+        self.save_warning
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Current access token, refreshing first if expired (or within a minute of it).
+    /// Serialized by the mutex: concurrent workers wait for the one hourly refresh.
+    fn access_token(&self) -> Result<String, String> {
+        let mut guard = self
+            .token
+            .lock()
+            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        if guard.refresh_needed() {
+            self.refresh_locked(&mut guard)?;
+        }
+        Ok(guard.access.clone())
+    }
+
+    fn refresh_locked(&self, guard: &mut Token) -> Result<(), String> {
+        // Capture THIS client's epoch before the network call: a sign-out or
+        // another client's save bumps the global generation, making this
+        // writer stale even if it only STARTS refreshing afterwards.
+        let epoch = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
+        auth::refresh(&self.agent, guard)?;
+        match store::save_refresh_token_gen(
+            &guard.client_id.clone(),
+            &guard.refresh.clone(),
+            epoch,
+        ) {
+            store::SaveOutcome::Saved(new_gen) => {
+                self.adopt_epoch(new_gen);
+                self.save_warning
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            store::SaveOutcome::Stale => {}
+            store::SaveOutcome::Failed => {
+                self.save_warning
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Result<ureq::Response, String> {
+        for attempt in 0..2 {
+            let access = self.access_token()?;
+            let url = format!("https://api.spotify.com/v1{path}");
+            let mut req = match method {
+                "GET" => self.agent.get(&url),
+                "PUT" => self.agent.put(&url),
+                "POST" => self.agent.post(&url),
+                "DELETE" => self.agent.delete(&url),
+                _ => unreachable!(),
+            }
+            .set("Authorization", &format!("Bearer {access}"));
+            let result = if let Some(body) = body {
+                req = req.set("Content-Type", "application/json");
+                req.send_string(body)
+            } else if method == "GET" {
+                req.call()
+            } else {
+                // Explicit empty body: several player endpoints answer 411
+                // (Length Required) to bodiless PUTs without Content-Length.
+                req.send_string("")
+            };
+            match result {
+                Ok(resp) => return Ok(resp),
+                Err(ureq::Error::Status(502 | 503, _)) if attempt == 0 => {
+                    // Spotify's player endpoints flake with 502s; one delayed retry
+                    // (we're on a worker thread) covers most of them.
+                    std::thread::sleep(Duration::from_millis(700));
+                }
+                Err(ureq::Error::Status(401, _)) if attempt == 0 => {
+                    let mut guard = self
+                        .token
+                        .lock()
+                        .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+                    self.refresh_locked(&mut guard)?;
+                }
+                Err(ureq::Error::Status(404, _)) if path.starts_with("/me/player") => {
+                    return Err("NO_DEVICE".to_string());
+                }
+                Err(ureq::Error::Status(code, _)) => return Err(friendly_status(code, path)),
+                Err(_) => {
+                    return Err("Couldn't reach Spotify. Check your connection and try again.".to_string());
+                }
+            }
+        }
+        Err("Something went wrong. Try again in a moment.".to_string())
+    }
+
+    pub(crate) fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> Result<T, String> {
+        self.request("GET", path, None)?
+            .into_json::<T>()
+            .map_err(|_| "Couldn't read Spotify's response. Try again in a moment.".to_string())
+    }
+
+    pub(crate) fn send(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<String>,
+    ) -> Result<(), String> {
+        self.request(method, path, body.as_deref()).map(|_| ())
+    }
+
+    pub(crate) fn with_device(path: &str, device_id: Option<&str>) -> String {
+        match device_id {
+            Some(id) => format!("{path}?device_id={id}"),
+            None => path.to_string(),
+        }
+    }
+
+    // -- profile & library -----------------------------------------------------
+
+    pub fn me(&self) -> Result<Profile, String> {
+        self.get("/me")
+    }
+
+    pub fn my_playlists(&self, offset: u32) -> Result<Page<PlaylistSummary>, String> {
+        self.get(&format!("/me/playlists?limit=50&offset={offset}"))
+    }
+
+    pub fn create_playlist(&self, name: &str) -> Result<PlaylistSummary, String> {
+        let body = serde_json::json!({ "name": name, "public": false }).to_string();
+        self.request("POST", "/me/playlists", Some(&body))?
+            .into_json::<PlaylistSummary>()
+            .map_err(|_| "Couldn't read Spotify's response. Try again in a moment.".to_string())
+    }
+
+    pub fn playlist(&self, id: &str, offset: u32) -> Result<PlaylistPage, String> {
+        #[derive(Deserialize)]
+        struct Items {
+            #[serde(default)]
+            items: Vec<Option<Item>>,
+            #[serde(default)]
+            total: u32,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(default)]
+            item: Option<RawTrack>,
+        }
+        let detail: PlaylistDetail = self.get(&format!("/playlists/{id}"))?;
+        let page: Items = self.get(&format!("/playlists/{id}/items?limit=100&offset={offset}"))?;
+        let tracks = page
+            .items
+            .iter()
+            .filter_map(|i| {
+                i.as_ref()
+                    .and_then(|it| it.item.as_ref())
+                    .and_then(|t| row_from(t, None))
+            })
+            .collect();
+        let raw_count = page.items.len() as u32;
+        Ok(PlaylistPage {
+            raw_count,
+            name: detail.name,
+            description: detail.description,
+            images: detail.images,
+            owner: detail.owner.display_name,
+            total: page.total.max(detail.tracks.total),
+            tracks,
+        })
+    }
+
+    pub fn liked(&self, offset: u32) -> Result<(Vec<TrackRow>, u32), String> {
+        #[derive(Deserialize)]
+        struct Items {
+            #[serde(default)]
+            items: Vec<Option<Item>>,
+            #[serde(default)]
+            total: u32,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(default)]
+            track: Option<RawTrack>,
+        }
+        let page: Items = self.get(&format!("/me/tracks?limit=50&offset={offset}"))?;
+        let tracks = page
+            .items
+            .iter()
+            .filter_map(|i| {
+                i.as_ref()
+                    .and_then(|it| it.track.as_ref())
+                    .and_then(|t| row_from(t, None))
+            })
+            .collect();
+        Ok((tracks, page.total))
+    }
+
+    pub fn my_albums(&self, offset: u32) -> Result<(Vec<AlbumSummary>, u32), String> {
+        #[derive(Deserialize)]
+        struct Items {
+            #[serde(default)]
+            items: Vec<Option<Item>>,
+            #[serde(default)]
+            total: u32,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(default)]
+            album: Option<AlbumSummary>,
+        }
+        let page: Items = self.get(&format!("/me/albums?limit=50&offset={offset}"))?;
+        Ok((
+            page.items
+                .iter()
+                .filter_map(|i| i.as_ref().and_then(|it| it.album.clone()))
+                .collect(),
+            page.total,
+        ))
+    }
+
+    pub fn album(&self, id: &str, offset: u32) -> Result<AlbumPage, String> {
+        let album: AlbumSummary = self.get(&format!("/albums/{id}"))?;
+        let page: Page<RawTrack> =
+            self.get(&format!("/albums/{id}/tracks?limit=50&offset={offset}"))?;
+        let raw_count = page.items.len() as u32;
+        let tracks = page
+            .items
+            .iter()
+            .filter_map(|t| row_from(t, Some(&album_raw(&album))))
+            .collect();
+        Ok(AlbumPage {
+            album,
+            tracks,
+            raw_count,
+        })
+    }
+
+    pub fn following_artists(&self, offset: u32) -> Result<(Vec<ArtistSummary>, u32), String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            artists: Page<ArtistSummary>,
+        }
+        let wrap: Wrap = self.get(&format!(
+            "/me/following?type=artist&limit=50&offset={offset}"
+        ))?;
+        Ok((wrap.artists.items, wrap.artists.total))
+    }
+
+    pub fn artist(&self, id: &str) -> Result<ArtistSummary, String> {
+        self.get(&format!("/artists/{id}"))
+    }
+
+    pub fn artist_albums(&self, id: &str, offset: u32) -> Result<Page<AlbumSummary>, String> {
+        self.get(&format!(
+            "/artists/{id}/albums?include_groups=album,single,ep&limit=50&offset={offset}"
+        ))
+    }
+
+    pub fn track(&self, id: &str) -> Result<TrackRow, String> {
+        let raw: RawTrack = self.get(&format!("/tracks/{id}"))?;
+        row_from(&raw, None).ok_or_else(|| "track metadata unavailable".to_string())
+    }
+
+    pub fn recently_played(&self) -> Result<Vec<TrackRow>, String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            items: Vec<Item>,
+        }
+        #[derive(Deserialize)]
+        struct Item {
+            #[serde(default)]
+            track: Option<RawTrack>,
+            #[serde(default)]
+            played_at: String,
+        }
+        let wrap: Wrap = self.get("/me/player/recently-played?limit=20")?;
+        Ok(wrap
+            .items
+            .iter()
+            .filter_map(|i| {
+                let mut row = i.track.as_ref().and_then(|t| row_from(t, None))?;
+                row.played_at_label = relative_time(&i.played_at);
+                Some(row)
+            })
+            .collect())
+    }
+
+    pub fn top_tracks(&self) -> Result<Vec<TrackRow>, String> {
+        let page: Page<RawTrack> = self.get("/me/top/tracks?limit=20&time_range=medium_term")?;
+        Ok(page
+            .items
+            .iter()
+            .filter_map(|t| row_from(t, None))
+            .collect())
+    }
+
+    pub fn top_artists(&self) -> Result<Vec<ArtistSummary>, String> {
+        let page: Page<ArtistSummary> =
+            self.get("/me/top/artists?limit=12&time_range=medium_term")?;
+        Ok(page.items)
+    }
+
+    pub fn search(&self, query: &str, offset: u32) -> Result<SearchResults, String> {
+        #[derive(Deserialize)]
+        struct Wrap {
+            #[serde(default)]
+            tracks: Page<RawTrack>,
+            #[serde(default)]
+            albums: Page<AlbumSummary>,
+            #[serde(default)]
+            artists: Page<ArtistSummary>,
+            #[serde(default)]
+            playlists: Page<PlaylistSummary>,
+        }
+        let wrap: Wrap = self.get(&format!(
+            "/search?q={}&type=track,album,artist,playlist&limit=10&offset={offset}",
+            crate::auth::form_encode(query)
+        ))?;
+        Ok(SearchResults {
+            tracks: wrap
+                .tracks
+                .items
+                .iter()
+                .filter_map(|t| row_from(t, None))
+                .collect(),
+            albums: wrap.albums.items,
+            artists: wrap.artists.items,
+            playlists: wrap.playlists.items,
+            tracks_total: wrap.tracks.total,
+            albums_total: wrap.albums.total,
+            artists_total: wrap.artists.total,
+            playlists_total: wrap.playlists.total,
+        })
+    }
+
+    // -- library save state ------------------------------------------------------
+
+    pub fn library_contains(&self, uris: &[String]) -> Result<Vec<bool>, String> {
+        if uris.is_empty() {
+            return Ok(Vec::new());
+        }
+        let joined = uris.join(",");
+        self.get(&format!("/me/library/contains?uris={joined}"))
+    }
+
+    pub fn add_to_playlist(&self, playlist_id: &str, uris: &[String]) -> Result<(), String> {
+        let body = serde_json::json!({ "uris": uris }).to_string();
+        self.send(
+            "POST",
+            &format!("/playlists/{playlist_id}/items"),
+            Some(body),
+        )
+    }
+
+    pub fn remove_from_playlist(&self, playlist_id: &str, uris: &[String]) -> Result<(), String> {
+        let tracks: Vec<serde_json::Value> = uris
+            .iter()
+            .map(|u| serde_json::json!({ "uri": u }))
+            .collect();
+        let body = serde_json::json!({ "tracks": tracks }).to_string();
+        self.send(
+            "DELETE",
+            &format!("/playlists/{playlist_id}/items"),
+            Some(body),
+        )
+    }
+
+    pub fn library_save(&self, uris: &[String]) -> Result<(), String> {
+        let body = serde_json::json!({ "uris": uris }).to_string();
+        self.send("PUT", "/me/library", Some(body))
+    }
+
+    pub fn library_remove(&self, uris: &[String]) -> Result<(), String> {
+        let body = serde_json::json!({ "uris": uris }).to_string();
+        self.send("DELETE", "/me/library", Some(body))
+    }
+}
+
+fn album_raw(album: &AlbumSummary) -> RawAlbum {
+    RawAlbum {
+        id: album.id.clone(),
+        name: album.name.clone(),
+        images: album.images.clone(),
+    }
+}
+
+fn friendly_status(code: u16, _path: &str) -> String {
+    match code {
+        401 => "Session expired — sign in again.".to_string(),
+        403 => "Spotify refused that request \u{2014} check your Premium plan, app allowlist, or permissions.".to_string(),
+        404 => "That item may have been removed or is no longer available.".to_string(),
+        429 => "Spotify is rate-limiting us — try again in a moment.".to_string(),
+        _ => "Spotify returned an error. Try again in a moment.".to_string(),
+    }
+}
+
+/// "2h ago" from Spotify's ISO-8601 `played_at`; empty when unparseable (row just
+/// shows its artist line as usual).
+fn relative_time(iso: &str) -> String {
+    let Some(then) = parse_iso_unix(iso) else {
+        return String::new();
+    };
+    let now = crate::store::now_unix() as i64;
+    let delta = now - then;
+    if delta < 60 {
+        "just now".to_string()
+    } else if delta < 3600 {
+        format!("{}m ago", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h ago", delta / 3600)
+    } else if delta < 2_592_000 {
+        format!("{}d ago", delta / 86_400)
+    } else {
+        iso.get(..10).unwrap_or(iso).to_string()
+    }
+}
+
+fn parse_iso_unix(iso: &str) -> Option<i64> {
+    let parse = |s: &str| s.parse::<i64>().ok();
+    let year = parse(iso.get(0..4)?)?;
+    let month = parse(iso.get(5..7)?)?;
+    let day = parse(iso.get(8..10)?)?;
+    let hh = parse(iso.get(11..13)?).unwrap_or(0);
+    let mm = parse(iso.get(14..16)?).unwrap_or(0);
+    let ss = parse(iso.get(17..19)?).unwrap_or(0);
+    // Days-from-civil (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
