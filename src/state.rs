@@ -90,7 +90,7 @@ pub enum Detail {
 /// Memoized track-list snapshot: (source ptr, len, version, rows).
 type TrackSnap = Option<(usize, usize, u64, std::sync::Arc<[TrackRow]>)>;
 /// Memoized filtered Liked snapshot: (query, liked_gen, source ptr, len, rows).
-type LikedFilterSnap = Option<(String, u64, usize, usize, std::sync::Arc<[TrackRow]>)>;
+type LikedFilterSnap = Option<(String, u64, usize, usize, std::sync::Arc<[u32]>)>;
 /// Memoized unfiltered Liked snapshot: (liked_gen, source ptr, len, rows).
 type LikedSnap = Option<(u64, usize, usize, std::sync::Arc<[TrackRow]>)>;
 
@@ -399,7 +399,9 @@ impl State {
     }
 
     /// Filtered Liked Songs snapshot, memoized by (query, version, source).
-    pub fn liked_filtered_snapshot(&self, query: &str) -> std::sync::Arc<[TrackRow]> {
+    /// Indices into `liked` matching the query (construction clones no rows:
+    /// O(matches) once per (query, gen), resolved against `liked_snapshot()`).
+    pub fn liked_filtered_indices(&self, query: &str) -> std::sync::Arc<[u32]> {
         let key = (
             query.to_string(),
             self.liked_gen,
@@ -414,13 +416,14 @@ impl State {
         {
             return data.clone();
         }
-        let owned: Vec<TrackRow> = self
+        let owned: Vec<u32> = self
             .liked
             .iter()
-            .filter(|t| crate::model::track_matches_query(t, query))
-            .cloned()
+            .enumerate()
+            .filter(|(_, t)| crate::model::track_matches_query(t, query))
+            .map(|(i, _)| i as u32)
             .collect();
-        let data: std::sync::Arc<[TrackRow]> = std::sync::Arc::from(owned);
+        let data: std::sync::Arc<[u32]> = std::sync::Arc::from(owned);
         *self.liked_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
         data
     }

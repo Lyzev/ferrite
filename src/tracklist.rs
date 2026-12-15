@@ -54,6 +54,7 @@ pub fn tracklist(
     s: &State,
     kind: ListKind,
     tracks: &std::sync::Arc<[TrackRow]>,
+    indices: Option<&std::sync::Arc<[u32]>>,
     context_uri: &str,
     t: &Theme,
     show_album: bool,
@@ -68,9 +69,11 @@ pub fn tracklist(
     let theme = *t;
     // Rows come from the caller's slice (e.g. filtered Liked Songs), not from State,
     // so filtering/pagination views control exactly what is shown.
-    // Caller-owned snapshot (State-cached): cloning the Rc is refcount-only,
-    // so per-frame rebuilds don't re-clone every row's strings.
+    // Caller-owned snapshot (State-cached): cloning the Arc is refcount-only,
+    // so per-frame rebuilds don't re-clone every row's strings. When indices
+    // are given (filtered Liked), rows resolve through them into the base.
     let owned = tracks.clone();
+    let idx_owned = indices.cloned();
     let rows = col()
         .key("rows")
         .w_full()
@@ -79,17 +82,28 @@ pub fn tracklist(
         .focus_group()
         .focus_follows()
         .virtual_rows(
-            tracks.len(),
+            idx_owned.as_ref().map_or_else(|| owned.len(), |idx| idx.len()),
             56.0,
             {
                 let owned = owned.clone();
-                move |_s: &State, i| std::borrow::Cow::Owned(format!("{}#{i}", owned[i].id))
+                let idx_owned = idx_owned.clone();
+                move |_s: &State, i| {
+                    let tr = match &idx_owned {
+                        Some(idx) => &owned[idx[i] as usize],
+                        None => &owned[i],
+                    };
+                    std::borrow::Cow::Owned(format!("{}#{i}", tr.id))
+                }
             },
             {
                 let owned = owned.clone();
+                let idx_owned = idx_owned.clone();
                 let scope = key.to_string();
                 move |s: &State, i| {
-                    let tr = &owned[i];
+                    let tr = match &idx_owned {
+                        Some(idx) => &owned[idx[i] as usize],
+                        None => &owned[i],
+                    };
                     track_row(
                         s,
                         tr,

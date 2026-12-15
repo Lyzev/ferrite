@@ -47,3 +47,7 @@ strip = "symbols"
 # longer; CI caches make repeat runs cheap.
 lto = "fat"
 codegen-units = 1
+# No unwinding: -10% binary bytes (measured). Tradeoff: a panic anywhere
+# aborts the process instead of being contained — acceptable for a desktop
+# app whose panics are bugs either way.
+panic = "abort"

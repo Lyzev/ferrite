@@ -2,7 +2,7 @@
 //! Track lists go through tracklist.rs; summary lists (playlists/albums/artists) are
 //! virtualized here with the same visible-rows pagination/art warming.
 
-use crate::model::{TrackRow, pick_image};
+use crate::model::pick_image;
 use crate::state::{ListKind, State};
 use crate::theme::{Theme, ty};
 use crate::tracklist;
@@ -105,10 +105,14 @@ pub(crate) fn virtual_list(
 
 pub fn liked_page(s: &State, t: &Theme) -> El {
     let query = s.liked_filter_input.text.trim().to_lowercase();
-    let filtered: std::sync::Arc<[TrackRow]> = if query.is_empty() {
-        s.liked_snapshot()
+    let (filtered_base, filtered_indices, filtered_count) = if query.is_empty() {
+        let snap = s.liked_snapshot();
+        let n = snap.len();
+        (snap, None, n)
     } else {
-        s.liked_filtered_snapshot(&query)
+        let idx = s.liked_filtered_indices(&query);
+        let n = idx.len();
+        (s.liked_snapshot(), Some(idx), n)
     };
     let meta = if query.is_empty() {
         if s.liked_total == 1 {
@@ -119,19 +123,19 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
     } else if s.liked_server_offset < s.liked_raw_total && (s.liked_load_all || s.liked_loading) {
         format!(
             "{} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
-            filtered.len(),
+            filtered_count,
             s.liked.len(),
             s.liked_total
         )
     } else if s.liked_server_offset < s.liked_raw_total {
         format!(
             "{} matches in {} loaded of {}",
-            filtered.len(),
+            filtered_count,
             s.liked.len(),
             s.liked_total
         )
     } else {
-        format!("{} of {} songs", filtered.len(), s.liked_total)
+        format!("{} of {} songs", filtered_count, s.liked_total)
     };
     let query_display = s.liked_filter_input.text.trim().to_string();
     let filter_field = if query.is_empty() {
@@ -206,7 +210,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
         .gap(16.0)
         .child(row().child(header).child(el().w(8.0)));
     if !query.is_empty()
-        && !filtered.is_empty()
+        && !filtered_count == 0
         && s.liked_server_offset < s.liked_raw_total
         && !s.liked_loading
         && !s.liked_load_all
@@ -244,7 +248,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
             "Tap the heart on any track to save it here.",
             t,
         ));
-    } else if !query.is_empty() && filtered.is_empty() && s.liked_server_offset < s.liked_raw_total {
+    } else if !query.is_empty() && filtered_count == 0 && s.liked_server_offset < s.liked_raw_total {
         if s.liked_load_all || s.liked_loading {
             body = body.child(
                 text("No matches in loaded songs \u{00b7} loading rest\u{2026}")
@@ -287,7 +291,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                         }),
                 );
         }
-    } else if !query.is_empty() && filtered.is_empty() {
+    } else if !query.is_empty() && filtered_count == 0 {
         body = body
             .child(tracklist::column_header(t, true))
             .child(widgets::empty_block(
@@ -324,7 +328,8 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
             .child(tracklist::tracklist(
                 s,
                 ListKind::Liked,
-                &filtered,
+                &filtered_base,
+                filtered_indices.as_ref(),
                 &ctx,
                 t,
                 true,

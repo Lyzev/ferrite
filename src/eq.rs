@@ -78,9 +78,10 @@ pub fn shared(settings: &EqSettings) -> SharedEq {
 
 #[derive(Clone, Copy)]
 struct Biquad {
-    // Normalized peaking coefficients, shared by both channels.
+    // Normalized peaking coefficients, shared by both channels. RBJ peaking
+    // has b1 == a1 exactly (both -2cos/a0), so b1 is not stored: the DF2T
+    // state update uses a1*(x-y) instead of b1*x - a1*y (one less multiply).
     b0: f64,
-    b1: f64,
     b2: f64,
     a1: f64,
     a2: f64,
@@ -98,7 +99,6 @@ impl Biquad {
         let a0 = 1.0 + alpha / a;
         Self {
             b0: (1.0 + alpha * a) / a0,
-            b1: -2.0 * cos / a0,
             b2: (1.0 - alpha * a) / a0,
             a1: -2.0 * cos / a0,
             a2: (1.0 - alpha / a) / a0,
@@ -116,7 +116,7 @@ impl Biquad {
         for ch in 0..NUM_CHANNELS {
             let x = frame[ch];
             let y = self.b0 * x + self.state[ch].0;
-            self.state[ch].0 = self.b1 * x - self.a1 * y + self.state[ch].1;
+            self.state[ch].0 = self.a1 * (x - y) + self.state[ch].1;
             self.state[ch].1 = self.b2 * x - self.a2 * y;
             frame[ch] = y;
         }
@@ -159,6 +159,22 @@ impl EqSink {
         self.active_len = n;
     }
 
+    /// One packet through preamp + active cascade + clamp. `N` is the active
+    /// band count, dispatched at compile time so the cascade unrolls.
+    fn process<const N: usize>(&mut self, samples: &mut [f64], preamp: f64) {
+        for frame in samples.as_chunks_mut::<NUM_CHANNELS>().0 {
+            for v in frame.iter_mut() {
+                *v *= preamp;
+            }
+            for band in &mut self.bands[..N] {
+                band.run2(frame);
+            }
+            for v in frame.iter_mut() {
+                *v = v.clamp(-1.0, 1.0);
+            }
+        }
+    }
+
     pub fn new(inner: Box<dyn Sink>, eq: SharedEq) -> Self {
         let bands = BAND_FREQS.map(|f| Biquad::peaking(f, 0.0));
         // `last` starts at the all-zero default (matching the empty active
@@ -193,16 +209,18 @@ impl Sink for EqSink {
         if !settings.bypass {
             let preamp = 10f64.powf(settings.preamp_db as f64 / 20.0);
             if let AudioPacket::Samples(samples) = &mut packet {
-                for frame in samples.as_chunks_mut::<NUM_CHANNELS>().0 {
-                    for v in frame.iter_mut() {
-                        *v *= preamp;
-                    }
-                    for band in &mut self.bands[..self.active_len] {
-                        band.run2(frame);
-                    }
-                    for v in frame.iter_mut() {
-                        *v = v.clamp(-1.0, 1.0);
-                    }
+                match self.active_len {
+                    0 => self.process::<0>(samples, preamp),
+                    1 => self.process::<1>(samples, preamp),
+                    2 => self.process::<2>(samples, preamp),
+                    3 => self.process::<3>(samples, preamp),
+                    4 => self.process::<4>(samples, preamp),
+                    5 => self.process::<5>(samples, preamp),
+                    6 => self.process::<6>(samples, preamp),
+                    7 => self.process::<7>(samples, preamp),
+                    8 => self.process::<8>(samples, preamp),
+                    9 => self.process::<9>(samples, preamp),
+                    _ => self.process::<10>(samples, preamp),
                 }
             }
         }

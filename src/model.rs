@@ -140,12 +140,28 @@ pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
     }
     if needle_lower.is_ascii() {
         let n = needle_lower.as_bytes();
-        // First-byte prefilter keeps the compare off almost every window.
-        let first = n[0];
-        return haystack
-            .as_bytes()
-            .windows(n.len())
-            .any(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(n));
+        let h = haystack.as_bytes();
+        // Masked first-byte scan (|0x20 folding is a superset of true
+        // case-insensitive matches; candidates are verified exactly) — the
+        // scan autovectorizes, unlike per-window compares.
+        let first = n[0] | 0x20;
+        let mut pos = 0;
+        while pos + n.len() <= h.len() {
+            match h[pos..].iter().position(|&c| (c | 0x20) == first) {
+                Some(off) => {
+                    let start = pos + off;
+                    if start + n.len() > h.len() {
+                        return false;
+                    }
+                    if h[start..start + n.len()].eq_ignore_ascii_case(n) {
+                        return true;
+                    }
+                    pos = start + 1;
+                }
+                None => return false,
+            }
+        }
+        return false;
     }
     haystack.to_lowercase().contains(needle_lower)
 }
