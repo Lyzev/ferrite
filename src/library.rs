@@ -1,6 +1,6 @@
 use crate::model::{AlbumSummary, ArtistSummary, PlaylistSummary, TrackRow};
 use crate::state::State;
-use crate::store::{self, CachedList};
+use crate::store;
 
 const CACHE_TTL_SECS: u64 = 3600;
 
@@ -24,23 +24,42 @@ fn load_cache<T: serde::de::DeserializeOwned>(
     fresh
 }
 
-fn save_cache<T: serde::Serialize + Clone>(
+fn save_cache<T: serde::Serialize>(
     name: &str,
     total: u32,
     items: &[T],
     server_offset: u32,
     unlisted: &[String],
 ) {
-    store::save_cached(
-        name,
-        &CachedList {
-            saved_at: store::now_unix(),
-            total,
-            items: items.to_vec(),
-            server_offset,
-            unlisted: unlisted.to_vec(),
-        },
-    );
+    store::save_cached_slice(name, total, items, server_offset, unlisted);
+}
+
+/// One Liked cache save handed to the FIFO writer thread.
+pub struct LikedSaveMsg {
+    pub total: u32,
+    pub offset: u32,
+    pub unlisted: Vec<String>,
+    pub snapshot: std::sync::Arc<[TrackRow]>,
+}
+
+/// Single FIFO writer: serialize+write off the UI thread, in enqueue order
+/// (concurrent writers could regress server_offset/unlisted or race the
+/// shared tmp file). The snapshot rides along by Arc refcount; the writer
+/// serializes the borrowed slice.
+fn spawn_liked_writer() -> std::sync::mpsc::Sender<LikedSaveMsg> {
+    let (tx, rx) = std::sync::mpsc::channel::<LikedSaveMsg>();
+    std::thread::spawn(move || {
+        while let Ok(msg) = rx.recv() {
+            crate::store::save_cached_slice(
+                "liked",
+                msg.total,
+                &msg.snapshot,
+                msg.offset,
+                &msg.unlisted,
+            );
+        }
+    });
+    tx
 }
 
 /// Display total from raw server total: minus in-flight unlikes, or the exact
@@ -74,6 +93,7 @@ impl State {
                 cached_offset
             };
             self.liked_raw_total = self.liked_total;
+            self.liked_gen += 1;
             for uri in &self.liked_unlisted_likes {
                 self.like_state.entry(uri.clone()).or_insert(true);
             }
@@ -92,6 +112,25 @@ impl State {
             }
             self.fetch_liked(0);
         }
+    }
+
+    /// Queue a Liked cache save on the FIFO writer thread instead of
+    /// serializing + writing on the UI thread inside the update closure.
+    fn enqueue_liked_save(&self) {
+        let msg = LikedSaveMsg {
+            total: self.liked_total,
+            offset: self.liked_server_offset,
+            unlisted: self.liked_unlisted_likes.iter().cloned().collect(),
+            snapshot: self.liked_snapshot(),
+        };
+        let tx = {
+            let mut guard = self.liked_writer.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = Some(spawn_liked_writer());
+            }
+            guard.as_ref().unwrap().clone()
+        };
+        let _ = tx.send(msg);
     }
 
     pub(crate) fn fetch_liked(&mut self, offset: u32) {
@@ -116,6 +155,7 @@ impl State {
                 s.liked_loading = false;
                 match result {
                     Ok((tracks, total)) => {
+                        s.liked_gen += 1;
                         s.liked_server_offset = offset + 50;
                         if offset == 0 {
                             s.liked.clear();
@@ -147,7 +187,7 @@ impl State {
                         }
                         recompute_liked_total(s);
                         s.version += 1;
-                        save_cache("liked", s.liked_total, &s.liked, s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+                        s.enqueue_liked_save();
                         if s.liked_load_all && s.liked_server_offset < total {
                             let next = s.liked_server_offset;
                             s.fetch_liked(next);
@@ -366,6 +406,7 @@ impl State {
             return;
         }
         *self.like_gen.entry(uri.clone()).or_insert(0) += 1;
+        self.liked_gen += 1;
         // Every unlike invalidates in-flight Liked fetches, even when the row
         // isn't locally loaded yet (a pre-removal landing would resurrect it).
         self.liked_seq += 1;
@@ -397,8 +438,7 @@ impl State {
             {
                 self.focused_row = None;
             }
-            let total = self.liked_total;
-            save_cache("liked", total, &self.liked, self.liked_server_offset, &self.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+            self.enqueue_liked_save();
         }
         self.like_state.insert(uri.clone(), !was);
         self.version += 1;
@@ -416,6 +456,7 @@ impl State {
                 api.library_save(std::slice::from_ref(&uri))
             };
             handle.update(move |s, _| {
+                s.liked_gen += 1;
                 s.liked_pending_toggles.remove(&uri);
                 s.liked_removals.remove(&uri);
                 if result.is_ok() {
@@ -458,8 +499,7 @@ impl State {
                 }
                 recompute_liked_total(s);
                 if rolled_back || result.is_ok() {
-                    let total = s.liked_total;
-                    save_cache("liked", total, &s.liked, s.liked_server_offset, &s.liked_unlisted_likes.iter().cloned().collect::<Vec<_>>());
+                    s.enqueue_liked_save();
                 }
                 // Resume LAST (after rollback): drain a blocked fetch intent,
                 // else continue load-all at the reconciled offset.

@@ -53,7 +53,7 @@ pub fn column_header(t: &Theme, show_album: bool) -> El {
 pub fn tracklist(
     s: &State,
     kind: ListKind,
-    tracks: &std::rc::Rc<[TrackRow]>,
+    tracks: &std::sync::Arc<[TrackRow]>,
     context_uri: &str,
     t: &Theme,
     show_album: bool,

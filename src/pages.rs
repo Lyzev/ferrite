@@ -105,8 +105,8 @@ pub(crate) fn virtual_list(
 
 pub fn liked_page(s: &State, t: &Theme) -> El {
     let query = s.liked_filter_input.text.trim().to_lowercase();
-    let filtered: std::rc::Rc<[TrackRow]> = if query.is_empty() {
-        s.track_snapshot(&s.liked)
+    let filtered: std::sync::Arc<[TrackRow]> = if query.is_empty() {
+        s.liked_snapshot()
     } else {
         s.liked_filtered_snapshot(&query)
     };

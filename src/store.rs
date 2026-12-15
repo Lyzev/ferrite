@@ -313,10 +313,33 @@ pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedL
     serde_json::from_str(&raw).ok()
 }
 
-pub fn save_cached<T: Serialize>(name: &str, list: &CachedList<T>) {
+/// Serialize-and-write a cached list from borrowed parts (no item clones).
+/// Field order matches `CachedList`, so the on-disk JSON is unchanged.
+pub fn save_cached_slice<T: Serialize>(
+    name: &str,
+    total: u32,
+    items: &[T],
+    server_offset: u32,
+    unlisted: &[String],
+) {
+    #[derive(Serialize)]
+    struct CachedListRef<'a, T: Serialize> {
+        saved_at: u64,
+        total: u32,
+        items: &'a [T],
+        server_offset: u32,
+        unlisted: &'a [String],
+    }
     let dir = cache_dir();
     let _ = std::fs::create_dir_all(&dir);
-    if let Ok(raw) = serde_json::to_string(list) {
+    let list = CachedListRef {
+        saved_at: now_unix(),
+        total,
+        items,
+        server_offset,
+        unlisted,
+    };
+    if let Ok(raw) = serde_json::to_string(&list) {
         let tmp = dir.join(format!("{name}.json.tmp"));
         let _ = std::fs::write(&tmp, raw);
         let _ = std::fs::rename(tmp, cached_path(name));
