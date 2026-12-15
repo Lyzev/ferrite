@@ -198,12 +198,17 @@ pub fn build_liked_blob(rows: &[TrackRow]) -> (String, Vec<u32>) {
 pub fn blob_match_indices(blob: &str, offsets: &[u32], needle_lower: &str) -> Vec<u32> {
     let mut out = Vec::new();
     let mut pos = 0usize;
+    let mut row = 0usize;
     while pos < blob.len() {
         let Some(found) = blob[pos..].find(needle_lower) else {
             break;
         };
         let start = pos + found;
-        let row = offsets.partition_point(|&o| (o as usize) <= start) - 1;
+        // Monotonic cursor: `pos` only moves forward to the next row's
+        // start after each hit, so the hit's row never moves backward.
+        while row + 1 < offsets.len() && (offsets[row + 1] as usize) <= start {
+            row += 1;
+        }
         out.push(row as u32);
         pos = if row + 1 < offsets.len() {
             offsets[row + 1] as usize

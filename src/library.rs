@@ -91,12 +91,13 @@ impl State {
         // under the liked_seq guard, like every other landing.
         self.liked_cache_loading = true;
         self.liked_loading = true;
-        self.liked_seq += 1;
-        let seq = self.liked_seq;
+        self.liked_cache_seq += 1;
+        let seq = self.liked_cache_seq;
         let _ = rune::task::spawn("ferrite-liked-cache", move || {
             let loaded = store::load_cached::<TrackRow>("liked");
             handle.update_if(move |s, _| {
-                if s.liked_seq != seq {
+                if s.liked_cache_seq != seq {
+                    s.liked_cache_loading = false;
                     return false;
                 }
                 s.liked_cache_loading = false;
@@ -198,14 +199,15 @@ impl State {
                         if offset == 0 {
                             s.liked_unlisted_likes.clear();
                         }
-                        // Dedupe against the snapshot's borrowed URIs (no
-                        // clones); collect accepted first, then extend once
-                        // (the set borrows the snapshot, not `liked`, so the
-                        // extend after the loop is borrow-clean). Duplicates
-                        // within the <=50-row page are caught by the scan.
-                        let snapshot = s.liked_snapshot();
+                        // Dedupe against borrowed URIs from `liked` itself
+                        // (disjoint-field borrows: the set holds &str into the
+                        // rows' heap buffers while like_state/unlisted mutate;
+                        // accepted rows collect locally, then extend once the
+                        // set is dropped -- no snapshot clone per landing).
+                        // Within-page duplicates are caught by the accepted
+                        // scan (pages are <=50 rows).
                         let seen: std::collections::HashSet<&str> =
-                            snapshot.iter().map(|x| x.uri.as_str()).collect();
+                            s.liked.iter().map(|x| x.uri.as_str()).collect();
                         let mut accepted: Vec<TrackRow> = Vec::new();
                         for t in tracks {
                             // Post-completion window: a successful unlike leaves
@@ -224,6 +226,7 @@ impl State {
                             s.liked_unlisted_likes.remove(&t.uri);
                             accepted.push(t);
                         }
+                        drop(seen);
                         s.liked.extend(accepted);
                         recompute_liked_total(s);
                         s.version += 1;
@@ -450,10 +453,11 @@ impl State {
             return;
         }
         *self.like_gen.entry(uri.clone()).or_insert(0) += 1;
-        self.liked_gen += 1;
         // Every unlike invalidates in-flight Liked fetches, even when the row
         // isn't locally loaded yet (a pre-removal landing would resurrect it).
         self.liked_seq += 1;
+        self.liked_cache_seq += 1;
+        self.liked_cache_loading = false;
         self.liked_loading = false;
         // Unliking from Liked Songs must also remove the row (and its cache entry),
         // or it reappears next launch as if still liked.
@@ -475,6 +479,7 @@ impl State {
                 shifted = true;
             }
             removed = Some((pos, row));
+            self.liked_gen += 1;
             if self
                 .focused_row
                 .as_ref()
@@ -500,7 +505,6 @@ impl State {
                 api.library_save(std::slice::from_ref(&uri))
             };
             handle.update(move |s, _| {
-                s.liked_gen += 1;
                 s.liked_pending_toggles.remove(&uri);
                 s.liked_removals.remove(&uri);
                 if result.is_ok() {
@@ -519,6 +523,7 @@ impl State {
                 }
                 let mut rolled_back = false;
                 if let Err(e) = &result {
+                    s.liked_gen += 1;
                     rolled_back = true;
                     s.like_state.insert(uri.clone(), was);
                     if !was

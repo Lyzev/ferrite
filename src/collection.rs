@@ -34,6 +34,7 @@ impl State {
 
     fn begin_detail(&mut self, is_artist: bool) {
         self.detail_next_offset = 0;
+        self.detail_gen += 1;
         self.popover = None;
         self.context_menu = None;
         self.account_confirm_sign_out = false;
@@ -72,6 +73,7 @@ impl State {
     }
 
     pub fn back(&mut self) {
+        self.detail_gen += 1;
         // Restoring a still-loading detail (pushed by the EQ entry): keep the
         // in-flight fetch alive (no seq bump), resume its loading state.
         if let Some((Page::Detail, None, offset)) = self.nav_history.last().cloned() {
@@ -159,6 +161,7 @@ impl State {
                         s.detail_next_offset = page.raw_count;
                         let uris: Vec<String> = page.tracks.iter().map(|t| t.uri.clone()).collect();
                         let header_url = pick_image(&page.images, 300);
+                        s.detail_gen += 1;
                         s.detail = Some(Detail::Playlist {
                             id: id.clone(),
                             name: page.name,
@@ -209,6 +212,7 @@ impl State {
                         s.detail_next_offset = page.raw_count;
                         let total = page.album.total_tracks;
                         let header_url = pick_image(&page.album.images, 300);
+                        s.detail_gen += 1;
                         s.detail = Some(Detail::Album {
                             album: page.album,
                             total,
@@ -266,6 +270,7 @@ impl State {
                         s.detail_pending = None;
                         s.detail_next_offset = raw;
                         let header_url = pick_image(&artist.images, 300);
+                        s.detail_gen += 1;
                         s.detail = Some(Detail::Artist {
                             artist,
                             albums,
