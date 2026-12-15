@@ -4,23 +4,30 @@ on:
   push:
   pull_request:
 
+# A newer push to the same ref supersedes older runs instead of queueing behind them.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
       - name: Install build deps
         run: |
           sudo apt-get update
           sudo apt-get install -y libasound2-dev libxkbcommon-dev libwayland-dev pkg-config
       - name: Unit tests
-        run: cargo test
+        run: cargo test --locked
       - name: Clippy (deny warnings)
-        run: cargo clippy -- -D warnings
+        run: cargo clippy --locked -- -D warnings
 
   check-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
       - name: Check (MSVC)
-        run: cargo check
+        run: cargo check --locked

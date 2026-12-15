@@ -12,12 +12,19 @@ jobs:
   bundle-linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: anomalyco/rune
           ref: 644175a1bf67b195dac92748c28f3b40f967ab30
           path: rune-src
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: rune-src/target
+          key: rune-cli-${{ runner.os }}-${{ hashFiles('rune-src/Cargo.lock') }}
+          restore-keys: |
+            rune-cli-${{ runner.os }}-
       - name: Install build deps
         run: |
           sudo apt-get update
@@ -27,10 +34,10 @@ jobs:
           printf '#!/bin/sh\nexec /tmp/appimagetool-x86_64.AppImage --appimage-extract-and-run "$@"\n' > /tmp/appimagetool
           chmod +x /tmp/appimagetool
       - name: Build rune CLI
-        run: cargo build --manifest-path rune-src/Cargo.toml -p rune-cli
+        run: cargo build --locked --manifest-path rune-src/Cargo.toml -p rune-cli
       - name: Bundle (AppImage + tarball)
         run: PATH=/tmp:$PATH rune-src/target/debug/rune bundle --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ferrite-linux-x86_64
           path: target/bundle/*
@@ -38,17 +45,24 @@ jobs:
   bundle-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           repository: anomalyco/rune
           ref: 644175a1bf67b195dac92748c28f3b40f967ab30
           path: rune-src
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: rune-src/target
+          key: rune-cli-${{ runner.os }}-${{ hashFiles('rune-src/Cargo.lock') }}
+          restore-keys: |
+            rune-cli-${{ runner.os }}-
       - name: Build rune CLI
-        run: cargo build --manifest-path rune-src/Cargo.toml -p rune-cli
+        run: cargo build --locked --manifest-path rune-src/Cargo.toml -p rune-cli
       - name: Bundle (zip)
         run: rune-src/target/debug/rune.exe bundle --format win-zip --json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ferrite-windows-x86_64
           path: target/bundle/*
