@@ -106,14 +106,7 @@ impl Biquad {
         }
     }
 
-    fn retune(&mut self, freq: f64, gain_db: f64) {
-        let fresh = Self::peaking(freq, gain_db);
-        self.b0 = fresh.b0;
-        self.b1 = fresh.b1;
-        self.b2 = fresh.b2;
-        self.a1 = fresh.a1;
-        self.a2 = fresh.a2;
-    }
+
 
     /// DF2T step for one stereo frame through this band, both channels with
     /// shared coefficients (band-major: coeffs stay in registers across the
@@ -133,19 +126,50 @@ impl Biquad {
 pub struct EqSink {
     inner: Box<dyn Sink>,
     eq: SharedEq,
+    /// Compact active-band storage: only nonzero-gain bands are present, in
+    /// band order (`band_pos` maps band index -> compact slot).
     bands: [Biquad; 10],
+    band_pos: [Option<usize>; 10],
+    active_len: usize,
     last: EqSettings,
 }
 
 impl EqSink {
+    /// Rebuild the compact active-band array for new gains. Zero-gain bands
+    /// are omitted: a 0dB peaking band is the identity with all-zero DF2T
+    /// state, so omitting it is exact, and a reactivated band starts clean.
+    /// Still-active bands carry their state across the rebuild.
+    fn rebuild_active(&mut self, gains: [f32; 10]) {
+        let mut compact = [Biquad::peaking(BAND_FREQS[0], 0.0); 10];
+        let mut pos = [None; 10];
+        let mut n = 0;
+        for i in 0..10 {
+            if gains[i] != 0.0 {
+                let mut b = Biquad::peaking(BAND_FREQS[i], gains[i] as f64);
+                if let Some(old) = self.band_pos[i] {
+                    b.state = self.bands[old].state;
+                }
+                compact[n] = b;
+                pos[i] = Some(n);
+                n += 1;
+            }
+        }
+        self.bands = compact;
+        self.band_pos = pos;
+        self.active_len = n;
+    }
+
     pub fn new(inner: Box<dyn Sink>, eq: SharedEq) -> Self {
         let bands = BAND_FREQS.map(|f| Biquad::peaking(f, 0.0));
-        // `last` starts at the all-zero default (matching the 0dB bands above) so the
-        // first write() retunes to the loaded settings instead of assuming they're live.
+        // `last` starts at the all-zero default (matching the empty active
+        // set above) so the first write() rebuilds to the loaded settings
+        // instead of assuming they're live.
         Self {
             inner,
             eq,
             bands,
+            band_pos: [None; 10],
+            active_len: 0,
             last: EqSettings::default(),
         }
     }
@@ -163,9 +187,7 @@ impl Sink for EqSink {
     fn write(&mut self, mut packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
         let settings = *self.eq.read().unwrap_or_else(|e| e.into_inner());
         if settings != self.last {
-            for (i, band) in self.bands.iter_mut().enumerate() {
-                band.retune(BAND_FREQS[i], settings.gains[i] as f64);
-            }
+            self.rebuild_active(settings.gains);
             self.last = settings;
         }
         if !settings.bypass {
@@ -175,7 +197,7 @@ impl Sink for EqSink {
                     for v in frame.iter_mut() {
                         *v *= preamp;
                     }
-                    for band in &mut self.bands {
+                    for band in &mut self.bands[..self.active_len] {
                         band.run2(frame);
                     }
                     for v in frame.iter_mut() {
@@ -346,6 +368,26 @@ mod tests {
             "EQ throughput: {secs:.1}s stereo audio in {:.1}ms ({realtime:.0}x realtime, {:.1} Msamples/s)",
             elapsed.as_secs_f64() * 1000.0,
             expected as f64 / elapsed.as_secs_f64() / 1e6,
+        );
+        // Flat preset: every band zero-gain (all skipped) — the skip ceiling.
+        let mut flat = EqSink::new(
+            Box::new(NullSink {
+                samples: counted.clone(),
+            }),
+            shared(&EqSettings::default()),
+        );
+        counted.store(0, Ordering::Relaxed);
+        let start = Instant::now();
+        for _ in 0..packets {
+            flat.write(AudioPacket::Samples(packet.clone()), &mut converter)
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+        assert_eq!(counted.load(Ordering::Relaxed), expected);
+        println!(
+            "EQ throughput (flat/skipped): {:.1}ms ({:.0}x realtime)",
+            elapsed.as_secs_f64() * 1000.0,
+            secs / elapsed.as_secs_f64()
         );
     }
 }

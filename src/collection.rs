@@ -399,11 +399,7 @@ impl State {
         // pagination bookkeeping (load-all, driven by the filter edit, fetches).
         if kind == ListKind::Liked && !self.liked_filter_input.text.trim().is_empty() {
             let query = self.liked_filter_input.text.trim().to_lowercase();
-            let filtered: Vec<&TrackRow> = self
-                .liked
-                .iter()
-                .filter(|track| crate::model::track_matches_query(track, &query))
-                .collect();
+            let filtered = self.liked_filtered_snapshot(&query);
             let end = range.end.min(filtered.len());
             let start = range.start.min(end);
             for track in &filtered[start..end] {
