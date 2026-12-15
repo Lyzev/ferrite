@@ -131,6 +131,33 @@ impl TrackRow {
     }
 }
 
+/// Case-insensitive substring test for an already-lowercased needle, without
+/// allocating: ASCII needles scan the haystack bytes in place; a non-ASCII
+/// needle falls back to lowercasing the haystack (rare path).
+pub fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() {
+        let n = needle_lower.as_bytes();
+        // First-byte prefilter keeps the compare off almost every window.
+        let first = n[0];
+        return haystack
+            .as_bytes()
+            .windows(n.len())
+            .any(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(n));
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+/// Liked-filter predicate shared by the page render and scroll bookkeeping:
+/// title, artist, or album contains the (already lowercased) query.
+pub fn track_matches_query(track: &TrackRow, needle_lower: &str) -> bool {
+    contains_ci(&track.title, needle_lower)
+        || contains_ci(&track.artist, needle_lower)
+        || contains_ci(&track.album_title, needle_lower)
+}
+
 pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<TrackRow> {
     if raw.id.is_empty() {
         return None; // local/unavailable item with no id — nothing to play or key by
@@ -416,5 +443,101 @@ mod tests {
         assert_eq!(pick_image(&imgs, 100).as_deref(), Some("mid"));
         assert_eq!(pick_image(&imgs, 1000).as_deref(), Some("big"));
         assert_eq!(pick_image(&[], 100), None);
+    }
+
+    fn sample_row(title: &str, artist: &str, album: &str) -> TrackRow {
+        TrackRow {
+            id: title.to_string(),
+            uri: format!("spotify:track:{title}"),
+            title: title.to_string(),
+            artist: artist.to_string(),
+            album_title: album.to_string(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms: 1,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        }
+    }
+
+    #[test]
+    fn contains_ci_cases() {
+        assert!(contains_ci("Midnight Run", "run"));
+        assert!(contains_ci("Midnight Run", "midnight"));
+        assert!(!contains_ci("Midnight Run", "day"));
+        assert!(contains_ci("anything", ""));
+        assert!(contains_ci("Beyoncé", "beyoncé"));
+        assert!(!contains_ci("Beyoncé", "swift"));
+        let t = sample_row("Midnight Run", "The Example Band", "Night Drive");
+        assert!(track_matches_query(&t, "example"));
+        assert!(track_matches_query(&t, "night drive"));
+        assert!(track_matches_query(&t, "run"));
+        assert!(!track_matches_query(&t, "zzz"));
+    }
+
+    /// Old-vs-new filter/snapshot cost at liked-list scale (1097 rows).
+    /// Run: cargo test --release bench_filter_1097 -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_filter_1097() {
+        use std::time::Instant;
+        let rows: Vec<TrackRow> = (0..1097)
+            .map(|i| {
+                sample_row(
+                    &format!("Track {i} Midnight Run"),
+                    "The Example Band",
+                    "Night Drive",
+                )
+            })
+            .collect();
+        for needle in ["run", "the", "zzz"] {
+            let t0 = Instant::now();
+            for _ in 0..200 {
+                let n = rows
+                    .iter()
+                    .filter(|t| {
+                        t.title.to_lowercase().contains(needle)
+                            || t.artist.to_lowercase().contains(needle)
+                            || t.album_title.to_lowercase().contains(needle)
+                    })
+                    .count();
+                std::hint::black_box(n);
+            }
+            let old = t0.elapsed();
+            let t1 = Instant::now();
+            for _ in 0..200 {
+                let n = rows
+                    .iter()
+                    .filter(|t| track_matches_query(t, needle))
+                    .count();
+                std::hint::black_box(n);
+            }
+            let new = t1.elapsed();
+            println!(
+                "filter {needle:?}: old {:.2}ms new {:.2}ms speedup {:.1}x",
+                old.as_secs_f64() * 1000.0,
+                new.as_secs_f64() * 1000.0,
+                old.as_secs_f64() / new.as_secs_f64()
+            );
+        }
+        let t0 = Instant::now();
+        for _ in 0..200 {
+            let v = rows.clone();
+            std::hint::black_box(&v);
+        }
+        let clone_t = t0.elapsed();
+        let cached: std::rc::Rc<[TrackRow]> = std::rc::Rc::from(&rows[..]);
+        let t1 = Instant::now();
+        for _ in 0..200 {
+            let v = cached.clone();
+            std::hint::black_box(&v);
+        }
+        let refs_t = t1.elapsed();
+        println!(
+            "snapshot: clone {:.2}ms rc-cache {:.2}ms speedup {:.1}x",
+            clone_t.as_secs_f64() * 1000.0,
+            refs_t.as_secs_f64() * 1000.0,
+            clone_t.as_secs_f64() / refs_t.as_secs_f64()
+        );
     }
 }

@@ -281,7 +281,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         } else if let Some(tr) = r.tracks.first() {
             sections = sections
                 .child(text("Top result").font(ty::SECTION).color(t.text))
-                .child(tracklist::simple_rows(s, std::slice::from_ref(tr), "", t, true, false, "search-top"));
+                .child(tracklist::simple_rows(s, &[tr], "", t, true, false, "search-top"));
         }
     }
 
@@ -293,7 +293,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             .child(section_head("Tracks", shown, total_remaining, t))
             .child(tracklist::simple_rows(
                 s,
-                &r.tracks[track_start..track_start + shown],
+                &r.tracks[track_start..track_start + shown].iter().collect::<Vec<_>>(),
                 "",
                 t,
                 true,

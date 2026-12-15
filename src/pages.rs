@@ -105,18 +105,10 @@ pub(crate) fn virtual_list(
 
 pub fn liked_page(s: &State, t: &Theme) -> El {
     let query = s.liked_filter_input.text.trim().to_lowercase();
-    let filtered: Vec<TrackRow> = if query.is_empty() {
-        s.liked.clone()
+    let filtered: std::rc::Rc<[TrackRow]> = if query.is_empty() {
+        s.track_snapshot(&s.liked)
     } else {
-        s.liked
-            .iter()
-            .filter(|track| {
-                track.title.to_lowercase().contains(&query)
-                    || track.artist.to_lowercase().contains(&query)
-                    || track.album_title.to_lowercase().contains(&query)
-            })
-            .cloned()
-            .collect()
+        s.liked_filtered_snapshot(&query)
     };
     let meta = if query.is_empty() {
         if s.liked_total == 1 {
@@ -563,7 +555,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         let shown = if s.home_recent_expanded { s.home_recent.len() } else { s.home_recent.len().min(5) };
         sections = sections
             .child(text("Recently played").font(ty::SECTION).color(t.text))
-            .child(tracklist::simple_rows(s, &s.home_recent[..shown], "", t, true, false, "home-recent"));
+            .child(tracklist::simple_rows(s, &s.home_recent[..shown].iter().collect::<Vec<_>>(), "", t, true, false, "home-recent"));
         if s.home_recent.len() > 5 {
             sections = sections.child(show_more_button(
                 if s.home_recent_expanded { "Show less" } else { "Show all" },
@@ -633,7 +625,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                     .child(text("Your top tracks").font(ty::SECTION).color(t.text))
                     .child(text("Most played \u{00b7} last 6 months").font(ty::ROW_SECONDARY).color(t.text_secondary)),
             )
-            .child(tracklist::simple_rows(s, &s.home_top_tracks[..shown], "", t, true, true, "home-top"));
+            .child(tracklist::simple_rows(s, &s.home_top_tracks[..shown].iter().collect::<Vec<_>>(), "", t, true, true, "home-top"));
         if s.home_top_tracks.len() > 5 {
             sections = sections.child(show_more_button(
                 if s.home_top_expanded { "Show less" } else { "Show all" },
