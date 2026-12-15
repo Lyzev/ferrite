@@ -2,6 +2,10 @@
   <img src="assets/ferrite.svg" width="128" height="128" alt="Ferrite icon">
 </p>
 
+<p align="center">
+  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 492x realtime EQ throughput, 0.16s cold start, 0.36ms p95 frame CPU, 31.8MB AppImage (Ryzen 7 3700X, Dec 2026)">
+</p>
+
 # Ferrite
 
 A native Spotify client in Rust on [Rune](https://github.com/anomalyco/rune) — browse your

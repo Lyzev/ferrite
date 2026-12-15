@@ -209,6 +209,21 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct NullSink {
+        samples: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    impl Sink for NullSink {
+        fn write(&mut self, packet: AudioPacket, _converter: &mut Converter) -> SinkResult<()> {
+            if let AudioPacket::Samples(samples) = packet {
+                self.samples
+                    .fetch_add(samples.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }
+
     fn run_through(settings: EqSettings, input: &[f64]) -> Vec<f64> {
         let captured = Arc::new(Mutex::new(Vec::new()));
         let inner = Box::new(CaptureSink {
@@ -284,5 +299,55 @@ mod tests {
             &input,
         );
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+    }
+
+    /// Throughput benchmark (not run in CI): feeds ~120s of stereo audio through
+    /// the Rock preset in 1024-frame packets and reports the realtime multiple.
+    /// Run: cargo test --release bench_eq_throughput -- --ignored --nocapture
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_eq_throughput() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Instant;
+        let (_, gains, preamp_db) = BUILTIN_PRESETS[4]; // Rock
+        let settings = EqSettings {
+            preamp_db,
+            gains,
+            bypass: false,
+        };
+        let counted = Arc::new(AtomicU64::new(0));
+        let inner = Box::new(NullSink {
+            samples: counted.clone(),
+        });
+        let mut sink = EqSink::new(inner, shared(&settings));
+        let mut converter = Converter::new(None);
+        let frames = 1_024usize;
+        let packet: Vec<f64> = (0..frames * NUM_CHANNELS)
+            .map(|i| ((i as f64) * 0.371).sin() * 0.5)
+            .collect();
+        // Warmup pass (first-write retune + caches) outside the timed region.
+        for _ in 0..43 {
+            sink
+                .write(AudioPacket::Samples(packet.clone()), &mut converter)
+                .unwrap();
+        }
+        counted.store(0, Ordering::Relaxed);
+        let packets: usize = 120 * 43;
+        let start = Instant::now();
+        for _ in 0..packets {
+            sink
+                .write(AudioPacket::Samples(packet.clone()), &mut converter)
+                .unwrap();
+        }
+        let elapsed = start.elapsed();
+        let expected = (packets * frames * NUM_CHANNELS) as u64;
+        assert_eq!(counted.load(Ordering::Relaxed), expected);
+        let secs = expected as f64 / NUM_CHANNELS as f64 / SAMPLE_RATE;
+        let realtime = secs / elapsed.as_secs_f64();
+        println!(
+            "EQ throughput: {secs:.1}s stereo audio in {:.1}ms ({realtime:.0}x realtime, {:.1} Msamples/s)",
+            elapsed.as_secs_f64() * 1000.0,
+            expected as f64 / elapsed.as_secs_f64() / 1e6,
+        );
     }
 }
