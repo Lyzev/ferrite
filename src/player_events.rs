@@ -262,7 +262,7 @@ impl State {
                 }
             }
             PlayerEvt::Volume(volume) => {
-                self.playback.volume = (volume as f32 / u16::MAX as f32).sqrt();
+                self.playback.volume = volume as f32 / u16::MAX as f32;
             }
             PlayerEvt::Failed(message, seq) => {
                 if self.playback.load_in_flight && seq != self.playback.load_seq {
