@@ -87,9 +87,12 @@ impl State {
             self.playback.load_in_flight = true;
             self.playback.context_uri = None;
             let device = self.remote_device().map(str::to_string);
-            self.remote_cmd("ferrite-queue-play", true, move |api| {
-                api.play_uris(device.as_deref(), &uris)
-            });
+            let fallback_uris = uris.clone();
+            self.remote_cmd_or_local(
+                "ferrite-queue-play",
+                move |api| api.play_uris(device.as_deref(), &uris),
+                move |s| s.play_uris(fallback_uris),
+            );
         }
         self.popover = None;
     }
