@@ -367,15 +367,40 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             },
         ))
         .child(
-            col()
-                .gap(6.0)
-                .child(text("Default lyrics delay").font(ty::ROW_TITLE).color(t.text))
-                .child(crate::lyrics::timing_controls(s, t, false))
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.0)
                 .child(
-                    text("Applied to all tracks. Use the controls in the lyrics panel to fine-tune a single track. Positive values show lyrics later.")
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_faint)
-                        .wrap(),
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Lyric timing").font(ty::ROW_TITLE).color(t.text))
+                        .child(
+                            text("Fine-tune this track or set a default delay for all tracks.")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_faint)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().key("settings-lyrics-timing")
+                        .role("button")
+                        .label("Adjust lyric timing")
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, t.accent)
+                        .h(34.0)
+                        .px(12.0)
+                        .radius(8.0)
+                        .fill(t.bg)
+                        .border(1.0, t.border)
+                        .center()
+                        .cursor(rune::Cursor::Pointer)
+                        .hover(t.hover)
+                        .child(text("Adjust\u{2026}").font(ty::ROW_TITLE).color(t.text))
+                        .on_press(|s: &mut State| s.open_lyrics_timing()),
                 ),
         )
         .child(

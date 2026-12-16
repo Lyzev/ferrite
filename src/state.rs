@@ -220,6 +220,7 @@ pub struct State {
     pub lyrics_chrome_deadline: Option<Instant>,
     pub lyrics_chrome_live: rune::Live<f32>,
     pub lyrics_chrome_offset_live: rune::Live<[f32; 2]>,
+    pub lyrics_timing_open: bool,
     pub detail_loading: bool,
     pub devices: Vec<Device>,
     pub queue_tracks: Vec<TrackRow>,
@@ -383,6 +384,7 @@ impl State {
             lyrics_chrome_deadline: None,
             lyrics_chrome_live: rune::Live::new(1.0),
             lyrics_chrome_offset_live: rune::Live::new([0.0, 0.0]),
+            lyrics_timing_open: false,
             detail_loading: false,
             devices: Vec::new(),
             queue_tracks: Vec::new(),
@@ -951,6 +953,7 @@ impl State {
         self.settings.profile_id = None;
         self.settings.last_page = "home".to_string();
         self.settings.lyrics_track_offsets.clear();
+        self.lyrics_timing_open = false;
         self.pending_restore = None;
         self.playback.session_origin = None;
         self.playback.session_saved_at = None;
