@@ -8,8 +8,7 @@ use rune::{El, ScrollSpec, col, el, row, text, text_input};
 
 fn chip(s_filter: u8, n: u8, label: &'static str, t: &Theme) -> El {
     let active = s_filter == n;
-    el()
-        .key(format!("search-filter-{n}"))
+    el().key(format!("search-filter-{n}"))
         .role("button")
         .label(label)
         .checked(active)
@@ -34,8 +33,7 @@ fn chip(s_filter: u8, n: u8, label: &'static str, t: &Theme) -> El {
 }
 
 fn see_all_button(key: &'static str, label: String, filter: u8, t: &Theme) -> El {
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.clone())
         .focusable(true)
@@ -73,28 +71,24 @@ fn section_head(title: &str, shown: usize, total: u32, t: &Theme) -> El {
 
 pub fn search_page(s: &State, t: &Theme) -> El {
     let query = s.search_input.text.trim().to_string();
-    let mut field_row = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text_input(&s.search_input, ty::BODY)
-                .key("search")
-                .label("Search")
-                .single_line()
-                .placeholder("Search artists, albums, playlists, tracks", t.text_faint)
-                .color(t.text)
-                .grow(1.0)
-                .min_w(0.0)
-                .h(46.0)
-                .padding(12.0)
-                .radius(8.0)
-                .fill(t.raised)
-                .border(1.0, t.border)
-                .on_edit(|s: &mut State| &mut s.search_input)
-                .on_input_change(|s: &mut State, _tx| s.on_search_edit())
-                .on_submit(|s: &mut State, _tx| s.on_search_edit()),
-        );
+    let mut field_row = row().w_full().gap(8.0).center_y().child(
+        text_input(&s.search_input, ty::BODY)
+            .key("search")
+            .label("Search")
+            .single_line()
+            .placeholder("Search artists, albums, playlists, tracks", t.text_faint)
+            .color(t.text)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(46.0)
+            .padding(12.0)
+            .radius(8.0)
+            .fill(t.raised)
+            .border(1.0, t.border)
+            .on_edit(|s: &mut State| &mut s.search_input)
+            .on_input_change(|s: &mut State, _tx| s.on_search_edit())
+            .on_submit(|s: &mut State, _tx| s.on_search_edit()),
+    );
     if !query.is_empty() {
         field_row = field_row.child(
             widgets::icon_btn(&crate::icons::X, "Clear search", 36.0, t, false)
@@ -133,8 +127,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         return body
             .child(widgets::empty_block("Couldn't search Spotify", err, t))
             .child(
-                el()
-                    .key("search-retry")
+                el().key("search-retry")
                     .role("button")
                     .label("Retry search")
                     .focusable(true)
@@ -168,9 +161,12 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
     if !s.search_results_query.is_empty() && s.search_results_query != query {
         body = body.child(
-            text(format!("Results for \u{201c}{}\u{201d}", s.search_results_query))
-                .font(ty::ROW_SECONDARY)
-                .color(t.text_faint),
+            text(format!(
+                "Results for \u{201c}{}\u{201d}",
+                s.search_results_query
+            ))
+            .font(ty::ROW_SECONDARY)
+            .color(t.text_faint),
         );
     }
     if let Some(err) = &s.search_error {
@@ -179,10 +175,16 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 .w_full()
                 .gap(12.0)
                 .center_y()
-                .child(text(err.clone()).font(ty::BODY).color(t.danger).grow(1.0).min_w(0.0).wrap())
                 .child(
-                    el()
-                        .key("search-error-retry")
+                    text(err.clone())
+                        .font(ty::BODY)
+                        .color(t.danger)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    el().key("search-error-retry")
                         .role("button")
                         .label("Retry search")
                         .focusable(true)
@@ -219,7 +221,10 @@ pub fn search_page(s: &State, t: &Theme) -> El {
 
     let r = &s.search_results;
     let filter = s.search_filter;
-    let all_empty = r.tracks.is_empty() && r.albums.is_empty() && r.artists.is_empty() && r.playlists.is_empty();
+    let all_empty = r.tracks.is_empty()
+        && r.albums.is_empty()
+        && r.artists.is_empty()
+        && r.playlists.is_empty();
     if all_empty {
         return body.child(widgets::empty_state(
             "No results",
@@ -257,7 +262,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let cap = |total_len: usize, preview: usize| if filter == 0 { total_len.min(preview) } else { total_len };
+    let cap = |total_len: usize, preview: usize| {
+        if filter == 0 {
+            total_len.min(preview)
+        } else {
+            total_len
+        }
+    };
     // The Top result item is excluded from its own section below (no duplicates).
     let top_is_artist = filter == 0 && !r.artists.is_empty();
     let top_is_track = filter == 0 && !top_is_artist && !r.tracks.is_empty();
@@ -275,13 +286,29 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             sections = sections
                 .child(text("Top result").font(ty::SECTION).color(t.text))
                 .child(
-                    summary_row(s, &format!("top-{}", a.id), pick_image(&a.images, 96), &a.name, "Artist", 28.0, t)
-                        .on_press(move |s: &mut State| s.open_artist(id.clone())),
+                    summary_row(
+                        s,
+                        &format!("top-{}", a.id),
+                        pick_image(&a.images, 96),
+                        &a.name,
+                        "Artist",
+                        28.0,
+                        t,
+                    )
+                    .on_press(move |s: &mut State| s.open_artist(id.clone())),
                 );
         } else if let Some(tr) = r.tracks.first() {
             sections = sections
                 .child(text("Top result").font(ty::SECTION).color(t.text))
-                .child(tracklist::simple_rows(s, &[tr], "", t, true, false, "search-top"));
+                .child(tracklist::simple_rows(
+                    s,
+                    &[tr],
+                    "",
+                    t,
+                    true,
+                    false,
+                    "search-top",
+                ));
         }
     }
 
@@ -293,7 +320,9 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             .child(section_head("Tracks", shown, total_remaining, t))
             .child(tracklist::simple_rows(
                 s,
-                &r.tracks[track_start..track_start + shown].iter().collect::<Vec<_>>(),
+                &r.tracks[track_start..track_start + shown]
+                    .iter()
+                    .collect::<Vec<_>>(),
                 "",
                 t,
                 true,
@@ -313,10 +342,11 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         let remaining = r.artists.len() - artist_start;
         let shown = cap(remaining, 3);
         let total_remaining = r.artists_total.saturating_sub(artist_start as u32);
-        let mut col_artists = col()
-            .w_full()
-            .gap(2.0)
-            .child(section_head("Artists", shown, total_remaining, t));
+        let mut col_artists =
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(section_head("Artists", shown, total_remaining, t));
         for a in &r.artists[artist_start..artist_start + shown] {
             let id = a.id.clone();
             col_artists = col_artists.child(
@@ -336,10 +366,11 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
     if (filter == 0 || filter == 2) && !r.albums.is_empty() {
         let shown = cap(r.albums.len(), 3);
-        let mut col_albums = col()
-            .w_full()
-            .gap(2.0)
-            .child(section_head("Albums", shown, r.albums_total, t));
+        let mut col_albums =
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(section_head("Albums", shown, r.albums_total, t));
         for a in &r.albums[..shown] {
             let id = a.id.clone();
             col_albums = col_albums.child(
@@ -367,10 +398,11 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
     if (filter == 0 || filter == 4) && !r.playlists.is_empty() {
         let shown = cap(r.playlists.len(), 3);
-        let mut col_playlists = col()
-            .w_full()
-            .gap(2.0)
-            .child(section_head("Playlists", shown, r.playlists_total, t));
+        let mut col_playlists =
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(section_head("Playlists", shown, r.playlists_total, t));
         for p in &r.playlists[..shown] {
             let id = p.id.clone();
             col_playlists = col_playlists.child(
@@ -403,12 +435,12 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     let has_more = s.search_results_query == s.search_query
         && s.search_error.is_none()
         && match filter {
-        1 => consumed < r.tracks_total,
-        2 => consumed < r.albums_total,
-        3 => consumed < r.artists_total,
-        4 => consumed < r.playlists_total,
-        _ => false,
-    };
+            1 => consumed < r.tracks_total,
+            2 => consumed < r.albums_total,
+            3 => consumed < r.artists_total,
+            4 => consumed < r.playlists_total,
+            _ => false,
+        };
     if has_more {
         let mut more = el()
             .key("search-more")
@@ -422,9 +454,11 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             .self_start()
             .center();
         if s.search_pending {
-            more = more
-                .disabled(true)
-                .child(text("Loading\u{2026}").font(ty::ROW_TITLE).color(t.text_secondary));
+            more = more.disabled(true).child(
+                text("Loading\u{2026}")
+                    .font(ty::ROW_TITLE)
+                    .color(t.text_secondary),
+            );
         } else {
             more = more
                 .focusable(true)

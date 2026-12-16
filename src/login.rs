@@ -28,7 +28,10 @@ impl State {
         let listener = match TcpListener::bind("127.0.0.1:8888") {
             Ok(l) => l,
             Err(_) => {
-                self.status = Some("Port 8888 is already in use — close the other app using it, then try again.".to_string());
+                self.status = Some(
+                    "Port 8888 is already in use — close the other app using it, then try again."
+                        .to_string(),
+                );
                 return;
             }
         };
@@ -63,7 +66,15 @@ impl State {
         self.seq += 1;
         let seq = self.seq;
         std::thread::spawn(move || {
-            let result = finish_login(listener, &client_id, &redirect, &verifier, &state_token, cancel, save_generation);
+            let result = finish_login(
+                listener,
+                &client_id,
+                &redirect,
+                &verifier,
+                &state_token,
+                cancel,
+                save_generation,
+            );
             handle.update_if(move |s, _| {
                 if s.seq != seq {
                     return false;
@@ -188,21 +199,49 @@ fn finish_login(
     save_generation: u64,
 ) -> Result<(Arc<Client>, Profile, store::SaveOutcome), String> {
     use std::sync::atomic::Ordering;
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| { eprintln!("listener setup failed: {e}"); "Local sign-in listener failed.".to_string() })?;
+    listener.set_nonblocking(true).map_err(|e| {
+        eprintln!("listener setup failed: {e}");
+        "Local sign-in listener failed.".to_string()
+    })?;
     let deadline = Instant::now() + Duration::from_secs(300);
-    let mut stream = loop {
+    // Any local process/web page can connect to the loopback port; only a
+    // request for /callback carrying our state is meaningful. Ignore probes
+    // and mismatched callbacks instead of letting them abort the sign-in.
+    let (mut stream, code) = loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("LOGIN_CANCELLED".to_string());
+        }
+        if Instant::now() > deadline {
+            return Err("Login timed out \u{2014} no browser redirect arrived.".to_string());
+        }
         match listener.accept() {
-            Ok((stream, _)) => break stream,
+            Ok((mut stream, _)) => {
+                stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                let mut buf = vec![0u8; 16384];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let Some((path, query)) = request_path_and_query(&request) else {
+                    continue;
+                };
+                if path != "/callback" {
+                    continue;
+                }
+                let params = parse_query(query);
+                if params.get("state").map(String::as_str) != Some(expected_state) {
+                    continue;
+                }
+                if let Some(error) = params.get("error") {
+                    write_failure_reply(&mut stream);
+                    return Err(format!("Spotify login was cancelled ({error})."));
+                }
+                let Some(code) = params.get("code").cloned() else {
+                    write_failure_reply(&mut stream);
+                    return Err("Spotify redirect had no auth code.".to_string());
+                };
+                break (stream, code);
+            }
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("LOGIN_CANCELLED".to_string());
-                }
-                if Instant::now() > deadline {
-                    return Err("Login timed out — no browser redirect arrived.".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
                 eprintln!("login listener failed: {e}");
@@ -210,30 +249,6 @@ fn finish_login(
             }
         }
     };
-    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
-    let mut buf = vec![0u8; 16384];
-    let n = stream.read(&mut buf).unwrap_or(0);
-    let request = String::from_utf8_lossy(&buf[..n]).into_owned();
-    if cancel.load(Ordering::Relaxed) {
-        write_failure_reply(&mut stream);
-        return Err("LOGIN_CANCELLED".to_string());
-    }
-    let params = parse_query(&request);
-    if let Some(error) = params.get("error") {
-        write_failure_reply(&mut stream);
-        return Err(format!("Spotify login was cancelled ({error})."));
-    }
-    let code = match params.get("code") {
-        Some(code) => code.clone(),
-        None => {
-            write_failure_reply(&mut stream);
-            return Err("Spotify redirect had no auth code.".to_string());
-        }
-    };
-    if params.get("state").map(String::as_str) != Some(expected_state) {
-        write_failure_reply(&mut stream);
-        return Err("Login state mismatch — please try again.".to_string());
-    }
 
     if cancel.load(Ordering::Relaxed) {
         write_failure_reply(&mut stream);
@@ -267,7 +282,8 @@ fn finish_login(
     // Persist on the worker (keyring latency never blocks the UI thread);
     // the generation guard discards the write if a sign-out intervened, and
     // the ack clears it if the user cancelled late.
-    let saved = store::save_refresh_token_clear_gen(&save_client_id, &save_refresh, save_generation);
+    let saved =
+        store::save_refresh_token_clear_gen(&save_client_id, &save_refresh, save_generation);
     // Only now -- save outcome known -- tell the browser the truth.
     if matches!(saved, store::SaveOutcome::Saved(_)) && !cancel.load(Ordering::Relaxed) {
         let reply = "<html><body style=\"font-family:sans-serif;text-align:center;margin-top:18vh\">\
@@ -294,20 +310,29 @@ fn fallback_profile() -> Profile {
     }
 }
 
-fn parse_query(request: &str) -> std::collections::HashMap<String, String> {
+fn request_path_and_query(request: &str) -> Option<(&str, &str)> {
+    let target = request.lines().next()?.split_whitespace().nth(1)?;
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    Some((path, query))
+}
+
+fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
     let mut out = std::collections::HashMap::new();
-    let Some(target) = request.split_whitespace().nth(1) else {
-        return out;
-    };
-    let Some(query) = target.split('?').nth(1) else {
-        return out;
-    };
     for pair in query.split('&') {
         if let Some((k, v)) = pair.split_once('=') {
             out.insert(k.to_string(), percent_decode(v));
         }
     }
     out
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 fn percent_decode(value: &str) -> String {
@@ -317,9 +342,9 @@ fn percent_decode(value: &str) -> String {
     while i < bytes.len() {
         if bytes[i] == b'%'
             && i + 2 < bytes.len()
-            && let Ok(b) = u8::from_str_radix(&value[i + 1..i + 3], 16)
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
         {
-            out.push(b);
+            out.push((hi << 4) | lo);
             i += 3;
             continue;
         }
@@ -339,4 +364,30 @@ fn write_failure_reply(stream: &mut std::net::TcpStream) {
         reply
     );
     let _ = stream.flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_decode_handles_utf8_and_malformed_escapes() {
+        assert_eq!(percent_decode("%E2%82%AC"), "\u{20ac}");
+        assert_eq!(percent_decode("a+b"), "a b");
+        assert_eq!(percent_decode("100%"), "100%");
+        assert_eq!(percent_decode("%A\u{e9}"), "%A\u{e9}");
+    }
+
+    #[test]
+    fn callback_path_and_query_parsing() {
+        assert_eq!(
+            request_path_and_query("GET /favicon.ico HTTP/1.1\r\n"),
+            Some(("/favicon.ico", ""))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback?code=1&state=2 HTTP/1.1\r\n"),
+            Some(("/callback", "code=1&state=2"))
+        );
+        assert_eq!(request_path_and_query("garbage"), None);
+    }
 }

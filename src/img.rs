@@ -59,17 +59,62 @@ impl ArtStore {
             self.images.remove(&oldest);
         }
     }
+
+    pub fn clear(&mut self) {
+        self.images.clear();
+        self.pending.clear();
+        self.order.clear();
+    }
+}
+
+const MAX_ART_BYTES: u64 = 12 * 1024 * 1024;
+
+/// Art URLs come from Spotify metadata: allow only HTTPS hostnames (no
+/// localhost/IP literals, so bad metadata can't probe the local network).
+fn art_url_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    !host.is_empty()
+        && host != "localhost"
+        && !host.ends_with(".localhost")
+        && host.parse::<std::net::IpAddr>().is_err()
 }
 
 fn fetch_bytes(url: &str) -> Option<Vec<u8>> {
     if let Some(bytes) = store::read_art(url) {
         return Some(bytes);
     }
+    if !art_url_allowed(url) {
+        return None;
+    }
     let agent = crate::api::http_agent();
     let resp = agent.get(url).call().ok()?;
+    if resp
+        .header("Content-Length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .is_some_and(|n| n > MAX_ART_BYTES)
+    {
+        return None;
+    }
     let mut bytes = Vec::new();
     use std::io::Read as _;
-    resp.into_reader().read_to_end(&mut bytes).ok()?;
+    resp.into_reader()
+        .take(MAX_ART_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ART_BYTES {
+        return None;
+    }
     store::write_art(url, &bytes);
     Some(bytes)
 }

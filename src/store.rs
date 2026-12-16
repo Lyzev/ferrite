@@ -123,10 +123,24 @@ fn settings_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Settings {
-    let mut settings: Settings = std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default();
+    let path = settings_path();
+    let mut settings: Settings = match std::fs::read_to_string(&path) {
+        Ok(raw) => match serde_json::from_str(&raw) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                // Keep the unreadable file for recovery instead of overwriting it
+                // with defaults on the next save.
+                let backup = path.with_extension("json.corrupt");
+                let _ = std::fs::rename(&path, &backup);
+                eprintln!(
+                    "ferrite: settings.json was unreadable; preserved as {}",
+                    backup.display()
+                );
+                Settings::default()
+            }
+        },
+        Err(_) => Settings::default(),
+    };
     // Normalize hand-edited values so the UI and player agree on what's set.
     if !matches!(
         settings.normalisation_type.as_str(),
@@ -134,16 +148,50 @@ pub fn load_settings() -> Settings {
     ) {
         settings.normalisation_type = default_normalisation_type();
     }
-    settings.normalisation_pregain_db =
-        settings.normalisation_pregain_db.clamp(-12.0, 12.0);
+    settings.normalisation_pregain_db = if settings.normalisation_pregain_db.is_finite() {
+        settings.normalisation_pregain_db.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    };
+    settings.volume = if settings.volume.is_finite() {
+        settings.volume.clamp(0.0, 1.0)
+    } else {
+        default_volume()
+    };
+    if !matches!(settings.bitrate, 96 | 160 | 320) {
+        settings.bitrate = default_bitrate();
+    }
+    if settings.device_name.trim().is_empty() {
+        settings.device_name = default_device_name();
+    }
+    settings.eq = settings.eq.sanitized();
+    settings.custom_presets = settings
+        .custom_presets
+        .into_iter()
+        .map(CustomPreset::sanitized)
+        .filter(|p| !p.name.trim().is_empty())
+        .collect();
     settings
+}
+
+#[cfg(unix)]
+fn ensure_config_dir(dir: &std::path::Path) {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let _ = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir);
+    let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn ensure_config_dir(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
 }
 
 pub fn save_settings(settings: &Settings) {
     let dir = config_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
-    }
+    ensure_config_dir(&dir);
     let tmp = dir.join("settings.json.tmp");
     if let Ok(raw) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(&tmp, raw);
@@ -188,11 +236,7 @@ pub fn clear_generation() -> u64 {
 
 /// Login-path save: valid iff no sign-out clear happened since `clear_gen` was
 /// captured; successful writes bump TOKEN_GEN like any other save.
-pub fn save_refresh_token_clear_gen(
-    client_id: &str,
-    refresh: &str,
-    clear_gen: u64,
-) -> SaveOutcome {
+pub fn save_refresh_token_clear_gen(client_id: &str, refresh: &str, clear_gen: u64) -> SaveOutcome {
     let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if clear_gen != CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst) {
         return SaveOutcome::Stale;
@@ -234,14 +278,13 @@ fn save_refresh_token_locked(client_id: &str, refresh: &str) -> bool {
     match Credentials::system().write(SERVICE, ACCOUNT, &secret) {
         Ok(()) => true,
         Err(CredentialError::Unsupported) => {
-            let _ = std::fs::create_dir_all(config_dir());
             let path = token_path();
-            if std::fs::write(&path, &secret).is_ok() {
-                restrict_permissions(&path);
-                true
-            } else {
-                eprintln!("ferrite: could not save refresh token file");
-                false
+            match write_token_file(&path, &secret) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("ferrite: could not save refresh token file: {e}");
+                    false
+                }
             }
         }
         Err(e) => {
@@ -274,13 +317,33 @@ pub fn clear_refresh_token() {
 }
 
 #[cfg(unix)]
-fn restrict_permissions(path: &PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+fn write_token_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent() {
+        ensure_config_dir(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(secret)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &PathBuf) {}
+fn write_token_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        ensure_config_dir(dir);
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, secret)?;
+    std::fs::rename(&tmp, path)
+}
 
 /// A library list persisted to disk (stale-while-revalidate): Personal-tier endpoint
 /// quotas are small and exhausting one must degrade to last-known data, not empty pages.
@@ -313,9 +376,39 @@ pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedL
     serde_json::from_str(&raw).ok()
 }
 
+static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Serialize-and-write a cached list from borrowed parts (no item clones).
 /// Field order matches `CachedList`, so the on-disk JSON is unchanged.
 pub fn save_cached_slice<T: Serialize>(
+    name: &str,
+    total: u32,
+    items: &[T],
+    server_offset: u32,
+    unlisted: &[String],
+) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_cached_slice_unlocked(name, total, items, server_offset, unlisted);
+}
+
+/// Off-thread writer save: skip if a sign-out cleared credentials since the
+/// message was enqueued (prevents a stale queued Liked save resurrecting data).
+pub fn save_cached_slice_if_current<T: Serialize>(
+    name: &str,
+    total: u32,
+    items: &[T],
+    server_offset: u32,
+    unlisted: &[String],
+    clear_gen: u64,
+) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if clear_generation() != clear_gen {
+        return;
+    }
+    save_cached_slice_unlocked(name, total, items, server_offset, unlisted);
+}
+
+fn save_cached_slice_unlocked<T: Serialize>(
     name: &str,
     total: u32,
     items: &[T],
@@ -367,6 +460,13 @@ pub fn cache_dir() -> PathBuf {
         .join("ferrite")
 }
 
+/// Remove all cached account data (library lists, detail pages, art, and
+/// librespot playback credentials/audio). Used on sign-out.
+pub fn clear_cache() {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::remove_dir_all(cache_dir());
+}
+
 /// Raw album-art bytes keyed by a stable FNV-1a hash of the URL (decode stays in img.rs;
 /// the cache stores exactly what the CDN sent).
 fn art_path(url: &str) -> PathBuf {
@@ -387,5 +487,31 @@ pub fn write_art(url: &str, bytes: &[u8]) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(path, bytes);
+    let tmp = path.with_extension("bin.tmp");
+    if std::fs::write(&tmp, bytes).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn token_file_is_private_and_atomic() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ferrite-token-test-{}", std::process::id()));
+        let path = dir.join("token.json");
+        write_token_file(&path, b"client\nrefresh").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"client\nrefresh");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

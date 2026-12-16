@@ -2,9 +2,8 @@
 Type=Application
 Name=Ferrite
 Comment=A native Spotify client
-Exec=ferrite %U
+Exec=ferrite
 Icon=dev.ferrite.Ferrite
 Terminal=false
 Categories=AudioVideo;Audio;Music;Player;
 StartupWMClass=dev.ferrite.Ferrite
-MimeType=x-scheme-handler/spotify;

@@ -26,7 +26,13 @@ fn meta_line(parts: &[String]) -> String {
 /// Header play button with honest state: pause while this context plays, resume in
 /// place while it's paused, spinner while a command awaits confirmation, plain play
 /// (fresh load) otherwise. Shared by detail headers and Liked Songs.
-pub(crate) fn context_play_button(s: &State, t: &Theme, ctx: String, disabled: bool, label: &str) -> El {
+pub(crate) fn context_play_button(
+    s: &State,
+    t: &Theme,
+    ctx: String,
+    disabled: bool,
+    label: &str,
+) -> El {
     let base = el()
         .key("context-play")
         .size(48.0, 48.0)
@@ -55,13 +61,22 @@ pub(crate) fn context_play_button(s: &State, t: &Theme, ctx: String, disabled: b
         let want = pending == Some(true);
         return base
             .role("button")
-            .label(format!("{}{suffix}", if want { "Loading" } else { "Pausing" }))
+            .label(format!(
+                "{}{suffix}",
+                if want { "Loading" } else { "Pausing" }
+            ))
             .checked(false)
             .focusable(true)
             .fill(t.accent)
             .cursor(rune::Cursor::Pointer)
             .hover(t.accent)
-            .child(rune_kit::Loader::new().size(24.0).essential(true).color(t.accent_ink).build(&k))
+            .child(
+                rune_kit::Loader::new()
+                    .size(24.0)
+                    .essential(true)
+                    .color(t.accent_ink)
+                    .build(&k),
+            )
             .on_press(|s: &mut State| s.toggle_play());
     }
     if is_this && playing {
@@ -100,8 +115,7 @@ pub(crate) fn context_play_button(s: &State, t: &Theme, ctx: String, disabled: b
 }
 
 fn detail_retry_button(t: &Theme) -> El {
-    el()
-        .key("detail-retry")
+    el().key("detail-retry")
         .role("button")
         .label("Retry")
         .focusable(true)
@@ -122,11 +136,16 @@ fn detail_retry_button(t: &Theme) -> El {
 /// dead-end "empty" message that contradicts the meta line.
 fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, body: &str) -> El {
     if s.detail_loading || s.detail_more_loading {
-        text("Loading\u{2026}").font(ty::BODY).color(t.text_secondary)
-    } else if total > 0 && loaded == 0 && s.detail_next_offset >= total && s.detail_next_offset > 0 {
+        text("Loading\u{2026}")
+            .font(ty::BODY)
+            .color(t.text_secondary)
+    } else if total > 0 && loaded == 0 && s.detail_next_offset >= total && s.detail_next_offset > 0
+    {
         widgets::empty_block(
             title,
-            &format!("Spotify lists {total} here, but none could be loaded \u{2014} those tracks may be unavailable."),
+            &format!(
+                "Spotify lists {total} here, but none could be loaded \u{2014} those tracks may be unavailable."
+            ),
             t,
         )
     } else if total > 0 && loaded == 0 {
@@ -146,29 +165,24 @@ fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, bo
 pub fn detail_page(s: &State, t: &Theme) -> El {
     let Some(detail) = &s.detail else {
         if s.detail_loading {
-            return col()
-                .w_full()
-                .h_full()
-                .padding(24.0)
-                .child(
-                    row()
-                        .gap(20.0)
-                        .child(
-                            el()
-                                .size(168.0, 168.0)
-                                .radius(if s.detail_is_artist { 84.0 } else { 8.0 })
-                                .fill(t.art_placeholder)
-                                .center()
-                                .child(icon(&crate::icons::MUSIC, 48.0).color(t.text_faint)),
-                        )
-                        .child(
-                            col()
-                                .h(168.0)
-                                .justify_end()
-                                .gap(6.0)
-                                .child(text("Loading…").font(ty::BODY).color(t.text_secondary)),
-                        ),
-                );
+            return col().w_full().h_full().padding(24.0).child(
+                row()
+                    .gap(20.0)
+                    .child(
+                        el().size(168.0, 168.0)
+                            .radius(if s.detail_is_artist { 84.0 } else { 8.0 })
+                            .fill(t.art_placeholder)
+                            .center()
+                            .child(icon(&crate::icons::MUSIC, 48.0).color(t.text_faint)),
+                    )
+                    .child(
+                        col()
+                            .h(168.0)
+                            .justify_end()
+                            .gap(6.0)
+                            .child(text("Loading…").font(ty::BODY).color(t.text_secondary)),
+                    ),
+            );
         }
         let (title, body) = match &s.detail_error {
             Some(status) => ("Couldn't load this", status.as_str()),
@@ -214,7 +228,14 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     tracks.is_empty(),
                 ));
             if tracks.is_empty() {
-                body = body.child(loaded_empty(s, t, *total, tracks.len(), "No tracks yet", "This playlist is empty."));
+                body = body.child(loaded_empty(
+                    s,
+                    t,
+                    *total,
+                    tracks.len(),
+                    "No tracks yet",
+                    "This playlist is empty.",
+                ));
             } else {
                 body = body
                     .child(tracklist::column_header(t, true))
@@ -263,7 +284,14 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     tracks.is_empty(),
                 ));
             if tracks.is_empty() {
-                body = body.child(loaded_empty(s, t, *total, tracks.len(), "No tracks yet", "This album has no tracks listed."));
+                body = body.child(loaded_empty(
+                    s,
+                    t,
+                    *total,
+                    tracks.len(),
+                    "No tracks yet",
+                    "This album has no tracks listed.",
+                ));
             } else {
                 body = body
                     .child(tracklist::column_header(t, false))
@@ -303,7 +331,14 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     albums.is_empty(),
                 ));
             if albums.is_empty() {
-                body = body.child(loaded_empty(s, t, *total, albums.len(), "No releases yet", "Nothing to show for this artist."));
+                body = body.child(loaded_empty(
+                    s,
+                    t,
+                    *total,
+                    albums.len(),
+                    "No releases yet",
+                    "Nothing to show for this artist.",
+                ));
             } else {
                 let keys: Vec<String> = albums.iter().map(|a| a.id.clone()).collect();
                 let theme = *t;
@@ -326,7 +361,11 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                                 &id,
                                 pick_image(&a.images, 96),
                                 &a.name,
-                                &format!("{group} • {} • {}", a.year(), plural(a.total_tracks, "track", "tracks")),
+                                &format!(
+                                    "{group} • {} • {}",
+                                    a.year(),
+                                    plural(a.total_tracks, "track", "tracks")
+                                ),
                                 4.0,
                                 &theme,
                             )

@@ -40,6 +40,7 @@ pub struct LikedSaveMsg {
     pub offset: u32,
     pub unlisted: Vec<String>,
     pub snapshot: std::sync::Arc<[TrackRow]>,
+    pub clear_gen: u64,
 }
 
 /// Single FIFO writer: serialize+write off the UI thread, in enqueue order
@@ -50,12 +51,13 @@ fn spawn_liked_writer() -> std::sync::mpsc::Sender<LikedSaveMsg> {
     let (tx, rx) = std::sync::mpsc::channel::<LikedSaveMsg>();
     std::thread::spawn(move || {
         while let Ok(msg) = rx.recv() {
-            crate::store::save_cached_slice(
+            crate::store::save_cached_slice_if_current(
                 "liked",
                 msg.total,
                 &msg.snapshot,
                 msg.offset,
                 &msg.unlisted,
+                msg.clear_gen,
             );
         }
     });
@@ -104,17 +106,16 @@ impl State {
                 s.liked_loading = false;
                 match loaded {
                     Some(cached) => {
-                        let fresh = store::now_unix().saturating_sub(cached.saved_at)
-                            < CACHE_TTL_SECS;
+                        let fresh =
+                            store::now_unix().saturating_sub(cached.saved_at) < CACHE_TTL_SECS;
                         s.liked_total = cached.total;
-                        s.liked_server_offset = if cached.server_offset == 0
-                            && !cached.items.is_empty()
-                        {
-                            // Pre-offset caches: items were fetched contiguously from 0.
-                            cached.items.len() as u32
-                        } else {
-                            cached.server_offset
-                        };
+                        s.liked_server_offset =
+                            if cached.server_offset == 0 && !cached.items.is_empty() {
+                                // Pre-offset caches: items were fetched contiguously from 0.
+                                cached.items.len() as u32
+                            } else {
+                                cached.server_offset
+                            };
                         s.liked_raw_total = s.liked_total;
                         s.liked_gen += 1;
                         s.liked_unlisted_likes = cached.unlisted.into_iter().collect();
@@ -155,6 +156,7 @@ impl State {
             offset: self.liked_server_offset,
             unlisted: self.liked_unlisted_likes.iter().cloned().collect(),
             snapshot: self.liked_snapshot(),
+            clear_gen: store::clear_generation(),
         };
         let tx = {
             let mut guard = self.liked_writer.lock().unwrap_or_else(|e| e.into_inner());
@@ -304,7 +306,13 @@ impl State {
 
     pub(crate) fn ensure_albums(&mut self) {
         if self.albums.is_empty() && !self.albums_loading {
-            if load_cache::<AlbumSummary>("albums", &mut self.albums, &mut self.albums_total, &mut 0, &mut Vec::new()) {
+            if load_cache::<AlbumSummary>(
+                "albums",
+                &mut self.albums,
+                &mut self.albums_total,
+                &mut 0,
+                &mut Vec::new(),
+            ) {
                 self.version += 1;
                 return;
             }
@@ -348,7 +356,13 @@ impl State {
 
     pub(crate) fn ensure_artists(&mut self) {
         if self.artists.is_empty() && !self.artists_loading {
-            if load_cache::<ArtistSummary>("artists", &mut self.artists, &mut self.artists_total, &mut 0, &mut Vec::new()) {
+            if load_cache::<ArtistSummary>(
+                "artists",
+                &mut self.artists,
+                &mut self.artists_total,
+                &mut 0,
+                &mut Vec::new(),
+            ) {
                 self.version += 1;
                 return;
             }
@@ -411,12 +425,11 @@ impl State {
             .iter()
             .map(|u| (u.clone(), self.like_gen.get(u).copied().unwrap_or(0)))
             .collect();
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-likes", move || {
             for chunk in uris.chunks(20) {
                 let chunk: Vec<String> = chunk.to_vec();
-                let result = api
-                    .library_contains(&chunk)
-                    .or_else(|_| api.library_contains(&chunk));
+                let result = api.library_contains(&chunk);
                 if let Ok(flags) = result {
                     let pairs: Vec<(String, bool, u64)> = chunk
                         .into_iter()
@@ -431,6 +444,9 @@ impl State {
                         })
                         .collect();
                     handle.update(move |s, _| {
+                        if s.session != session {
+                            return;
+                        }
                         for (uri, liked, generation) in pairs {
                             // A toggle during the flight supersedes this snapshot.
                             if s.like_gen.get(&uri).copied().unwrap_or(0) == generation {
@@ -467,8 +483,8 @@ impl State {
         // Counted-at-press MUST be captured before the optimistic removal
         // below mutates `liked` -- afterwards a loaded row reads as uncounted
         // and its ack would skip the raw decrement.
-        let counted_at_press = self.liked.iter().any(|t| t.uri == uri)
-            || self.liked_unlisted_likes.contains(&uri);
+        let counted_at_press =
+            self.liked.iter().any(|t| t.uri == uri) || self.liked_unlisted_likes.contains(&uri);
         if was && let Some(pos) = self.liked.iter().position(|t| t.uri == uri) {
             let row = self.liked.remove(pos);
             self.liked_total = self.liked_total.saturating_sub(1);
@@ -498,6 +514,7 @@ impl State {
             self.liked_removals.insert(uri.clone());
         }
         self.liked_pending_toggles.insert(uri.clone());
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-like", move || {
             let result = if was {
                 api.library_remove(std::slice::from_ref(&uri))
@@ -505,6 +522,9 @@ impl State {
                 api.library_save(std::slice::from_ref(&uri))
             };
             handle.update(move |s, _| {
+                if s.session != session {
+                    return;
+                }
                 s.liked_pending_toggles.remove(&uri);
                 s.liked_removals.remove(&uri);
                 if result.is_ok() {
@@ -526,9 +546,7 @@ impl State {
                     s.liked_gen += 1;
                     rolled_back = true;
                     s.like_state.insert(uri.clone(), was);
-                    if !was
-                        && let Some(pos) = s.liked.iter().position(|t| t.uri == uri)
-                    {
+                    if !was && let Some(pos) = s.liked.iter().position(|t| t.uri == uri) {
                         s.liked.remove(pos);
                         if pos < s.liked_server_offset as usize {
                             s.liked_server_offset = s.liked_server_offset.saturating_sub(1);
@@ -588,9 +606,13 @@ impl State {
         };
         self.creating_playlist = true;
         self.create_playlist_error = None;
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-create-playlist", move || {
             let result = api.create_playlist(&name);
             handle.update(move |s, _| {
+                if s.session != session {
+                    return;
+                }
                 s.creating_playlist = false;
                 match result {
                     Ok(created) => {

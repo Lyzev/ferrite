@@ -40,7 +40,11 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             let device_suffix = match remote_dev {
                 Some(dev) => {
                     let name: String = dev.name.chars().take(28).collect();
-                    let ellipsis = if dev.name.chars().count() > 28 { "\u{2026}" } else { "" };
+                    let ellipsis = if dev.name.chars().count() > 28 {
+                        "\u{2026}"
+                    } else {
+                        ""
+                    };
                     format!(" · on {name}{ellipsis}")
                 }
                 None => String::new(),
@@ -180,8 +184,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     // playing (accent pause, checked), awaiting confirmation (spinner, still pressable
     // to reverse the pending command).
     let play_btn = if !has_track && pending.is_none() {
-        el()
-            .key("play-pause")
+        el().key("play-pause")
             .role("button")
             .label("Play")
             .checked(false)
@@ -192,8 +195,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .disabled(true)
             .child(icon(&icons::PLAY, 22.0).color(t.text_faint))
     } else if let Some(want) = pending {
-        el()
-            .key("play-pause")
+        el().key("play-pause")
             .role("button")
             .label(if want { "Loading" } else { "Pausing" })
             .checked(want)
@@ -206,11 +208,16 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .center()
             .cursor(Cursor::Pointer)
             .hover(t.accent)
-            .child(Loader::new().size(22.0).essential(true).color(t.accent_ink).build(&k))
+            .child(
+                Loader::new()
+                    .size(22.0)
+                    .essential(true)
+                    .color(t.accent_ink)
+                    .build(&k),
+            )
             .on_press(|s: &mut State| s.toggle_play())
     } else {
-        el()
-            .key("play-pause")
+        el().key("play-pause")
             .role("button")
             .label(if playing { "Pause" } else { "Play" })
             .checked(playing)
@@ -224,8 +231,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .cursor(Cursor::Pointer)
             .hover(t.accent)
             .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 22.0)
-                    .color(t.accent_ink),
+                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 22.0).color(t.accent_ink),
             )
             .on_press(|s: &mut State| s.toggle_play())
     };
@@ -242,13 +248,13 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     if has_track {
         shuffle_btn = shuffle_btn.on_press(|s: &mut State| s.toggle_shuffle());
     }
-    let mut prev_btn = widgets::icon_btn_state(&icons::PREV, "Previous", 42.0, t, false, !has_track)
-        .key("prev");
+    let mut prev_btn =
+        widgets::icon_btn_state(&icons::PREV, "Previous", 42.0, t, false, !has_track).key("prev");
     if has_track {
         prev_btn = prev_btn.on_press(|s: &mut State| s.prev_track());
     }
-    let mut next_btn = widgets::icon_btn_state(&icons::NEXT, "Next", 42.0, t, false, !has_track)
-        .key("next");
+    let mut next_btn =
+        widgets::icon_btn_state(&icons::NEXT, "Next", 42.0, t, false, !has_track).key("next");
     if has_track {
         next_btn = next_btn.on_press(|s: &mut State| s.next_track());
     }
@@ -307,14 +313,11 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .gap(8.0)
         .center_y()
         .child(
-            row()
-                .w(52.0)
-                .justify_end()
-                .child(
-                    text(left_clock)
-                        .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                        .color(time_color),
-                ),
+            row().w(52.0).justify_end().child(
+                text(left_clock)
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(time_color),
+            ),
         )
         .child(
             rune_kit::Slider::new(
@@ -325,37 +328,34 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                     (shown_ms / 1000) as f32
                 },
             )
-                .range(0.0..=(duration_ms.max(1000) / 1000) as f32)
-                .step(1.0)
-                .control_size(rune_kit::ControlSize::Small)
-                .label("Seek")
-                .hide_label()
-                .disabled(duration_ms == 0)
-                .value_text(fmt_duration(shown_ms))
-                .fill()
-                .on_change(|s: &mut State, v, done| {
-                    if done {
-                        s.seek_ms((v * 1000.0) as u64);
-                    } else {
-                        // Preview only: poll/show keep updating the real anchor
-                        // underneath without snapping the thumb back.
-                        s.playback.seek_preview = Some((v * 1000.0) as u64);
-                    }
-                })
-                .on_cancel(|s: &mut State| {
-                    s.playback.seek_preview = None;
-                })
-                .build(&k),
+            .range(0.0..=(duration_ms.max(1000) / 1000) as f32)
+            .step(1.0)
+            .control_size(rune_kit::ControlSize::Small)
+            .label("Seek")
+            .hide_label()
+            .disabled(duration_ms == 0)
+            .value_text(fmt_duration(shown_ms))
+            .fill()
+            .on_change(|s: &mut State, v, done| {
+                if done {
+                    s.seek_ms((v * 1000.0) as u64);
+                } else {
+                    // Preview only: poll/show keep updating the real anchor
+                    // underneath without snapping the thumb back.
+                    s.playback.seek_preview = Some((v * 1000.0) as u64);
+                }
+            })
+            .on_cancel(|s: &mut State| {
+                s.playback.seek_preview = None;
+            })
+            .build(&k),
         )
         .child(
-            row()
-                .w(52.0)
-                .justify_end()
-                .child(
-                    text(right_clock)
-                        .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                        .color(time_color),
-                ),
+            row().w(52.0).justify_end().child(
+                text(right_clock)
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(time_color),
+            ),
         );
 
     let center = col()
@@ -370,7 +370,11 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let queue_open = s.popover == Some(Pop::Queue);
     let queue_btn = widgets::icon_btn_state(&icons::QUEUE, "Queue", 36.0, t, queue_open, false)
         .key("queue-btn")
-        .fill(if queue_open { t.raised } else { rune::Color::TRANSPARENT })
+        .fill(if queue_open {
+            t.raised
+        } else {
+            rune::Color::TRANSPARENT
+        })
         // Toggle lives on the trigger itself (kit-canonical wiring): a press
         // handler on build()'s result never receives the trigger's presses.
         // instant(): the panel mounts whole instead of fading in over ~300ms.
@@ -389,14 +393,19 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .build(&k, layer);
 
     let devices_open = s.popover == Some(Pop::Devices);
-    let devices_btn = widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
-        .key("devices-btn")
-        .fill(if devices_open { t.raised } else { rune::Color::TRANSPARENT })
-        // instant(): panel mounts whole instead of fading in (see Queue).
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            tx.instant();
-            s.toggle_popover(Pop::Devices);
-        });
+    let devices_btn =
+        widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
+            .key("devices-btn")
+            .fill(if devices_open {
+                t.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            // instant(): panel mounts whole instead of fading in (see Queue).
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                tx.instant();
+                s.toggle_popover(Pop::Devices);
+            });
     let devices_pop = Popover::new("devices")
         .trigger(devices_btn)
         .title("Devices")
@@ -415,8 +424,8 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     } else {
         (&icons::VOLUME, "Mute")
     };
-    let mut vol_btn = widgets::icon_btn_state(vol_icon, vol_label, 36.0, t, false, false)
-        .key("volume-mute");
+    let mut vol_btn =
+        widgets::icon_btn_state(vol_icon, vol_label, 36.0, t, false, false).key("volume-mute");
     vol_btn = vol_btn.on_press(|s: &mut State| s.toggle_mute());
 
     let mut eq_btn = widgets::icon_btn_state(

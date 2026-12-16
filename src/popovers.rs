@@ -40,8 +40,7 @@ pub(crate) fn account_content(s: &State, t: &Theme) -> El {
         } else {
             t.text
         };
-        el()
-            .key(key)
+        el().key(key)
             .role("button")
             .label(label)
             .focusable(true)
@@ -75,15 +74,14 @@ pub(crate) fn account_content(s: &State, t: &Theme) -> El {
     };
     let (sign_out_label, sign_out_handler): (&'static str, fn(&mut State)) =
         if s.account_confirm_sign_out {
-            (
-                "Confirm sign out?",
-                |s: &mut State| {
-                    s.popover = None;
-                    s.sign_out();
-                },
-            )
+            ("Confirm sign out?", |s: &mut State| {
+                s.popover = None;
+                s.sign_out();
+            })
         } else {
-            ("Sign out", |s: &mut State| s.account_confirm_sign_out = true)
+            ("Sign out", |s: &mut State| {
+                s.account_confirm_sign_out = true
+            })
         };
     col()
         .w(264.0)
@@ -97,8 +95,7 @@ pub(crate) fn account_content(s: &State, t: &Theme) -> El {
                 .pt(6.0)
                 .pb(8.0)
                 .child(
-                    el()
-                        .size(32.0, 32.0)
+                    el().size(32.0, 32.0)
                         .radius(16.0)
                         .fill(t.raised)
                         .center()
@@ -148,8 +145,7 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
     let local = s.is_local_target();
     // Pinned "this computer" row: always present, checked when local, plays here when remote.
     let here = if local {
-        el()
-            .key("device-here")
+        el().key("device-here")
             .role("button")
             .label("This computer — Ferrite (current)")
             .checked(true)
@@ -173,8 +169,7 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
             )
             .child(text("Current").font(ty::ROW_SECONDARY).color(t.accent))
     } else {
-        el()
-            .key("device-here")
+        el().key("device-here")
             .role("button")
             .label("Play on this computer")
             .focusable(true)
@@ -198,7 +193,11 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
                     .single_line()
                     .truncate(),
             )
-            .child(text("Ferrite").font(ty::ROW_SECONDARY).color(t.text_secondary))
+            .child(
+                text("Ferrite")
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary),
+            )
             .on_press(|s: &mut State| {
                 s.play_here();
                 s.popover = None;
@@ -212,12 +211,7 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         } else {
             "No other devices found. Open Spotify on a phone, speaker, or desktop app, then press Refresh."
         };
-        list = list.child(
-            text(msg)
-                .font(ty::BODY)
-                .color(t.text_secondary)
-                .wrap(),
-        );
+        list = list.child(text(msg).font(ty::BODY).color(t.text_secondary).wrap());
     }
     let active_id = s
         .playback
@@ -239,7 +233,11 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
             .gap(10.0)
             .center_y()
             .radius(8.0)
-            .fill(if is_active { t.selected } else { rune::Color::TRANSPARENT })
+            .fill(if is_active {
+                t.selected
+            } else {
+                rune::Color::TRANSPARENT
+            })
             .child(icon(device_icon(&dev.kind), 18.0).color(t.text_secondary))
             .child(
                 text(dev.name.clone())
@@ -287,7 +285,9 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         .w_full()
         .h(list_h)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(list);
 
     let mut refresh = el()
@@ -317,7 +317,13 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
             .color(t.text),
         );
     if !s.devices_loading {
-        refresh = refresh.focusable(true).press_on_return().focus_ring(2.0, 2.0, t.accent).cursor(Cursor::Pointer).hover(t.hover).on_press(|s: &mut State| s.refresh_devices());
+        refresh = refresh
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
+            .cursor(Cursor::Pointer)
+            .hover(t.hover)
+            .on_press(|s: &mut State| s.refresh_devices());
     } else {
         refresh = refresh.disabled(true);
     }
@@ -337,14 +343,17 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
     // Now-playing header row (not clickable): the current track is not part of the
     // upcoming queue lists on either target.
     let current: Option<(String, String, Option<String>, u64)> = if local {
-        s.playback.track().filter(|tr| !tr.title.is_empty()).map(|tr| {
-            (
-                tr.title.clone(),
-                tr.artist.clone(),
-                tr.art(64),
-                tr.duration_ms,
-            )
-        })
+        s.playback
+            .track()
+            .filter(|tr| !tr.title.is_empty())
+            .map(|tr| {
+                (
+                    tr.title.clone(),
+                    tr.artist.clone(),
+                    tr.art(64),
+                    tr.duration_ms,
+                )
+            })
     } else {
         s.queue_current.as_ref().map(|tr| {
             (
@@ -355,7 +364,11 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
             )
         })
     };
-    let mut outer = col().key("queue-scroll-wrap").w(296.0).gap(6.0).padding(6.0);
+    let mut outer = col()
+        .key("queue-scroll-wrap")
+        .w(296.0)
+        .gap(6.0)
+        .padding(6.0);
     if let Some((title, artist, art_url, duration_ms)) = current {
         let state = if s.playback.is_playing() {
             "Playing"
@@ -506,9 +519,12 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
 
     if local && s.queue_uris.len() > 30 {
         outer = outer.child(
-            text(format!("Showing the first 30 of {} queued tracks", s.queue_uris.len()))
-                .font(ty::ROW_SECONDARY)
-                .color(t.text_faint),
+            text(format!(
+                "Showing the first 30 of {} queued tracks",
+                s.queue_uris.len()
+            ))
+            .font(ty::ROW_SECONDARY)
+            .color(t.text_faint),
         );
     }
     outer
@@ -518,7 +534,9 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
                 .w_full()
                 .h(list_h)
                 .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
                 .child(list),
         )
         .child(row().w_full().justify_end().child(refresh))

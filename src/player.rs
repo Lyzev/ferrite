@@ -2,9 +2,9 @@
 //! Spirc (Spotify Connect). UI sends `PlayerCmd`s over a channel; player events come
 //! back through `AppHandle::update_if` into `State::apply_player_event`.
 //!
-//! Auth is Path B (proven in spikes S1/S2): one browser login through librespot-oauth
-//! with Spotify's official client ID, blob credentials cached by librespot's Cache in
-//! `<cache_dir>/ferrite/librespot` and reused on every launch. Never prompts again.
+//! Local playback signs in once through librespot-oauth with Spotify's official client
+//! ID; the blob credentials are cached in `<cache_dir>/ferrite/librespot` and reused
+//! on later launches.
 
 use crate::eq::{EqSink, SharedEq};
 use crate::model::RepeatMode;
@@ -63,13 +63,16 @@ pub enum PlayerCmd {
 #[derive(Clone)]
 pub enum PlayerEvt {
     TrackStarted(String, u64),
-    Paused(u32, Option<String>),
+    Paused(u32, Option<String>, u64),
     Position(u32),
     Seeked(u32),
-    Stopped(Option<String>),
+    Stopped(Option<String>, u64),
     Volume(u16),
     QueueChanged(Vec<String>),
     Failed(String, u64),
+    /// The local player could not be built (login/audio/session failure); its
+    /// thread has exited and the UI clears `player_tx` so a later play retries.
+    BuildFailed(String),
     Ready,
 }
 
@@ -104,6 +107,7 @@ pub fn spawn(
     handle: AppHandle<State>,
     eq: SharedEq,
     cfg: PlayerCfg,
+    session: u64,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -111,12 +115,15 @@ pub fn spawn(
             .enable_all()
             .build()
             .expect("player thread tokio runtime");
-        runtime.block_on(run(cmd_rx, handle, eq, cfg));
+        runtime.block_on(run(cmd_rx, handle, eq, cfg, session));
     })
 }
 
-fn emit(handle: &AppHandle<State>, evt: PlayerEvt) {
+fn emit(handle: &AppHandle<State>, session: u64, evt: PlayerEvt) {
     handle.update_if(move |s, _| {
+        if s.session != session {
+            return false;
+        }
         s.apply_player_event(evt);
         true
     });
@@ -130,7 +137,12 @@ fn bitrate_cfg(kbps: u32) -> Bitrate {
     }
 }
 
-async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Result<Built, String> {
+async fn build(
+    cfg: &PlayerCfg,
+    eq: &SharedEq,
+    handle: &AppHandle<State>,
+    session: u64,
+) -> Result<Built, String> {
     let dir = crate::store::cache_dir().join("librespot");
     let _ = std::fs::create_dir_all(&dir);
     let make_cache = || {
@@ -138,9 +150,12 @@ async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Res
             Some(dir.clone()),
             Some(dir.clone()),
             Some(dir.join("files")),
-            None,
+            Some(256 * 1024 * 1024),
         )
-        .map_err(|e| { eprintln!("cache init failed: {e}"); "Local playback storage unavailable.".to_string() })
+        .map_err(|e| {
+            eprintln!("cache init failed: {e}");
+            "Local playback storage unavailable.".to_string()
+        })
     };
 
     let session_config = SessionConfig {
@@ -152,10 +167,12 @@ async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Res
     let (session, credentials) = match cache.credentials() {
         Some(blob) => (Session::new(session_config.clone(), Some(cache)), blob),
         None => {
-            handle.update(|s, _| {
-                s.status = Some(
-                    "Connecting local playback — approve Spotify in your browser…".to_string(),
-                );
+            handle.update(move |s, _| {
+                if s.session == session {
+                    s.status = Some(
+                        "Connecting local playback — approve Spotify in your browser…".to_string(),
+                    );
+                }
             });
             let token = librespot_oauth::OAuthClientBuilder::new(
                 &session_config.client_id,
@@ -164,10 +181,16 @@ async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Res
             )
             .open_in_browser()
             .build()
-            .map_err(|e| { eprintln!("playback login setup failed: {e}"); "Local playback sign-in could not start.".to_string() })?
+            .map_err(|e| {
+                eprintln!("playback login setup failed: {e}");
+                "Local playback sign-in could not start.".to_string()
+            })?
             .get_access_token_async()
             .await
-            .map_err(|e| { eprintln!("playback login failed: {e}"); "Local playback sign-in failed \u{2014} try playing a track again.".to_string() })?;
+            .map_err(|e| {
+                eprintln!("playback login failed: {e}");
+                "Local playback sign-in failed \u{2014} try playing a track again.".to_string()
+            })?;
             let token_creds = Credentials::with_access_token(token.access_token);
             // Exchange the one-shot token for reusable blob credentials (spotifyd pattern).
             let boot_cache = make_cache()?;
@@ -193,11 +216,14 @@ async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Res
 
     let mixer_config = mixer::MixerConfig::default();
     let mixer = mixer::find(None).ok_or("No audio output device available.")?(mixer_config)
-        .map_err(|e| { eprintln!("mixer init failed: {e}"); "No audio output device available.".to_string() })?;
+        .map_err(|e| {
+            eprintln!("mixer init failed: {e}");
+            "No audio output device available.".to_string()
+        })?;
     mixer.set_volume(volume_u16(cfg.volume));
 
-    let rodio_builder =
-        audio_backend::find(Some("rodio".to_string())).ok_or("No audio playback backend available.")?;
+    let rodio_builder = audio_backend::find(Some("rodio".to_string()))
+        .ok_or("No audio playback backend available.")?;
     let eq_sink = eq.clone();
     let player_config = PlayerConfig {
         bitrate: bitrate_cfg(cfg.bitrate),
@@ -231,7 +257,10 @@ async fn build(cfg: &PlayerCfg, eq: &SharedEq, handle: &AppHandle<State>) -> Res
     let (spirc, spirc_task) =
         Spirc::new(connect_config, session, credentials, player.clone(), mixer)
             .await
-            .map_err(|e| { eprintln!("local playback init failed: {e}"); "Local playback could not start.".to_string() })?;
+            .map_err(|e| {
+                eprintln!("local playback init failed: {e}");
+                "Local playback could not start.".to_string()
+            })?;
     let events = player.get_player_event_channel();
     Ok(Built {
         spirc,
@@ -251,6 +280,7 @@ async fn run(
     handle: AppHandle<State>,
     eq: SharedEq,
     mut cfg: PlayerCfg,
+    session: u64,
 ) {
     let mut last_load: Option<PlayerCmd> = None;
     let mut was_playing = false;
@@ -267,25 +297,16 @@ async fn run(
     let mut thread_load_seq: u64 = 0;
     let mut thread_load_in_flight = false;
     'outer: loop {
-        let mut built = match build(&cfg, &eq, &handle).await {
+        let mut built = match build(&cfg, &eq, &handle, session).await {
             Ok(built) => built,
             Err(message) => {
-                emit(&handle, PlayerEvt::Failed(message, thread_load_seq));
-                // Wait quietly for a Restart/Shutdown instead of retrying (and
-                // potentially re-prompting a browser login) in a spin loop.
-                loop {
-                    match cmd_rx.recv().await {
-                        Some(PlayerCmd::Restart(new_cfg)) => {
-                            cfg = new_cfg;
-                            continue 'outer;
-                        }
-                        Some(PlayerCmd::Shutdown) | None => return,
-                        _ => {}
-                    }
-                }
+                // Exit so State clears player_tx; the next play rebuilds (and
+                // can re-prompt login) instead of parking this thread forever.
+                emit(&handle, session, PlayerEvt::BuildFailed(message));
+                return;
             }
         };
-        emit(&handle, PlayerEvt::Ready);
+        emit(&handle, session, PlayerEvt::Ready);
 
         let mut activated = false;
         let mut awaiting_playing = false;
@@ -319,7 +340,11 @@ async fn run(
             if load_ok {
                 let mut failed_adds: Vec<String> = Vec::new();
                 let mut promoted: Vec<String> = Vec::new();
-                for uri in if queue_incorporated { &[][..] } else { &effective_adds[..] } {
+                for uri in if queue_incorporated {
+                    &[][..]
+                } else {
+                    &effective_adds[..]
+                } {
                     let ok = librespot::core::SpotifyUri::from_uri(uri)
                         .map(|p| built.spirc.add_to_queue(p).is_ok())
                         .unwrap_or(false);
@@ -339,8 +364,7 @@ async fn run(
             awaiting_playing = true;
             thread_load_in_flight = true;
         }
-        let mut retry_deadline =
-            tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut prev_awaiting = false;
         loop {
             if awaiting_playing && !prev_awaiting {
@@ -359,6 +383,8 @@ async fn run(
                     }
                     match handle_cmd(
                         &built.spirc,
+                        &handle,
+                        session,
                         cmd,
                         &mut activated,
                         &mut last_load,
@@ -487,13 +513,13 @@ async fn run(
                                         }
                                         last_track_uri = Some(uri.clone());
                                     }
-                                    PlayerEvt::Paused(pos, _) => {
+                                    PlayerEvt::Paused(pos, ..) => {
                                         was_playing = false;
                                         awaiting_playing = false;
                                         load_retries = 0;
                                         last_position_ms = *pos;
                                     }
-                                    PlayerEvt::Stopped(_) => {
+                                    PlayerEvt::Stopped(..) => {
                                         was_playing = false;
                                         awaiting_playing = false;
                                         load_retries = 0;
@@ -501,7 +527,7 @@ async fn run(
                                     PlayerEvt::Position(_) | PlayerEvt::Seeked(_) => {}
                                     _ => {}
                                 }
-                                emit(&handle, player_evt);
+                                emit(&handle, session, player_evt);
                             }
                         }
                         None => {
@@ -552,7 +578,7 @@ async fn run(
                         }
                     } else {
                         thread_load_in_flight = false;
-                        emit(&handle, PlayerEvt::Failed("Local playback did not start — try picking the track again.".to_string(), thread_load_seq));
+                        emit(&handle, session, PlayerEvt::Failed("Local playback did not start — try picking the track again.".to_string(), thread_load_seq));
                     }
                 }
             }
@@ -564,7 +590,7 @@ async fn activate(spirc: &Spirc, activated: &mut bool) {
     if !*activated {
         let _ = spirc.activate();
         // Activation is asynchronous in the cluster; give it a beat before loading
-        // (spike S1 showed immediate loads can be silently ignored while Not Active).
+        // (immediate loads can be silently ignored while Not Active).
         tokio::time::sleep(Duration::from_millis(900)).await;
         *activated = true;
     }
@@ -643,12 +669,17 @@ async fn handle_load(
         (Some(context), _) => LoadRequest::from_context_uri(context.clone(), options),
         _ => LoadRequest::from_tracks(Vec::new(), options),
     };
-    spirc.load(request).map_err(|e| { eprintln!("load failed: {e}"); "Local playback could not load that track.".to_string() })
+    spirc.load(request).map_err(|e| {
+        eprintln!("load failed: {e}");
+        "Local playback could not load that track.".to_string()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_cmd(
     spirc: &Spirc,
+    handle: &AppHandle<State>,
+    session: u64,
     cmd: PlayerCmd,
     activated: &mut bool,
     last_load: &mut Option<PlayerCmd>,
@@ -672,11 +703,20 @@ async fn handle_cmd(
         PlayerCmd::Load { seq, .. } => {
             *thread_load_seq = seq;
             activate(spirc, activated).await;
-            if handle_load(spirc, &cmd, true, 0, *last_shuffle, *last_repeat_ctx, *last_repeat_track).await.is_ok() {
+            if handle_load(
+                spirc,
+                &cmd,
+                true,
+                0,
+                *last_shuffle,
+                *last_repeat_ctx,
+                *last_repeat_track,
+            )
+            .await
+            .is_ok()
+            {
                 if let PlayerCmd::Load {
-                    tracks,
-                    offset_uri,
-                    ..
+                    tracks, offset_uri, ..
                 } = &cmd
                 {
                     *last_track_uri = offset_uri
@@ -698,7 +738,17 @@ async fn handle_cmd(
         PlayerCmd::TransferHere(seq) => {
             *thread_load_seq = seq;
             activate(spirc, activated).await;
-            let _ = spirc.transfer(None);
+            if let Err(e) = spirc.transfer(None) {
+                eprintln!("transfer failed: {e}");
+                emit(
+                    handle,
+                    session,
+                    PlayerEvt::Failed(
+                        "Couldn't transfer playback to this computer.".to_string(),
+                        seq,
+                    ),
+                );
+            }
             Flow::Continue
         }
         PlayerCmd::Play => {
@@ -760,11 +810,17 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
         PlayerEvent::Playing { track_id, .. } => {
             Some(PlayerEvt::TrackStarted(track_id.to_string(), load_seq))
         }
-        PlayerEvent::Paused { track_id, position_ms, .. } => {
-            Some(PlayerEvt::Paused(position_ms, Some(track_id.to_string())))
-        }
+        PlayerEvent::Paused {
+            track_id,
+            position_ms,
+            ..
+        } => Some(PlayerEvt::Paused(
+            position_ms,
+            Some(track_id.to_string()),
+            load_seq,
+        )),
         PlayerEvent::Stopped { track_id, .. } => {
-            Some(PlayerEvt::Stopped(Some(track_id.to_string())))
+            Some(PlayerEvt::Stopped(Some(track_id.to_string()), load_seq))
         }
         PlayerEvent::PositionChanged { position_ms, .. } => Some(PlayerEvt::Position(position_ms)),
         PlayerEvent::Seeked { position_ms, .. } => Some(PlayerEvt::Seeked(position_ms)),

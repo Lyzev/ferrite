@@ -14,6 +14,8 @@ pub struct Client {
     /// This client's credential generation (adopted on each successful save).
     epoch: Arc<std::sync::atomic::AtomicU64>,
     save_warning: Arc<std::sync::atomic::AtomicBool>,
+    /// Backoff deadline from a 429 Retry-After so workers stop hammering Spotify.
+    rate_limited_until: Arc<Mutex<Option<std::time::Instant>>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -70,10 +72,9 @@ impl Client {
         Arc::new(Self {
             token: Arc::new(Mutex::new(token)),
             agent: http_agent(),
-            epoch: Arc::new(std::sync::atomic::AtomicU64::new(
-                store::token_generation(),
-            )),
+            epoch: Arc::new(std::sync::atomic::AtomicU64::new(store::token_generation())),
             save_warning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            rate_limited_until: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -106,17 +107,18 @@ impl Client {
         // writer stale even if it only STARTS refreshing afterwards.
         let epoch = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
         auth::refresh(&self.agent, guard)?;
-        match store::save_refresh_token_gen(
-            &guard.client_id.clone(),
-            &guard.refresh.clone(),
-            epoch,
-        ) {
+        match store::save_refresh_token_gen(&guard.client_id.clone(), &guard.refresh.clone(), epoch)
+        {
             store::SaveOutcome::Saved(new_gen) => {
                 self.adopt_epoch(new_gen);
                 self.save_warning
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
-            store::SaveOutcome::Stale => {}
+            store::SaveOutcome::Stale => {
+                // Sign-out or another login superseded this client: stop it
+                // from issuing further API calls.
+                return Err("Your sign-in ended. Please sign in again.".to_string());
+            }
             store::SaveOutcome::Failed => {
                 self.save_warning
                     .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -131,6 +133,14 @@ impl Client {
         path: &str,
         body: Option<&str>,
     ) -> Result<ureq::Response, String> {
+        if let Some(until) = *self
+            .rate_limited_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            && std::time::Instant::now() < until
+        {
+            return Err(RATE_LIMIT_MSG.to_string());
+        }
         for attempt in 0..2 {
             let access = self.access_token()?;
             let url = format!("https://api.spotify.com/v1{path}");
@@ -160,18 +170,32 @@ impl Client {
                     std::thread::sleep(Duration::from_millis(700));
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
-                    let mut guard = self
-                        .token
-                        .lock()
-                        .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+                    let mut guard = self.token.lock().map_err(|_| {
+                        "Sign-in state error \u{2014} please restart the app.".to_string()
+                    })?;
                     self.refresh_locked(&mut guard)?;
                 }
                 Err(ureq::Error::Status(404, _)) if path.starts_with("/me/player") => {
                     return Err("NO_DEVICE".to_string());
                 }
+                Err(ureq::Error::Status(429, resp)) => {
+                    let wait = resp
+                        .header("Retry-After")
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                        .map(|s| s.clamp(1, 3600))
+                        .unwrap_or(60);
+                    *self
+                        .rate_limited_until
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) =
+                        Some(std::time::Instant::now() + Duration::from_secs(wait));
+                    return Err(RATE_LIMIT_MSG.to_string());
+                }
                 Err(ureq::Error::Status(code, _)) => return Err(friendly_status(code, path)),
                 Err(_) => {
-                    return Err("Couldn't reach Spotify. Check your connection and try again.".to_string());
+                    return Err(
+                        "Couldn't reach Spotify. Check your connection and try again.".to_string(),
+                    );
                 }
             }
         }
@@ -195,7 +219,7 @@ impl Client {
 
     pub(crate) fn with_device(path: &str, device_id: Option<&str>) -> String {
         match device_id {
-            Some(id) => format!("{path}?device_id={id}"),
+            Some(id) => format!("{path}?device_id={}", auth::form_encode(id)),
             None => path.to_string(),
         }
     }
@@ -230,6 +254,7 @@ impl Client {
             #[serde(default)]
             item: Option<RawTrack>,
         }
+        let id = auth::form_encode(id);
         let detail: PlaylistDetail = self.get(&format!("/playlists/{id}"))?;
         let page: Items = self.get(&format!("/playlists/{id}/items?limit=100&offset={offset}"))?;
         let tracks = page
@@ -303,6 +328,7 @@ impl Client {
     }
 
     pub fn album(&self, id: &str, offset: u32) -> Result<AlbumPage, String> {
+        let id = auth::form_encode(id);
         let album: AlbumSummary = self.get(&format!("/albums/{id}"))?;
         let page: Page<RawTrack> =
             self.get(&format!("/albums/{id}/tracks?limit=50&offset={offset}"))?;
@@ -332,17 +358,18 @@ impl Client {
     }
 
     pub fn artist(&self, id: &str) -> Result<ArtistSummary, String> {
-        self.get(&format!("/artists/{id}"))
+        self.get(&format!("/artists/{}", auth::form_encode(id)))
     }
 
     pub fn artist_albums(&self, id: &str, offset: u32) -> Result<Page<AlbumSummary>, String> {
         self.get(&format!(
-            "/artists/{id}/albums?include_groups=album,single,ep&limit=50&offset={offset}"
+            "/artists/{}/albums?include_groups=album,single,ep&limit=50&offset={offset}",
+            auth::form_encode(id)
         ))
     }
 
     pub fn track(&self, id: &str) -> Result<TrackRow, String> {
-        let raw: RawTrack = self.get(&format!("/tracks/{id}"))?;
+        let raw: RawTrack = self.get(&format!("/tracks/{}", auth::form_encode(id)))?;
         row_from(&raw, None).ok_or_else(|| "track metadata unavailable".to_string())
     }
 
@@ -433,7 +460,7 @@ impl Client {
         let body = serde_json::json!({ "uris": uris }).to_string();
         self.send(
             "POST",
-            &format!("/playlists/{playlist_id}/items"),
+            &format!("/playlists/{}/items", auth::form_encode(playlist_id)),
             Some(body),
         )
     }
@@ -446,7 +473,7 @@ impl Client {
         let body = serde_json::json!({ "tracks": tracks }).to_string();
         self.send(
             "DELETE",
-            &format!("/playlists/{playlist_id}/items"),
+            &format!("/playlists/{}/items", auth::form_encode(playlist_id)),
             Some(body),
         )
     }
@@ -470,12 +497,15 @@ fn album_raw(album: &AlbumSummary) -> RawAlbum {
     }
 }
 
+const RATE_LIMIT_MSG: &str =
+    "Spotify's request limit is reached \u{2014} cached data stays available; try again later.";
+
 fn friendly_status(code: u16, _path: &str) -> String {
     match code {
-        401 => "Session expired — sign in again.".to_string(),
+        401 => "Session expired \u{2014} sign in again.".to_string(),
         403 => "Spotify refused that request \u{2014} check your Premium plan, app allowlist, or permissions.".to_string(),
         404 => "That item may have been removed or is no longer available.".to_string(),
-        429 => "Spotify is rate-limiting us — try again in a moment.".to_string(),
+        429 => RATE_LIMIT_MSG.to_string(),
         _ => "Spotify returned an error. Try again in a moment.".to_string(),
     }
 }

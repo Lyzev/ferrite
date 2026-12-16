@@ -212,6 +212,9 @@ pub struct State {
     api: Option<Arc<Client>>,
     handle: Option<AppHandle<State>>,
     pub(crate) seq: u64,
+    /// Bumped whenever the signed-in account changes (login/sign-out); background
+    /// landings from an older session are dropped.
+    pub(crate) session: u64,
     pub(crate) liked_seq: u64,
     pub(crate) playlists_seq: u64,
     pub(crate) albums_seq: u64,
@@ -357,6 +360,7 @@ impl State {
             api: None,
             handle: Some(handle),
             seq: 0,
+            session: 0,
             liked_seq: 0,
             playlists_seq: 0,
             albums_seq: 0,
@@ -462,7 +466,11 @@ impl State {
     /// build cost; repeated keystrokes win 2-3x). None -> baseline pass.
     fn blob_indices_for(&self, query: &str) -> Option<std::sync::Arc<[u32]>> {
         let mut slot = self.liked_blob.borrow_mut();
-        let key = (self.liked_gen, self.liked.as_ptr() as usize, self.liked.len());
+        let key = (
+            self.liked_gen,
+            self.liked.as_ptr() as usize,
+            self.liked.len(),
+        );
         match &mut *slot {
             Some((g, p, l, passes, blob)) if (*g, *p, *l) == key => {
                 *passes += 1;
@@ -525,7 +533,11 @@ impl State {
 
     /// Unfiltered Liked snapshot, keyed by the dedicated liked generation.
     pub fn liked_snapshot(&self) -> std::sync::Arc<[TrackRow]> {
-        let key = (self.liked_gen, self.liked.as_ptr() as usize, self.liked.len());
+        let key = (
+            self.liked_gen,
+            self.liked.as_ptr() as usize,
+            self.liked.len(),
+        );
         if let Some((g, p, l, data)) = &*self.liked_snap.borrow()
             && (*g, *p, *l) == key
         {
@@ -557,6 +569,7 @@ impl State {
     }
 
     pub(crate) fn apply_login(&mut self, client: Arc<Client>, profile: Profile) {
+        self.session += 1;
         self.user_id = profile.id.clone();
         self.display_name = Some(profile.display_name.clone());
         self.product = profile.product.clone();
@@ -705,6 +718,7 @@ impl State {
     // -- login ---------------------------------------------------------------------
 
     pub fn sign_out(&mut self) {
+        self.session += 1;
         self.api = None;
         self.display_name = None;
         self.product.clear();
@@ -716,6 +730,7 @@ impl State {
         self.account_confirm_sign_out = false;
         self.seq += 1;
         self.playlists.clear();
+        self.playlists_seq += 1;
         self.liked.clear();
         self.liked_gen += 1;
         self.liked_cache_loading = false;
@@ -736,7 +751,9 @@ impl State {
             }
         }
         self.albums.clear();
+        self.albums_seq += 1;
         self.artists.clear();
+        self.artists_seq += 1;
         self.detail = None;
         self.detail_pending = None;
         self.nav_history.clear();
@@ -813,7 +830,16 @@ impl State {
         self.queue_current = None;
         self.status_dismissed = None;
         self.detail_error = None;
+        self.art.clear();
+        self.settings.profile_name = None;
+        self.settings.profile_id = None;
+        store::save_settings(&self.settings);
+        // Bump CLEAR_GEN before clearing cache so queued Liked saves from the
+        // old session are discarded instead of resurrecting liked.json.
         store::clear_refresh_token();
+        store::clear_cache();
+        #[cfg(target_os = "linux")]
+        self.publish_mpris();
     }
 
     pub fn toggle_popover(&mut self, pop: Pop) {
@@ -851,33 +877,51 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
             Ok((landed_query, mut results)) => {
                 // Drop landings for a query the user has moved past (or cleared).
                 if landed_query == s.search_query && landed_query.chars().count() >= 2 {
-                    let urls: Vec<String> = results.tracks.iter().filter_map(|t| t.art(64)).collect();
-                    let like_uris: Vec<String> = results.tracks.iter().map(|t| t.uri.clone()).collect();
+                    let urls: Vec<String> =
+                        results.tracks.iter().filter_map(|t| t.art(64)).collect();
+                    let like_uris: Vec<String> =
+                        results.tracks.iter().map(|t| t.uri.clone()).collect();
                     if s.search_append && s.search_results_query == landed_query {
                         s.search_offset = s.search_pending_offset;
-                        let mut seen: std::collections::HashSet<String> =
-                            s.search_results.tracks.iter().map(|t| t.id.clone()).collect();
+                        let mut seen: std::collections::HashSet<String> = s
+                            .search_results
+                            .tracks
+                            .iter()
+                            .map(|t| t.id.clone())
+                            .collect();
                         for t in results.tracks.drain(..) {
                             if seen.insert(t.id.clone()) {
                                 s.search_results.tracks.push(t);
                             }
                         }
-                        let mut seen_a: std::collections::HashSet<String> =
-                            s.search_results.albums.iter().map(|a| a.id.clone()).collect();
+                        let mut seen_a: std::collections::HashSet<String> = s
+                            .search_results
+                            .albums
+                            .iter()
+                            .map(|a| a.id.clone())
+                            .collect();
                         for a in results.albums.drain(..) {
                             if seen_a.insert(a.id.clone()) {
                                 s.search_results.albums.push(a);
                             }
                         }
-                        let mut seen_r: std::collections::HashSet<String> =
-                            s.search_results.artists.iter().map(|a| a.id.clone()).collect();
+                        let mut seen_r: std::collections::HashSet<String> = s
+                            .search_results
+                            .artists
+                            .iter()
+                            .map(|a| a.id.clone())
+                            .collect();
                         for a in results.artists.drain(..) {
                             if seen_r.insert(a.id.clone()) {
                                 s.search_results.artists.push(a);
                             }
                         }
-                        let mut seen_p: std::collections::HashSet<String> =
-                            s.search_results.playlists.iter().map(|p| p.id.clone()).collect();
+                        let mut seen_p: std::collections::HashSet<String> = s
+                            .search_results
+                            .playlists
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect();
                         for p in results.playlists.drain(..) {
                             if seen_p.insert(p.id.clone()) {
                                 s.search_results.playlists.push(p);
@@ -910,19 +954,15 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             .search_results
                             .albums
                             .iter()
-                            .filter_map(|a| crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0)))
-                            .chain(
-                                s.search_results
-                                    .artists
-                                    .iter()
-                                    .filter_map(|a| crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0))),
-                            )
-                            .chain(
-                                s.search_results
-                                    .playlists
-                                    .iter()
-                                    .filter_map(|p| crate::model::pick_image(&p.images, 96).map(|u| (u, 44.0))),
-                            )
+                            .filter_map(|a| {
+                                crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0))
+                            })
+                            .chain(s.search_results.artists.iter().filter_map(|a| {
+                                crate::model::pick_image(&a.images, 96).map(|u| (u, 44.0))
+                            }))
+                            .chain(s.search_results.playlists.iter().filter_map(|p| {
+                                crate::model::pick_image(&p.images, 96).map(|u| (u, 44.0))
+                            }))
                             .collect();
                         for (url, size) in extra {
                             s.art.request(&url, size, &handle);
@@ -962,7 +1002,10 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     // Self-heal: a success timestamp whose status was overwritten/cleared
     // elsewhere must not arm the 1Hz wake forever.
     if s.status_set_at.is_some()
-        && !s.status.as_deref().is_some_and(|st| st.starts_with("Added to "))
+        && !s
+            .status
+            .as_deref()
+            .is_some_and(|st| st.starts_with("Added to "))
     {
         s.status_set_at = None;
     }
@@ -970,8 +1013,11 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_at(clock + 1.0);
     }
     // Success statuses ("Added to X") auto-expire; errors stay until dismissed.
-    if s.status.as_deref().is_some_and(|st| st.starts_with("Added to "))
-        && s.status_set_at.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
+    if s.status
+        .as_deref()
+        .is_some_and(|st| st.starts_with("Added to "))
+        && s.status_set_at
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
     {
         s.status = None;
         s.status_set_at = None;

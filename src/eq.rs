@@ -37,11 +37,40 @@ impl Default for EqSettings {
     }
 }
 
+fn clamp_db(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(-12.0, 12.0)
+    } else {
+        0.0
+    }
+}
+
+impl EqSettings {
+    /// Keep hand-edited/legacy settings finite and in the UI's dB range.
+    pub fn sanitized(mut self) -> Self {
+        self.preamp_db = clamp_db(self.preamp_db);
+        for g in &mut self.gains {
+            *g = clamp_db(*g);
+        }
+        self
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustomPreset {
     pub name: String,
     pub gains: [f32; 10],
     pub preamp_db: f32,
+}
+
+impl CustomPreset {
+    pub fn sanitized(mut self) -> Self {
+        self.preamp_db = clamp_db(self.preamp_db);
+        for g in &mut self.gains {
+            *g = clamp_db(*g);
+        }
+        self
+    }
 }
 
 /// (name, gains dB, preamp dB). Boost-heavy presets carry negative preamp because
@@ -90,7 +119,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    /// RBJ peaking filter coefficients (Direct Form I, normalized).
+    /// RBJ peaking filter coefficients, normalized for DF2T.
     fn peaking(freq: f64, gain_db: f64) -> Self {
         let a = 10f64.powf(gain_db / 40.0);
         let w = 2.0 * std::f64::consts::PI * freq / SAMPLE_RATE;
@@ -105,8 +134,6 @@ impl Biquad {
             state: [(0.0, 0.0); NUM_CHANNELS],
         }
     }
-
-
 
     /// DF2T step for one stereo frame through this band, both channels with
     /// shared coefficients (band-major: coeffs stay in registers across the
@@ -201,7 +228,11 @@ impl Sink for EqSink {
     }
 
     fn write(&mut self, mut packet: AudioPacket, converter: &mut Converter) -> SinkResult<()> {
-        let settings = *self.eq.read().unwrap_or_else(|e| e.into_inner());
+        let settings = self
+            .eq
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sanitized();
         if settings != self.last {
             self.rebuild_active(settings.gains);
             self.last = settings;
@@ -341,6 +372,40 @@ mod tests {
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
 
+    #[test]
+    fn settings_sanitizer_clamps_and_rejects_non_finite() {
+        let s = EqSettings {
+            preamp_db: f32::NAN,
+            gains: [
+                f32::INFINITY,
+                -99.0,
+                99.0,
+                f32::NAN,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+            ],
+            bypass: false,
+        }
+        .sanitized();
+        assert_eq!(s.preamp_db, 0.0);
+        assert_eq!(s.gains[0], 0.0);
+        assert_eq!(s.gains[1], -12.0);
+        assert_eq!(s.gains[2], 12.0);
+        assert_eq!(s.gains[3], 0.0);
+        let p = CustomPreset {
+            name: "x".to_string(),
+            gains: [f32::NAN; 10],
+            preamp_db: 99.0,
+        }
+        .sanitized();
+        assert_eq!(p.preamp_db, 12.0);
+        assert!(p.gains.iter().all(|g| *g == 0.0));
+    }
+
     /// Throughput benchmark (not run in CI): feeds ~120s of stereo audio through
     /// the Rock preset in 1024-frame packets and reports the realtime multiple.
     /// Run: cargo test --release bench_eq_throughput -- --ignored --nocapture
@@ -367,16 +432,14 @@ mod tests {
             .collect();
         // Warmup pass (first-write retune + caches) outside the timed region.
         for _ in 0..43 {
-            sink
-                .write(AudioPacket::Samples(packet.clone()), &mut converter)
+            sink.write(AudioPacket::Samples(packet.clone()), &mut converter)
                 .unwrap();
         }
         counted.store(0, Ordering::Relaxed);
         let packets: usize = 120 * 43;
         let start = Instant::now();
         for _ in 0..packets {
-            sink
-                .write(AudioPacket::Samples(packet.clone()), &mut converter)
+            sink.write(AudioPacket::Samples(packet.clone()), &mut converter)
                 .unwrap();
         }
         let elapsed = start.elapsed();

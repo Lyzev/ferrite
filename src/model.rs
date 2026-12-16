@@ -446,7 +446,11 @@ impl RawPlayer {
     pub fn into_snapshot(self) -> PlayerSnapshot {
         let track = self.item.as_ref().and_then(|t| row_from(t, None));
         PlayerSnapshot {
-            context_uri: self.context.as_ref().map(|c| c.uri.clone()).filter(|u| !u.is_empty()),
+            context_uri: self
+                .context
+                .as_ref()
+                .map(|c| c.uri.clone())
+                .filter(|u| !u.is_empty()),
             duration_ms: track.as_ref().map(|t| t.duration_ms).unwrap_or(0),
             track,
             is_playing: self.is_playing,
@@ -562,8 +566,19 @@ mod tests {
     #[ignore = "benchmark"]
     fn bench_filter_1097() {
         use std::time::Instant;
-        let titles = ["Midnight Run", "Blue Sky", "Runaway", "Golden Hour", "Static Bloom"];
-        let artists = ["The Example Band", "Someone Else", "Night Owls", "Blue Notes"];
+        let titles = [
+            "Midnight Run",
+            "Blue Sky",
+            "Runaway",
+            "Golden Hour",
+            "Static Bloom",
+        ];
+        let artists = [
+            "The Example Band",
+            "Someone Else",
+            "Night Owls",
+            "Blue Notes",
+        ];
         let albums = ["Night Drive", "Daylight", "Afterglow"];
         let rows: Vec<TrackRow> = (0..1097)
             .map(|i| {

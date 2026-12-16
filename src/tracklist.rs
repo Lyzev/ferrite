@@ -15,8 +15,7 @@ pub fn column_header(t: &Theme, show_album: bool) -> El {
         .gap(12.0)
         .center_y()
         .child(
-            el()
-                .w(36.0)
+            el().w(36.0)
                 .center()
                 .child(text("#").font(ty::LABEL_CAPS).color(t.text_faint)),
         )
@@ -82,7 +81,9 @@ pub fn tracklist(
         .focus_group()
         .focus_follows()
         .virtual_rows(
-            idx_owned.as_ref().map_or_else(|| owned.len(), |idx| idx.len()),
+            idx_owned
+                .as_ref()
+                .map_or_else(|| owned.len(), |idx| idx.len()),
             56.0,
             {
                 let owned = owned.clone();
@@ -273,7 +274,9 @@ fn track_row(
             } else if is_hovered || is_selected || is_focused {
                 icon(&icons::PLAY, 16.0).color(t.text)
             } else if show_number {
-                text((index + 1).to_string()).font(ty::BODY).color(t.text_secondary)
+                text((index + 1).to_string())
+                    .font(ty::BODY)
+                    .color(t.text_secondary)
             } else {
                 // Unnumbered surfaces (search/recent): a faint play glyph at rest
                 // so the row's primary action is visible without hunting.
@@ -328,7 +331,11 @@ fn track_row(
                 let (heart_icon, heart_label, heart_color) = match liked {
                     Some(true) => (&icons::HEART_FILLED, format!("Unlike {title}"), t.accent),
                     Some(false) => (&icons::HEART, format!("Like {title}"), t.text_secondary),
-                    None => (&icons::HEART, "Like status loading".to_string(), t.text_faint),
+                    None => (
+                        &icons::HEART,
+                        "Like status loading".to_string(),
+                        t.text_faint,
+                    ),
                 };
                 let mut btn = el()
                     .key("like")
@@ -364,8 +371,11 @@ fn track_row(
                                     if dup {
                                         return;
                                     }
-                                    s.last_heart_press =
-                                        Some((std::time::Instant::now(), point.window_x, point.window_y));
+                                    s.last_heart_press = Some((
+                                        std::time::Instant::now(),
+                                        point.window_x,
+                                        point.window_y,
+                                    ));
                                 }
                                 s.toggle_like(like_uri.clone())
                             }
@@ -497,14 +507,11 @@ fn track_row(
                 })
                 .child(heart)
                 .child(
-                    row()
-                        .w(52.0)
-                        .justify_end()
-                        .child(
-                            text(duration.clone())
-                                .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                                .color(t.text_secondary),
-                        ),
+                    row().w(52.0).justify_end().child(
+                        text(duration.clone())
+                            .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                            .color(t.text_secondary),
+                    ),
                 );
             if !show_current {
                 row_el = row_el.hover(t.hover);
