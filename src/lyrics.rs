@@ -21,6 +21,7 @@ pub enum KaraokeMode {
 /// bindings; the poll hook advances them from the interpolated line timing.
 pub struct KaraokeAnim {
     pub line: usize,
+    pub mode: KaraokeMode,
     pub unsung: rune::Color,
     pub sung: rune::Color,
     pub colors: Vec<rune::Live<rune::Color>>,
@@ -51,9 +52,16 @@ pub struct LyricsState {
     pub instrumental: bool,
     pub source: String,
     pub active: Option<usize>,
+    /// Monotonic playback position used for lyric timing while playing, so a
+    /// slightly stale player position event can't step a line boundary back.
+    pub clock_ms: u64,
     pub karaoke: RefCell<Option<KaraokeAnim>>,
     pub(crate) cooldown_until: Option<Instant>,
 }
+
+/// Backwards player-position jumps up to this size are treated as event
+/// delivery jitter and absorbed; larger drops are real seeks/loops.
+const LYRIC_CLOCK_BACK_TOLERANCE_MS: u64 = 1000;
 
 impl State {
     pub fn toggle_lyrics(&mut self) {
@@ -264,7 +272,9 @@ impl State {
             && self.lyrics.synced
             && !self.lyrics.lines.is_empty()
         {
-            let pos = self.playback.current_position_ms();
+            let raw_pos = self.playback.current_position_ms();
+            let pos = next_lyric_clock(self.lyrics.clock_ms, raw_pos, self.playback.is_playing());
+            self.lyrics.clock_ms = pos;
             let idx = self
                 .lyrics
                 .lines
@@ -431,6 +441,20 @@ fn full_cover(pixels: Option<&rune::Pixels>, t: &Theme) -> El {
         .child(cover_art(pixels, 220.0, 16.0, t))
 }
 
+/// Advance the lyric sync clock: while playing, absorb small backwards jitter
+/// from periodic player position reports so line switches and karaoke fill
+/// never step backwards; larger drops are real seeks/loops and resync.
+fn next_lyric_clock(current: u64, raw: u64, playing: bool) -> u64 {
+    if !playing {
+        return raw;
+    }
+    if raw.saturating_add(LYRIC_CLOCK_BACK_TOLERANCE_MS) < current {
+        raw
+    } else {
+        current.max(raw)
+    }
+}
+
 /// Interpolated `[start, end]` millisecond window for a synced line: from its
 /// timestamp to the next distinct timestamp, or a character-based estimate for
 /// the final line.
@@ -467,7 +491,7 @@ fn line_span(s: &State, index: usize) -> (u64, u64) {
 
 fn karaoke_progress(s: &State, index: usize) -> f32 {
     let (start, end) = line_span(s, index);
-    let pos = s.playback.current_position_ms();
+    let pos = s.lyrics.clock_ms;
     ((pos.saturating_sub(start)) as f32 / (end - start) as f32).clamp(0.0, 1.0)
 }
 
@@ -569,15 +593,37 @@ fn active_line_body(
     let progress = karaoke_progress(s, line_index);
     let unsung = t.text_secondary;
     let sung = t.accent;
-    let colors: Vec<rune::Live<rune::Color>> = (0..total)
-        .map(|i| rune::Live::new(karaoke_unit_color(unsung, sung, progress, i, total)))
-        .collect();
-    *s.lyrics.karaoke.borrow_mut() = Some(KaraokeAnim {
-        line: line_index,
-        unsung,
-        sung,
-        colors: colors.clone(),
-    });
+    let reused = {
+        let karaoke = s.lyrics.karaoke.borrow();
+        karaoke.as_ref().and_then(|k| {
+            (k.line == line_index
+                && k.mode == mode
+                && k.unsung == unsung
+                && k.sung == sung
+                && k.colors.len() == total)
+                .then(|| k.colors.clone())
+        })
+    };
+    let colors = match reused {
+        Some(colors) => colors,
+        None => {
+            let colors: Vec<rune::Live<rune::Color>> = (0..total)
+                .map(|i| rune::Live::new(karaoke_unit_color(unsung, sung, progress, i, total)))
+                .collect();
+            *s.lyrics.karaoke.borrow_mut() = Some(KaraokeAnim {
+                line: line_index,
+                mode,
+                unsung,
+                sung,
+                colors: colors.clone(),
+            });
+            colors
+        }
+    };
+    // Reused handles may have last been written before a seek while paused.
+    for (i, color) in colors.iter().enumerate() {
+        color.set(karaoke_unit_color(unsung, sung, progress, i, total));
+    }
     let mut out = row()
         .w_full()
         .flex_wrap()
@@ -895,7 +941,7 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::{karaoke_chars_safe, karaoke_unit_color};
+    use super::{karaoke_chars_safe, karaoke_unit_color, next_lyric_clock};
 
     #[test]
     fn karaoke_chars_restrict_to_simple_scripts() {
@@ -921,5 +967,18 @@ mod tests {
         let mid = karaoke_unit_color(unsung, sung, 0.375, 1, 4);
         assert!(mid.r > 0.0 && mid.r < 1.0);
         assert_eq!(karaoke_unit_color(unsung, sung, 1.0, 3, 4), sung);
+    }
+
+    #[test]
+    fn lyric_clock_holds_against_position_jitter_and_resyncs_on_seeks() {
+        // A periodic position report that lands slightly behind the
+        // interpolated clock must not flip the active line back.
+        assert_eq!(next_lyric_clock(12_040, 11_920, true), 12_040);
+        // Forward progress is followed.
+        assert_eq!(next_lyric_clock(12_040, 12_120, true), 12_120);
+        // A real backwards seek (or loop) resyncs the clock.
+        assert_eq!(next_lyric_clock(40_000, 12_000, true), 12_000);
+        // Paused playback follows the exact reported position.
+        assert_eq!(next_lyric_clock(40_000, 12_000, false), 12_000);
     }
 }
