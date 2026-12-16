@@ -985,6 +985,12 @@ impl State {
 }
 
 /// `AppSpec::poll` hook: drain search results, drive remote playback polling/interpolation.
+/// Flush the local playback session synchronously before the app exits so the
+/// latest track/position/shuffle/repeat survive a close.
+pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    s.persist_local_session(true);
+}
+
 pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if let Some(api) = s.api()
