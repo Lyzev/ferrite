@@ -667,6 +667,7 @@ fn active_line_body(
                 .w_full()
                 .font(font)
                 .color(t.text)
+                .transition(Transition::none())
                 .wrap(),
         )
     } else {
@@ -726,6 +727,7 @@ fn active_line_body(
                             text(ch.to_string())
                                 .font(font)
                                 .color(unsung)
+                                .transition(Transition::none())
                                 .live_text_color(color),
                         ));
                         unit += 1;
@@ -742,6 +744,7 @@ fn active_line_body(
                         text(word.to_string())
                             .font(font)
                             .color(unsung)
+                            .transition(Transition::none())
                             .wrap()
                             .live_text_color(color),
                     ));
@@ -750,21 +753,25 @@ fn active_line_body(
         }
         out
     };
-    // A newly active line eases up into place with a soft partial fade; the
-    // old line switches to its idle text immediately (no overlapping exit),
-    // and active/inactive share font metrics so the list never reflows.
+    // The newly active line (with its highlight pill) settles up a few points
+    // on entry. The old line's karaoke body unmounts immediately so its
+    // per-glyph layout never double-exposes the idle single-text node; active
+    // and idle share padding and font metrics so the list never reflows.
     let enter = Transition {
         insertion: rune::Effect {
-            opacity: 0.55,
-            offset: rune::Vec2::new(0.0, 8.0),
+            offset: rune::Vec2::new(0.0, 3.0),
             ..rune::Effect::IDENTITY
         },
         removal: rune::Effect::IDENTITY,
         pop_layout: true,
-        springs: SpringPair::new(Spring::new(0.38, -0.08), Spring::NONE),
+        springs: SpringPair::new(Spring::new(0.30, -0.02), Spring::NONE),
     };
     el().key(format!("lyric-active-{line_index}"))
         .w_full()
+        .radius(6.0)
+        .px(10.0)
+        .py(3.0)
+        .fill(t.accent.alpha(0.09))
         .transition(enter)
         .child(content)
 }
@@ -829,23 +836,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     }));
                 } else {
                     let active = clickable && s.lyrics.active == Some(i);
-                    let mut item = el()
-                        .key(format!("lyric-line-{i}"))
-                        .w_full()
-                        .radius(6.0)
-                        .px(10.0)
-                        .py(3.0);
-                    if active {
-                        item = item.child(
-                            el().key(format!("lyric-active-pill-{i}"))
-                                .matched("lyrics-active-pill")
-                                .matched_motion(Spring::new(0.38, -0.05))
-                                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                                .radius(6.0)
-                                .fill(t.accent.alpha(0.085))
-                                .transition(Transition::none()),
-                        );
-                    }
+                    let mut item = el().key(format!("lyric-line-{i}")).w_full().radius(6.0);
                     if clickable {
                         item = item
                             .role("button")
@@ -863,13 +854,19 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     let body = if active {
                         active_line_body(s, i, &line.text, t, glow_active, animate_active, full)
                     } else {
-                        text(line.text.clone())
-                            .key(format!("lyric-idle-{i}"))
+                        el().key(format!("lyric-idle-{i}"))
                             .w_full()
-                            .font(text_font)
-                            .color(t.text_secondary)
+                            .px(10.0)
+                            .py(3.0)
                             .transition(Transition::none())
-                            .wrap()
+                            .child(
+                                text(line.text.clone())
+                                    .w_full()
+                                    .font(text_font)
+                                    .color(t.text_secondary)
+                                    .transition(Transition::none())
+                                    .wrap(),
+                            )
                     };
                     list = list.child(item.child(body));
                 }
