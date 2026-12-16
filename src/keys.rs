@@ -34,8 +34,7 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
     if ev.key == Key::Escape && s.lyrics.open && s.lyrics.full {
-        s.lyrics.full = false;
-        s.version += 1;
+        s.leave_lyrics_full();
         return true;
     }
     if ev.is_command('f') && !tx.key_repeat() {

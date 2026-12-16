@@ -190,6 +190,10 @@ pub struct State {
     pub lyrics: LyricsState,
     /// Live-bound width of the side lyrics panel (drag resizes without view rebuilds).
     pub lyrics_width_live: rune::Live<f32>,
+    /// Full-window lyrics chrome auto-hide state (live opacity/offset, deadline).
+    pub lyrics_chrome_deadline: Option<Instant>,
+    pub lyrics_chrome_live: rune::Live<f32>,
+    pub lyrics_chrome_offset_live: rune::Live<[f32; 2]>,
     pub detail_loading: bool,
     pub devices: Vec<Device>,
     pub queue_tracks: Vec<TrackRow>,
@@ -340,6 +344,9 @@ impl State {
             detail: None,
             lyrics: LyricsState::default(),
             lyrics_width_live: rune::Live::new(settings.lyrics_width),
+            lyrics_chrome_deadline: None,
+            lyrics_chrome_live: rune::Live::new(1.0),
+            lyrics_chrome_offset_live: rune::Live::new([0.0, 0.0]),
             detail_loading: false,
             devices: Vec::new(),
             queue_tracks: Vec::new(),
