@@ -687,6 +687,7 @@ impl State {
         self.playback.display_ms = position_ms;
         self.playback.anchor_ms = position_ms;
         self.playback.anchor_at = Some(Instant::now());
+        self.lyrics.clock_ms = position_ms;
         if self.is_local_target() {
             self.local_cmd(PlayerCmd::Seek(position_ms));
             return;

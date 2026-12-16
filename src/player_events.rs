@@ -191,6 +191,7 @@ impl State {
                     self.playback.anchor_ms = position_ms as u64;
                     self.playback.anchor_at = Some(Instant::now());
                     self.playback.display_ms = position_ms as u64;
+                    self.lyrics.clock_ms = position_ms as u64;
                 }
             }
             PlayerEvt::Stopped(_track_uri, seq) => {
