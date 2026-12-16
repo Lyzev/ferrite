@@ -338,6 +338,82 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
     body
 }
 
+fn playlist_row(
+    s: &State,
+    id: &str,
+    art_url: Option<String>,
+    name: &str,
+    sub: &str,
+    pinned: bool,
+    t: &Theme,
+) -> El {
+    let open_id = id.to_string();
+    let pin_id = id.to_string();
+    let open = row()
+        .key(format!("playlist-open-{id}"))
+        .role("button")
+        .label(name.to_string())
+        .focusable(true)
+        .focus_ring(2.0, 2.0, t.accent)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .pl(4.0)
+        .gap(12.0)
+        .center_y()
+        .cursor(rune::Cursor::Pointer)
+        .child(widgets::art_el(s, art_url.as_deref(), 44.0, 4.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name.to_string())
+                        .font(ty::ROW_TITLE)
+                        .color(t.text)
+                        .single_line()
+                        .truncate(),
+                )
+                .child(
+                    text(sub.to_string())
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary)
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+        .on_press(move |s: &mut State| s.open_playlist(open_id.clone()));
+    let pin = widgets::icon_btn_state(
+        if pinned {
+            &crate::icons::PIN_FILLED
+        } else {
+            &crate::icons::PIN
+        },
+        if pinned {
+            "Unpin playlist"
+        } else {
+            "Pin playlist"
+        },
+        32.0,
+        t,
+        pinned,
+        false,
+    )
+    .key(format!("playlist-pin-{id}"))
+    .on_press(move |s: &mut State| s.toggle_playlist_pin(&pin_id));
+    row()
+        .key(id.to_string())
+        .w_full()
+        .h(56.0)
+        .px(8.0)
+        .radius(6.0)
+        .hover(t.hover)
+        .center_y()
+        .child(open)
+        .child(pin)
+}
+
 pub fn playlists_page(s: &State, t: &Theme) -> El {
     let body = col().w_full().h_full().padding(24.0).gap(16.0).child(
         row()
@@ -375,7 +451,8 @@ pub fn playlists_page(s: &State, t: &Theme) -> El {
             t,
         ))
     } else {
-        let keys: Vec<String> = s.playlists.iter().map(|p| p.id.clone()).collect();
+        let order = s.ordered_playlist_indices();
+        let keys: Vec<String> = order.iter().map(|&i| s.playlists[i].id.clone()).collect();
         let theme = *t;
         body.child(virtual_list(
             s,
@@ -384,19 +461,17 @@ pub fn playlists_page(s: &State, t: &Theme) -> El {
             t,
             "playlists-scroll",
             move |s: &State, i| {
-                let p = &s.playlists[i];
-                let id = p.id.clone();
+                let p = &s.playlists[order[i]];
                 let sub = format!("{} • {} tracks", p.owner.display_name, p.track_total());
-                summary_row(
+                playlist_row(
                     s,
                     &p.id,
                     pick_image(&p.images, 96),
                     &p.name,
                     &sub,
-                    4.0,
+                    s.is_playlist_pinned(&p.id),
                     &theme,
                 )
-                .on_press(move |s: &mut State| s.open_playlist(id.clone()))
             },
         ))
     }

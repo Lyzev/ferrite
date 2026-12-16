@@ -275,11 +275,12 @@ impl State {
     fn enqueue_prefetch_window(&mut self, kind: u8, start: usize, end: usize) {
         let ids: Vec<String> = match (self.page, kind) {
             (Page::Playlists, 0) => {
-                let lo = start.min(self.playlists.len());
-                let hi = end.min(self.playlists.len());
-                self.playlists[lo..hi]
+                let order = self.ordered_playlist_indices();
+                let lo = start.min(order.len());
+                let hi = end.min(order.len());
+                order[lo..hi]
                     .iter()
-                    .map(|p| p.id.clone())
+                    .map(|&i| self.playlists[i].id.clone())
                     .collect()
             }
             (Page::Albums, 1) => {
@@ -810,10 +811,15 @@ impl State {
                 }
                 _ => Vec::new(),
             },
-            ListKind::Playlists => self.playlists[range.clone()]
-                .iter()
-                .filter_map(|p| pick_image(&p.images, 96).map(|u| (u, 44.0)))
-                .collect(),
+            ListKind::Playlists => {
+                let order = self.ordered_playlist_indices();
+                let lo = range.start.min(order.len());
+                let hi = range.end.min(order.len());
+                order[lo..hi]
+                    .iter()
+                    .filter_map(|&i| pick_image(&self.playlists[i].images, 96).map(|u| (u, 44.0)))
+                    .collect()
+            }
             ListKind::Albums => self.albums[range.clone()]
                 .iter()
                 .filter_map(|a| pick_image(&a.images, 96).map(|u| (u, 48.0)))

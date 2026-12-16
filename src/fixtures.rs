@@ -65,17 +65,29 @@ fn seed_library_fixture(s: &mut State) {
     for track in &s.liked {
         s.like_state.insert(track.uri.clone(), true);
     }
-    s.playlists = vec![PlaylistSummary {
-        id: "p1".to_string(),
-        name: "Focus Beats".to_string(),
-        owner: crate::model::RawUser {
-            display_name: "Fixture Listener".to_string(),
+    s.playlists = vec![
+        PlaylistSummary {
+            id: "p1".to_string(),
+            name: "Focus Beats".to_string(),
+            owner: crate::model::RawUser {
+                display_name: "Fixture Listener".to_string(),
+            },
+            images: fixture_images("focus"),
+            tracks: TrackCount { total: 42 },
+            items: TrackCount { total: 42 },
         },
-        images: fixture_images("focus"),
-        tracks: TrackCount { total: 42 },
-        items: TrackCount { total: 42 },
-    }];
-    s.playlists_total = 1;
+        PlaylistSummary {
+            id: "p2".to_string(),
+            name: "Night Drive Mix".to_string(),
+            owner: crate::model::RawUser {
+                display_name: "Fixture Listener".to_string(),
+            },
+            images: fixture_images("night-drive"),
+            tracks: TrackCount { total: 24 },
+            items: TrackCount { total: 24 },
+        },
+    ];
+    s.playlists_total = 2;
     s.version += 1;
 }
 

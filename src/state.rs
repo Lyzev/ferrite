@@ -601,6 +601,48 @@ impl State {
 
     // -- navigation & library loads --------------------------------------------
 
+    pub fn is_playlist_pinned(&self, id: &str) -> bool {
+        self.settings.pinned_playlists.iter().any(|p| p == id)
+    }
+
+    /// Persist a local pin/unpin for a playlist (newest pin first).
+    pub fn toggle_playlist_pin(&mut self, id: &str) {
+        if let Some(pos) = self.settings.pinned_playlists.iter().position(|p| p == id) {
+            self.settings.pinned_playlists.remove(pos);
+        } else {
+            self.settings.pinned_playlists.insert(0, id.to_string());
+        }
+        store::save_settings(&self.settings);
+        self.version += 1;
+    }
+
+    /// Display order for the Playlists page: pinned playlists first (in pin
+    /// order), then the rest in server order. Values index `self.playlists`.
+    pub fn ordered_playlist_indices(&self) -> Vec<usize> {
+        let index: std::collections::HashMap<&str, usize> = self
+            .playlists
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.id.as_str(), i))
+            .collect();
+        let mut taken = vec![false; self.playlists.len()];
+        let mut out = Vec::with_capacity(self.playlists.len());
+        for id in &self.settings.pinned_playlists {
+            if let Some(&i) = index.get(id.as_str())
+                && !taken[i]
+            {
+                taken[i] = true;
+                out.push(i);
+            }
+        }
+        for (i, &is_taken) in taken.iter().enumerate() {
+            if !is_taken {
+                out.push(i);
+            }
+        }
+        out
+    }
+
     pub fn open_page(&mut self, page: Page) {
         self.reset_prefetch_view();
         self.context_menu = None;

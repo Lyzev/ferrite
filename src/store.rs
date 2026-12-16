@@ -46,6 +46,10 @@ pub struct Settings {
     pub profile_name: Option<String>,
     #[serde(default)]
     pub profile_id: Option<String>,
+    /// Ferrite-local pinned playlist ids, newest pin first. (Spotify's Web API
+    /// does not expose the official client's pin state.)
+    #[serde(default)]
+    pub pinned_playlists: Vec<String>,
 }
 
 fn default_device_name() -> String {
@@ -85,6 +89,7 @@ impl Default for Settings {
             custom_presets: Vec::new(),
             profile_name: None,
             profile_id: None,
+            pinned_playlists: Vec::new(),
         }
     }
 }
