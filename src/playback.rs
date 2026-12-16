@@ -8,6 +8,7 @@ use crate::model::{PlayerSnapshot, RepeatMode, TrackRow};
 use crate::player::{PlayerCfg, PlayerCmd};
 use crate::state::State;
 use crate::store;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,45 @@ pub enum Target {
     #[default]
     Local,
     Remote(String),
+}
+
+/// Last local playback session, persisted so a restart can restore the queue,
+/// current track and position paused once no other device is playing.
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct SavedSession {
+    #[serde(default)]
+    pub ui_context: Option<String>,
+    #[serde(default)]
+    pub tracks: Option<Vec<String>>,
+    #[serde(default)]
+    pub current_uri: Option<String>,
+    #[serde(default)]
+    pub position_ms: u64,
+    #[serde(default)]
+    pub shuffle: bool,
+    #[serde(default)]
+    pub repeat_context: bool,
+    #[serde(default)]
+    pub repeat_track: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct SessionOrigin {
+    pub ui_context: Option<String>,
+    pub tracks: Option<Vec<String>>,
+}
+
+#[derive(Serialize)]
+struct SavedSessionOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ui_context: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tracks: Option<&'a [String]>,
+    current_uri: Option<&'a str>,
+    position_ms: u64,
+    shuffle: bool,
+    repeat_context: bool,
+    repeat_track: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +84,9 @@ pub struct PlaybackState {
     pub player_built: bool,
     /// Context (playlist/album/artist/collection URI) currently loaded, if known.
     pub context_uri: Option<String>,
+    /// How the current local queue was loaded (for paused session restore).
+    pub(crate) session_origin: Option<SessionOrigin>,
+    pub(crate) session_saved_at: Option<Instant>,
     /// Volume before muting, restored on unmute.
     pub prev_volume: f32,
     /// (context_uri, target) captured before an optimistic context load, restored
@@ -196,6 +239,134 @@ impl State {
         self.restart_at = None;
     }
 
+    /// Persist the current local queue/track/position for paused restore on the
+    /// next launch. Non-forced calls are throttled while playback is running.
+    pub(crate) fn persist_local_session(&mut self, force: bool) {
+        if !self.is_local_target() || self.playback.session_origin.is_none() {
+            return;
+        }
+        if !force
+            && (self.playback.load_in_flight
+                || self
+                    .playback
+                    .session_saved_at
+                    .is_some_and(|at| at.elapsed() < Duration::from_secs(5)))
+        {
+            return;
+        }
+        {
+            let Some(origin) = &self.playback.session_origin else {
+                return;
+            };
+            let Some(track) = self.playback.track() else {
+                return;
+            };
+            let (shuffle, repeat_context, repeat_track) = self
+                .playback
+                .snapshot
+                .as_ref()
+                .map(|snap| {
+                    (
+                        snap.shuffle,
+                        snap.repeat == RepeatMode::Context,
+                        snap.repeat == RepeatMode::Track,
+                    )
+                })
+                .unwrap_or((false, false, false));
+            let saved = SavedSessionOut {
+                ui_context: origin.ui_context.as_deref(),
+                tracks: origin.tracks.as_deref(),
+                current_uri: Some(track.uri.as_str()),
+                position_ms: self.playback.current_position_ms(),
+                shuffle,
+                repeat_context,
+                repeat_track,
+            };
+            store::save_json_cache("playback-session", &saved);
+        }
+        self.playback.session_saved_at = Some(Instant::now());
+    }
+
+    pub(crate) fn clear_saved_session(&mut self) {
+        self.pending_restore = None;
+        self.playback.session_origin = None;
+        self.playback.session_saved_at = None;
+        store::delete_json_cache("playback-session");
+    }
+
+    fn origin_from_current_snapshot(&self) -> Option<SessionOrigin> {
+        let snap = self.playback.snapshot.as_ref()?;
+        let track = snap.track.as_ref()?;
+        if let Some(ctx) = snap
+            .context_uri
+            .as_deref()
+            .filter(|ctx| ctx.starts_with("spotify:"))
+        {
+            Some(SessionOrigin {
+                ui_context: Some(ctx.to_string()),
+                tracks: None,
+            })
+        } else {
+            Some(SessionOrigin {
+                ui_context: None,
+                tracks: Some(vec![track.uri.clone()]),
+            })
+        }
+    }
+
+    /// Called after the first player poll reports nothing active elsewhere.
+    pub(crate) fn maybe_restore_saved_session(&mut self) {
+        let Some(saved) = self.pending_restore.take() else {
+            return;
+        };
+        if self.player_tx.is_some()
+            || self.playback.track().is_some()
+            || !store::local_credentials_present()
+        {
+            return;
+        }
+        let Some(current_uri) = saved.current_uri.clone().filter(|u| !u.is_empty()) else {
+            return;
+        };
+        let has_origin = saved.ui_context.as_deref().is_some_and(|c| !c.is_empty())
+            || saved.tracks.as_ref().is_some_and(|t| !t.is_empty());
+        if !has_origin {
+            return;
+        }
+        self.target = Target::Local;
+        self.start_local_player();
+        if !self.local_ready() {
+            return;
+        }
+        self.playback.load_seq += 1;
+        let seq = self.playback.load_seq;
+        self.playback.pending_wanted_context = Some(saved.ui_context.clone());
+        self.playback.load_in_flight = true;
+        self.playback.context_uri = saved.ui_context.clone();
+        self.playback.play_pending = None;
+        self.playback.play_pending_since = None;
+        self.playback.session_origin = Some(SessionOrigin {
+            ui_context: saved.ui_context.clone(),
+            tracks: saved.tracks.clone(),
+        });
+        self.playback.session_saved_at = Some(Instant::now());
+        let load_context = if saved.tracks.is_some() {
+            None
+        } else {
+            saved.ui_context.clone()
+        };
+        self.local_cmd(PlayerCmd::Restore {
+            context: load_context,
+            tracks: saved.tracks,
+            offset_uri: Some(current_uri),
+            position_ms: saved.position_ms,
+            shuffle: saved.shuffle,
+            repeat_context: saved.repeat_context,
+            repeat_track: saved.repeat_track,
+            seq,
+        });
+    }
+
     pub(crate) fn local_cmd(&self, cmd: PlayerCmd) {
         if let Some(tx) = &self.player_tx {
             crate::player::send(tx, cmd);
@@ -279,7 +450,9 @@ impl State {
                             s.playback.context_uri = None;
                             s.playback.seek_preview = None;
                             s.playback.snapshot = None;
+                            s.maybe_restore_saved_session();
                         } else if let Some(snap) = &snapshot {
+                            s.pending_restore = None;
                             let device_is_ours = snap
                                 .device
                                 .as_ref()
@@ -288,8 +461,10 @@ impl State {
                             if s.player_tx.is_none()
                                 && !device_is_ours
                                 && let Some(dev) = &snap.device
+                                && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
                             {
                                 s.target = Target::Remote(dev.id.clone());
+                                s.clear_saved_session();
                             }
                             if let Some(track) = &snap.track {
                                 s.request_like_states(vec![track.uri.clone()]);
@@ -391,6 +566,10 @@ impl State {
                 uris.retain(|u| u != offset);
                 uris.insert(0, offset.clone());
             }
+            self.playback.session_origin = Some(SessionOrigin {
+                ui_context: Some(context_uri.clone()),
+                tracks: Some(uris.clone()),
+            });
             self.local_cmd(PlayerCmd::Load {
                 context: None,
                 tracks: Some(uris),
@@ -399,6 +578,10 @@ impl State {
             });
             return;
         }
+        self.playback.session_origin = Some(SessionOrigin {
+            ui_context: Some(context_uri.clone()),
+            tracks: None,
+        });
         self.local_cmd(PlayerCmd::Load {
             context: Some(context_uri),
             tracks: None,
@@ -424,6 +607,10 @@ impl State {
             self.playback.load_seq = prev_load_seq;
             return;
         }
+        self.playback.session_origin = Some(SessionOrigin {
+            ui_context: None,
+            tracks: Some(uris.clone()),
+        });
         self.local_cmd(PlayerCmd::Load {
             context: None,
             tracks: Some(uris),
@@ -607,6 +794,10 @@ impl State {
             self.playback.load_seq = prev_load_seq;
             return;
         }
+        self.playback.session_origin = Some(SessionOrigin {
+            ui_context: Some(context_uri.to_string()),
+            tracks: Some(uris.clone()),
+        });
         self.local_cmd(PlayerCmd::Load {
             context: None,
             tracks: Some(uris),
@@ -690,6 +881,7 @@ impl State {
         self.lyrics.clock_ms = position_ms;
         if self.is_local_target() {
             self.local_cmd(PlayerCmd::Seek(position_ms));
+            self.persist_local_session(true);
             return;
         }
         let device = self.remote_device().map(str::to_string);
@@ -778,6 +970,9 @@ impl State {
         let ours = store::ensure_device_id(&mut self.settings);
         if device_id == ours {
             self.target = Target::Local;
+            if let Some(origin) = self.origin_from_current_snapshot() {
+                self.playback.session_origin = Some(origin);
+            }
             self.start_local_player();
             self.local_cmd(PlayerCmd::TransferHere(self.playback.load_seq));
             if self.audio_dirty {
@@ -789,6 +984,7 @@ impl State {
         }
         self.target = Target::Remote(device_id.clone());
         self.local_cmd(PlayerCmd::Pause);
+        self.clear_saved_session();
         self.remote_cmd("ferrite-transfer", false, move |api| {
             api.transfer(&device_id)
         });
@@ -798,6 +994,9 @@ impl State {
     pub fn play_here(&mut self) {
         self.invalidate_pending();
         self.target = Target::Local;
+        if let Some(origin) = self.origin_from_current_snapshot() {
+            self.playback.session_origin = Some(origin);
+        }
         self.start_local_player();
         self.local_cmd(PlayerCmd::TransferHere(self.playback.load_seq));
         if self.audio_dirty {
