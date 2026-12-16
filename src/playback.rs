@@ -19,6 +19,8 @@ pub const CONTEXT_HOME_RECENT: &str = "ferrite:list:home-recent";
 pub const CONTEXT_HOME_TOP_TRACKS: &str = "ferrite:list:home-top-tracks";
 pub const CONTEXT_SEARCH_TRACKS: &str = "ferrite:list:search-tracks";
 
+type NoDeviceFallback = Box<dyn FnOnce(&mut State) + Send>;
+
 #[derive(Clone, PartialEq, Default)]
 pub enum Target {
     #[default]
@@ -450,6 +452,12 @@ impl State {
                             s.playback.context_uri = None;
                             s.playback.seek_preview = None;
                             s.playback.snapshot = None;
+                            if matches!(s.target, Target::Remote(_)) {
+                                // The remote target went away: fall back to this
+                                // computer (Ferrite's own Connect device).
+                                s.target = Target::Local;
+                                s.invalidate_pending();
+                            }
                             s.maybe_restore_saved_session();
                         } else if let Some(snap) = &snapshot {
                             s.pending_restore = None;
@@ -507,6 +515,28 @@ impl State {
     where
         F: FnOnce(Arc<Client>) -> Result<(), String> + Send + 'static,
     {
+        self.remote_cmd_inner(name, clear_pending, work, None);
+    }
+
+    /// Like remote_cmd, but if Spotify reports no active device, switch the
+    /// target to this computer and retry the load locally.
+    pub(crate) fn remote_cmd_or_local<F, B>(&mut self, name: &'static str, work: F, fallback: B)
+    where
+        F: FnOnce(Arc<Client>) -> Result<(), String> + Send + 'static,
+        B: FnOnce(&mut State) + Send + 'static,
+    {
+        self.remote_cmd_inner(name, true, work, Some(Box::new(fallback)));
+    }
+
+    fn remote_cmd_inner<F>(
+        &mut self,
+        name: &'static str,
+        clear_pending: bool,
+        work: F,
+        on_no_device: Option<NoDeviceFallback>,
+    ) where
+        F: FnOnce(Arc<Client>) -> Result<(), String> + Send + 'static,
+    {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
@@ -525,12 +555,21 @@ impl State {
                     if s.session != session {
                         return;
                     }
+                    let current = s.playback.cmd_seq == load_seq;
                     // Only settle when this command is still the newest load;
                     // a stale error must not roll back a newer load.
-                    if clear_pending && s.playback.cmd_seq == load_seq {
+                    if clear_pending && current {
                         s.playback.play_pending = None;
                         s.playback.play_pending_since = None;
                         s.settle_load(true);
+                    }
+                    if e == "NO_DEVICE" && current {
+                        s.target = Target::Local;
+                        if let Some(fallback) = on_no_device {
+                            s.status = None;
+                            fallback(s);
+                            return;
+                        }
                     }
                     s.status = Some(if e == "NO_DEVICE" {
                         "No active device — open Spotify somewhere, or pick a device below."
@@ -555,20 +594,26 @@ impl State {
             self.playback.pending_wanted_context = Some(Some(context_uri.clone()));
             self.playback.load_in_flight = true;
             self.playback.context_uri = Some(context_uri.clone());
+            let fallback_ctx = context_uri.clone();
+            let fallback_off = offset_uri.clone();
             if context_uri.contains(":collection") && !self.liked.is_empty() {
                 let mut uris: Vec<String> = self.liked.iter().map(|t| t.uri.clone()).collect();
                 if let Some(offset) = &offset_uri {
                     uris.retain(|u| u != offset);
                     uris.insert(0, offset.clone());
                 }
-                self.remote_cmd("ferrite-play-context", true, move |api| {
-                    api.play_uris(Some(&device), &uris)
-                });
+                self.remote_cmd_or_local(
+                    "ferrite-play-context",
+                    move |api| api.play_uris(Some(&device), &uris),
+                    move |s| s.play_context(fallback_ctx, fallback_off),
+                );
                 return;
             }
-            self.remote_cmd("ferrite-play-context", true, move |api| {
-                api.play_context(Some(&device), &context_uri, offset_uri.as_deref())
-            });
+            self.remote_cmd_or_local(
+                "ferrite-play-context",
+                move |api| api.play_context(Some(&device), &context_uri, offset_uri.as_deref()),
+                move |s| s.play_context(fallback_ctx, fallback_off),
+            );
             return;
         }
         if self.playback.pending_prev_context.is_none() {
@@ -630,9 +675,12 @@ impl State {
             self.playback.pending_wanted_context = Some(None);
             self.playback.load_in_flight = true;
             self.playback.context_uri = None;
-            self.remote_cmd("ferrite-play-uris", true, move |api| {
-                api.play_uris(Some(&device), &uris)
-            });
+            let fallback_uris = uris.clone();
+            self.remote_cmd_or_local(
+                "ferrite-play-uris",
+                move |api| api.play_uris(Some(&device), &uris),
+                move |s| s.play_uris(fallback_uris),
+            );
             return;
         }
         if self.playback.pending_prev_context.is_none() {
@@ -779,9 +827,25 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-play", true, move |api| {
-            api.resume(device.as_deref())
-        });
+        let fallback_context = self
+            .playback
+            .context_uri
+            .clone()
+            .filter(|ctx| ctx.starts_with("spotify:"));
+        let fallback_uri = self.playback.track().map(|t| t.uri.clone());
+        self.remote_cmd_or_local(
+            "ferrite-play",
+            move |api| api.resume(device.as_deref()),
+            move |s| s.play_after_remote_loss(fallback_context, fallback_uri),
+        );
+    }
+
+    fn play_after_remote_loss(&mut self, context: Option<String>, uri: Option<String>) {
+        if let Some(ctx) = context {
+            self.play_context(ctx, uri);
+        } else if let Some(uri) = uri {
+            self.play_uris(vec![uri]);
+        }
     }
 
     pub fn pause(&mut self) {
@@ -800,9 +864,11 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-pause", true, move |api| {
-            api.pause(device.as_deref())
-        });
+        self.remote_cmd_or_local(
+            "ferrite-pause",
+            move |api| api.pause(device.as_deref()),
+            |_s| {},
+        );
     }
 
     fn list_context_uris(&self, context_uri: &str) -> Option<Vec<String>> {
@@ -832,9 +898,14 @@ impl State {
             self.playback.load_in_flight = true;
             self.playback.context_uri = Some(context_uri.to_string());
             let current = uri.to_string();
-            self.remote_cmd("ferrite-play-list", true, move |api| {
-                api.play_uris_from(Some(&device), &uris, &current)
-            });
+            let fallback_ctx = context_uri.to_string();
+            let fallback_uris = uris.clone();
+            let fallback_uri = uri.to_string();
+            self.remote_cmd_or_local(
+                "ferrite-play-list",
+                move |api| api.play_uris_from(Some(&device), &uris, &current),
+                move |s| s.play_list_context(&fallback_ctx, fallback_uris, &fallback_uri),
+            );
             return;
         }
         if self.playback.pending_prev_context.is_none() {
@@ -1086,6 +1157,9 @@ impl State {
                             // A failed transfer must not strand playback paused
                             // locally with the remote target active.
                             s.settle_load(true);
+                            if e == "NO_DEVICE" && !s.is_local_target() {
+                                s.target = Target::Local;
+                            }
                             if was_local
                                 && local_was_playing
                                 && s.is_local_target()
@@ -1095,7 +1169,7 @@ impl State {
                             }
                         }
                         s.status = Some(if e == "NO_DEVICE" {
-                            "No active device — open Spotify somewhere, or pick a device below."
+                            "No active device — this computer is now the playback target."
                                 .to_string()
                         } else {
                             e
