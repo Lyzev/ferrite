@@ -6,7 +6,7 @@ use crate::model::TrackRow;
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::{icons, store, widgets};
-use rune::{El, ScrollSpec, Spring, SpringPair, Transition, col, el, icon, row, text};
+use rune::{El, ScrollSpec, Spring, Transition, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -633,7 +633,7 @@ fn karaoke_mode(line: &str) -> KaraokeMode {
     }
 }
 
-fn active_line_body(
+fn active_line_content(
     s: &State,
     line_index: usize,
     line: &str,
@@ -660,120 +660,101 @@ fn active_line_body(
             t.accent.alpha(0.32),
         )
     };
-    let content = if !animate {
+    if !animate {
         *s.lyrics.karaoke.borrow_mut() = None;
-        stylize(
+        return stylize(
             text(line.to_string())
-                .w_full()
+                .key(format!("lyric-active-{line_index}"))
+                .w_fit()
                 .font(font)
                 .color(t.text)
                 .transition(Transition::none())
                 .wrap(),
-        )
-    } else {
-        let mode = karaoke_mode(line);
-        let total = match mode {
-            KaraokeMode::Chars => line.chars().filter(|c| !c.is_whitespace()).count(),
-            KaraokeMode::Words => line.split_whitespace().count(),
-        };
-        let progress = karaoke_progress(s, line_index);
-        let unsung = t.text_secondary;
-        let sung = t.accent;
-        let reused = {
-            let karaoke = s.lyrics.karaoke.borrow();
-            karaoke.as_ref().and_then(|k| {
-                (k.line == line_index
-                    && k.mode == mode
-                    && k.unsung == unsung
-                    && k.sung == sung
-                    && k.colors.len() == total)
-                    .then(|| k.colors.clone())
-            })
-        };
-        let colors = match reused {
-            Some(colors) => colors,
-            None => {
-                let colors: Vec<rune::Live<rune::Color>> = (0..total)
-                    .map(|i| rune::Live::new(karaoke_unit_color(unsung, sung, progress, i, total)))
-                    .collect();
-                *s.lyrics.karaoke.borrow_mut() = Some(KaraokeAnim {
-                    line: line_index,
-                    mode,
-                    unsung,
-                    sung,
-                    colors: colors.clone(),
-                });
-                colors
-            }
-        };
-        // Reused handles may have last been written before a seek while paused.
-        for (i, color) in colors.iter().enumerate() {
-            color.set(karaoke_unit_color(unsung, sung, progress, i, total));
+        );
+    }
+    let mode = karaoke_mode(line);
+    let total = match mode {
+        KaraokeMode::Chars => line.chars().filter(|c| !c.is_whitespace()).count(),
+        KaraokeMode::Words => line.split_whitespace().count(),
+    };
+    let progress = karaoke_progress(s, line_index);
+    let unsung = t.text_secondary;
+    let sung = t.accent;
+    let reused = {
+        let karaoke = s.lyrics.karaoke.borrow();
+        karaoke.as_ref().and_then(|k| {
+            (k.line == line_index
+                && k.mode == mode
+                && k.unsung == unsung
+                && k.sung == sung
+                && k.colors.len() == total)
+                .then(|| k.colors.clone())
+        })
+    };
+    let colors = match reused {
+        Some(colors) => colors,
+        None => {
+            let colors: Vec<rune::Live<rune::Color>> = (0..total)
+                .map(|i| rune::Live::new(karaoke_unit_color(unsung, sung, progress, i, total)))
+                .collect();
+            *s.lyrics.karaoke.borrow_mut() = Some(KaraokeAnim {
+                line: line_index,
+                mode,
+                unsung,
+                sung,
+                colors: colors.clone(),
+            });
+            colors
         }
-        let mut out = row()
-            .w_full()
-            .flex_wrap()
-            .gaps(if full { 8.0 } else { 6.0 }, if full { 7.0 } else { 5.0 });
-        match mode {
-            KaraokeMode::Chars => {
-                let mut unit = 0usize;
-                for word in line.split_whitespace() {
-                    let mut word_el = row().gap(0.0);
-                    for ch in word.chars() {
-                        let Some(color) = colors.get(unit) else {
-                            break;
-                        };
-                        word_el = word_el.child(stylize(
-                            text(ch.to_string())
-                                .font(font)
-                                .color(unsung)
-                                .transition(Transition::none())
-                                .live_text_color(color),
-                        ));
-                        unit += 1;
-                    }
-                    out = out.child(word_el);
-                }
-            }
-            KaraokeMode::Words => {
-                for (unit, word) in line.split_whitespace().enumerate() {
+    };
+    // Reused handles may have last been written before a seek while paused.
+    for (i, color) in colors.iter().enumerate() {
+        color.set(karaoke_unit_color(unsung, sung, progress, i, total));
+    }
+    let mut out = row()
+        .key(format!("lyric-active-{line_index}"))
+        .w_fit()
+        .flex_wrap()
+        .gaps(if full { 8.0 } else { 6.0 }, if full { 7.0 } else { 5.0 })
+        .transition(Transition::none());
+    match mode {
+        KaraokeMode::Chars => {
+            let mut unit = 0usize;
+            for word in line.split_whitespace() {
+                let mut word_el = row().gap(0.0);
+                for ch in word.chars() {
                     let Some(color) = colors.get(unit) else {
                         break;
                     };
-                    out = out.child(stylize(
-                        text(word.to_string())
+                    word_el = word_el.child(stylize(
+                        text(ch.to_string())
                             .font(font)
                             .color(unsung)
                             .transition(Transition::none())
-                            .wrap()
                             .live_text_color(color),
                     ));
+                    unit += 1;
                 }
+                out = out.child(word_el);
             }
         }
-        out
-    };
-    // The newly active line (with its highlight pill) settles up a few points
-    // on entry. The old line's karaoke body unmounts immediately so its
-    // per-glyph layout never double-exposes the idle single-text node; active
-    // and idle share padding and font metrics so the list never reflows.
-    let enter = Transition {
-        insertion: rune::Effect {
-            offset: rune::Vec2::new(0.0, 3.0),
-            ..rune::Effect::IDENTITY
-        },
-        removal: rune::Effect::IDENTITY,
-        pop_layout: true,
-        springs: SpringPair::new(Spring::new(0.30, -0.02), Spring::NONE),
-    };
-    el().key(format!("lyric-active-{line_index}"))
-        .w_full()
-        .radius(6.0)
-        .px(10.0)
-        .py(3.0)
-        .fill(t.accent.alpha(0.09))
-        .transition(enter)
-        .child(content)
+        KaraokeMode::Words => {
+            for (unit, word) in line.split_whitespace().enumerate() {
+                let Some(color) = colors.get(unit) else {
+                    break;
+                };
+                out = out.child(stylize(
+                    text(word.to_string())
+                        .font(font)
+                        .color(unsung)
+                        .transition(Transition::none())
+                        .wrap()
+                        .live_text_color(color),
+                ));
+            }
+        }
+    }
+    out
 }
 
 fn panel_body(s: &State, t: &Theme, full: bool) -> El {
@@ -836,7 +817,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     }));
                 } else {
                     let active = clickable && s.lyrics.active == Some(i);
-                    let mut item = el().key(format!("lyric-line-{i}")).w_full().radius(6.0);
+                    let mut item = el().key(format!("lyric-line-{i}")).w_full();
                     if clickable {
                         item = item
                             .role("button")
@@ -848,27 +829,41 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                             .focusable(true)
                             .focus_ring(2.0, 2.0, t.accent)
                             .cursor(rune::Cursor::Pointer)
-                            .hover(t.hover)
                             .on_press(move |s: &mut State| s.seek_lyric(i));
                     }
+                    let mut chip = el()
+                        .key(format!("lyric-chip-{i}"))
+                        .w_fit()
+                        .max_w_full()
+                        .radius(6.0)
+                        .px(10.0)
+                        .py(3.0)
+                        .hover(t.hover);
+                    if active {
+                        // One matched pill morphs its position, width and height
+                        // between the fit-content line chips on line switches.
+                        chip = chip.child(
+                            el().key(format!("lyric-pill-{i}"))
+                                .matched("lyrics-active-pill")
+                                .matched_motion(Spring::new(0.50, -0.04))
+                                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                                .radius(6.0)
+                                .fill(t.accent.alpha(0.09))
+                                .transition(Transition::none()),
+                        );
+                    }
                     let body = if active {
-                        active_line_body(s, i, &line.text, t, glow_active, animate_active, full)
+                        active_line_content(s, i, &line.text, t, glow_active, animate_active, full)
                     } else {
-                        el().key(format!("lyric-idle-{i}"))
-                            .w_full()
-                            .px(10.0)
-                            .py(3.0)
+                        text(line.text.clone())
+                            .key(format!("lyric-idle-{i}"))
+                            .w_fit()
+                            .font(text_font)
+                            .color(t.text_secondary)
                             .transition(Transition::none())
-                            .child(
-                                text(line.text.clone())
-                                    .w_full()
-                                    .font(text_font)
-                                    .color(t.text_secondary)
-                                    .transition(Transition::none())
-                                    .wrap(),
-                            )
+                            .wrap()
                     };
-                    list = list.child(item.child(body));
+                    list = list.child(item.child(chip.child(body)));
                 }
             }
             let content: El = if full {
