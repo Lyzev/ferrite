@@ -35,6 +35,9 @@ pub(crate) fn context_play_button(
 ) -> El {
     let base = el()
         .key("context-play")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
         .size(48.0, 48.0)
         .radius(24.0)
         .center();
@@ -119,6 +122,8 @@ fn detail_retry_button(t: &Theme) -> El {
         .role("button")
         .label("Retry")
         .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
         .h(36.0)
         .px(14.0)
         .radius(8.0)

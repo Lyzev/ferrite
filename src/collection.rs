@@ -44,7 +44,7 @@ fn save_detail_cache(kind: &str, id: &str, detail: &Detail, next_offset: u32) {
         detail: &'a Detail,
         next_offset: u32,
     }
-    crate::store::save_json_cache(
+    crate::store::save_json_cache_async(
         &detail_cache_name(kind, id),
         &Entry {
             saved_at: crate::store::now_unix(),

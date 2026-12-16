@@ -8,6 +8,27 @@ use crate::store;
 use std::time::Duration;
 use std::time::Instant;
 
+/// Rebuild the local queue from the clicked labelled row onward without
+/// truncating the tail past the 30-row display/hydration cap.
+fn local_queue_jump_uris(labelled: &[TrackRow], all_uris: &[String], index: usize) -> Vec<String> {
+    let mut uris: Vec<String> = labelled
+        .iter()
+        .skip(index)
+        .map(|t| t.uri.clone())
+        .filter(|u| !u.is_empty())
+        .collect();
+    if labelled.len() < all_uris.len() {
+        uris.extend(
+            all_uris
+                .iter()
+                .skip(labelled.len())
+                .filter(|u| !u.is_empty())
+                .cloned(),
+        );
+    }
+    uris
+}
+
 impl State {
     /// Jump within the current queue: loads the queue from the clicked row onward on
     /// the current target instead of replacing playback with a one-track list.
@@ -17,13 +38,7 @@ impl State {
         if self.is_local_target() {
             // Jump by the LABELLED rows (queue_tracks), not live queue_uris, so
             // a queue shift while the popover is open can't retarget the click.
-            let uris: Vec<String> = self
-                .queue_tracks
-                .iter()
-                .skip(index)
-                .map(|t| t.uri.clone())
-                .filter(|u| !u.is_empty())
-                .collect();
+            let uris = local_queue_jump_uris(&self.queue_tracks, &self.queue_uris, index);
             if uris.is_empty() {
                 return;
             }
@@ -288,5 +303,38 @@ impl State {
                 true
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_queue_jump_uris;
+    use crate::model::TrackRow;
+
+    fn row(uri: &str) -> TrackRow {
+        TrackRow {
+            id: uri.trim_start_matches("spotify:track:").to_string(),
+            uri: uri.to_string(),
+            title: String::new(),
+            artist: String::new(),
+            album_title: String::new(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms: 0,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        }
+    }
+
+    #[test]
+    fn queue_jump_keeps_uris_past_the_labelled_cap() {
+        let all: Vec<String> = (0..45).map(|i| format!("spotify:track:{i}")).collect();
+        let labelled: Vec<TrackRow> = all.iter().take(30).map(|u| row(u)).collect();
+        let out = local_queue_jump_uris(&labelled, &all, 28);
+        assert_eq!(out.len(), 17);
+        assert_eq!(out[0], "spotify:track:28");
+        assert_eq!(out[1], "spotify:track:29");
+        assert_eq!(out[2], "spotify:track:30");
+        assert_eq!(out[16], "spotify:track:44");
     }
 }

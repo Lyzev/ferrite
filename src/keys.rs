@@ -86,11 +86,14 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.play_track_in_context(&focused.context_uri.clone(), &focused.uri.clone());
         return true;
     }
-    if focused_key.is_some() && !row_active {
-        return false;
-    }
+    // Space belongs to a focused button/tab/slider; letter shortcuts and `/`
+    // stay global (only text fields suppress them, above).
+    let control_focused = focused_key.is_some() && !row_active;
     match &ev.key {
         Key::Text(t) if t == " " && !tx.key_repeat() => {
+            if control_focused {
+                return false;
+            }
             s.toggle_play();
             true
         }

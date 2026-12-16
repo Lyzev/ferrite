@@ -230,6 +230,10 @@ pub struct State {
     /// Local queue URIs from Spirc SetQueue events (metadata fetched lazily).
     pub queue_uris: Vec<String>,
     pub playback: PlaybackState,
+    /// System Reduce Motion preference, refreshed by the root view each frame.
+    pub reduce_motion: std::cell::Cell<bool>,
+    /// Set by the lyrics scroll observer when the user scrolls directly.
+    pub lyrics_scroll_input: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Last local playback session read from disk; restored paused once the
     /// first player poll reports nothing active elsewhere.
     pub(crate) pending_restore: Option<crate::playback::SavedSession>,
@@ -388,6 +392,8 @@ impl State {
             nav_history: Vec::new(),
             queue_uris: Vec::new(),
             playback: playback0,
+            reduce_motion: std::cell::Cell::new(false),
+            lyrics_scroll_input: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             pending_restore,
             target: crate::playback::Target::default(),
             player_tx: None,
@@ -877,6 +883,9 @@ impl State {
         self.target = crate::playback::Target::default();
         if let Some(tx) = self.player_tx.take() {
             crate::player::send(&tx, crate::player::PlayerCmd::Shutdown);
+            // Give librespot's cache writer a moment to finish before the
+            // account cache is removed, so a late write can't recreate it.
+            std::thread::sleep(Duration::from_millis(250));
         }
         self.devices.clear();
         self.devices_seq += 1;
@@ -941,6 +950,7 @@ impl State {
         self.settings.profile_name = None;
         self.settings.profile_id = None;
         self.settings.last_page = "home".to_string();
+        self.settings.lyrics_track_offsets.clear();
         self.pending_restore = None;
         self.playback.session_origin = None;
         self.playback.session_saved_at = None;

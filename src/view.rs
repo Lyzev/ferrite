@@ -11,6 +11,7 @@ use rune::{Cx, El, Tx, col, el, icon, row, text, text_input};
 use rune_kit::ScrollBar as _;
 
 pub fn root(s: &State, cx: &mut Cx<State>) -> El {
+    s.reduce_motion.set(cx.system_reduced_motion());
     // A popover opened from the keyboard takes focus into its first row
     // (layer popovers are otherwise last in Tab order); mouse opens keep
     // focus where it was. Applies to Account/Devices/Queue alike.
@@ -512,6 +513,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .label(p.name.clone())
                 .checked(active)
                 .focusable(true)
+                .press_on_return()
                 .focus_ring(2.0, 2.0, t.accent)
                 .w_full()
                 .h(32.0)
