@@ -281,6 +281,7 @@ pub fn scenes() -> &'static [Scene] {
                 227_000,
             );
             snapshot(s, track, true, false, RepeatMode::Off, 65);
+            s.ensure_lyrics_art();
             s.lyrics = LyricsState {
                 open: true,
                 track_id: Some("t1".to_string()),

@@ -319,6 +319,53 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             .wrap(),
         );
 
+    let lyrics = col()
+        .gap(12.0)
+        .padding(16.0)
+        .radius(10.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .child(switch_row(
+            "Show cover art",
+            s.settings.lyrics_show_cover,
+            |s: &mut State| {
+                s.settings.lyrics_show_cover = !s.settings.lyrics_show_cover;
+                crate::store::save_settings(&s.settings.clone());
+                s.ensure_lyrics_art();
+            },
+        ))
+        .child(switch_row(
+            "Blurred cover backdrop",
+            s.settings.lyrics_blur_backdrop,
+            |s: &mut State| {
+                s.settings.lyrics_blur_backdrop = !s.settings.lyrics_blur_backdrop;
+                crate::store::save_settings(&s.settings.clone());
+                s.ensure_lyrics_art();
+            },
+        ))
+        .child(switch_row(
+            "Glow active line",
+            s.settings.lyrics_glow_active,
+            |s: &mut State| {
+                s.settings.lyrics_glow_active = !s.settings.lyrics_glow_active;
+                crate::store::save_settings(&s.settings.clone());
+            },
+        ))
+        .child(switch_row(
+            "Animate active lyrics",
+            s.settings.lyrics_animate_active,
+            |s: &mut State| {
+                s.settings.lyrics_animate_active = !s.settings.lyrics_animate_active;
+                crate::store::save_settings(&s.settings.clone());
+            },
+        ))
+        .child(
+            text("Visuals for the lyrics panel. Animated characters follow the active synced line while music is playing and respect Reduce Motion.")
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_faint)
+                .wrap(),
+        );
+
     let name = s.display_name.clone().unwrap_or_default();
     let mut sign_out_btn = el()
         .key("sign-out")
@@ -492,6 +539,8 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 .child(general)
                 .child(crate::widgets::section_title("Audio", t))
                 .child(audio)
+                .child(crate::widgets::section_title("Lyrics", t))
+                .child(lyrics)
                 .child(crate::widgets::section_title("Keyboard", t))
                 .child(keyboard)
                 .child(crate::widgets::section_title("About", t))
