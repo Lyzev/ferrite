@@ -6,6 +6,7 @@ use crate::model::{TrackRow, fmt_duration};
 use crate::state::{Detail, ListKind, State, TrackMenu};
 use crate::theme::{Theme, ty};
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+use rune_kit::ScrollBar as _;
 
 pub fn column_header(t: &Theme, show_album: bool) -> El {
     row()
@@ -132,6 +133,7 @@ pub fn tracklist(
             stick_bottom: false,
         })
         .child(rows)
+        .scroll_bar_styled(crate::theme::scroll_style(t))
 }
 
 /// Non-virtual column of rows (search results are capped at 10 — virtualization never

@@ -9,6 +9,7 @@ use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::widgets;
 use rune::{El, LineCap, Path, ScrollSpec, Shape, canvas, col, el, row, text, text_input};
+use rune_kit::ScrollBar as _;
 
 fn fmt_freq(f: f64) -> String {
     if f >= 1000.0 {
@@ -537,6 +538,7 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             stick_bottom: false,
         })
         .child(content)
+        .scroll_bar_styled(crate::theme::scroll_style(t))
 }
 
 const CURVE_W: f32 = 632.0;

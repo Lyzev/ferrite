@@ -8,6 +8,7 @@ use crate::theme::{Theme, ty};
 use crate::tracklist;
 use crate::widgets;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
+use rune_kit::ScrollBar as _;
 
 pub(crate) fn header(title: &str, meta: String, t: &Theme) -> El {
     let mut out = col()
@@ -75,6 +76,7 @@ pub(crate) fn virtual_list(
     s: &State,
     kind: ListKind,
     keys: Vec<String>,
+    t: &Theme,
     scroll_key: &'static str,
     build: impl Fn(&State, usize) -> El + 'static,
 ) -> El {
@@ -101,6 +103,7 @@ pub(crate) fn virtual_list(
             stick_bottom: false,
         })
         .child(rows)
+        .scroll_bar_styled(crate::theme::scroll_style(t))
 }
 
 pub fn liked_page(s: &State, t: &Theme) -> El {
@@ -378,6 +381,7 @@ pub fn playlists_page(s: &State, t: &Theme) -> El {
             s,
             ListKind::Playlists,
             keys,
+            t,
             "playlists-scroll",
             move |s: &State, i| {
                 let p = &s.playlists[i];
@@ -419,6 +423,7 @@ pub fn albums_page(s: &State, t: &Theme) -> El {
             s,
             ListKind::Albums,
             keys,
+            t,
             "albums-scroll",
             move |s: &State, i| {
                 let a = &s.albums[i];
@@ -460,6 +465,7 @@ pub fn artists_page(s: &State, t: &Theme) -> El {
             s,
             ListKind::Artists,
             keys,
+            t,
             "artists-scroll",
             move |s: &State, i| {
                 let a = &s.artists[i];
@@ -762,5 +768,5 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         .padding(24.0)
         .gap(16.0)
         .child(header("Home", String::new(), t))
-        .child(sections)
+        .child(sections.scroll_bar_styled(crate::theme::scroll_style(t)))
 }

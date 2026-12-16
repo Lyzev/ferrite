@@ -5,6 +5,7 @@ use crate::theme::{Theme, ty};
 use crate::tracklist;
 use crate::widgets;
 use rune::{El, ScrollSpec, col, el, row, text, text_input};
+use rune_kit::ScrollBar as _;
 
 fn chip(s_filter: u8, n: u8, label: &'static str, t: &Theme) -> El {
     let active = s_filter == n;
@@ -470,5 +471,5 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         sections = sections.child(more);
     }
 
-    body.child(sections)
+    body.child(sections.scroll_bar_styled(crate::theme::scroll_style(t)))
 }

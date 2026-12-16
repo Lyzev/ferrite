@@ -87,6 +87,16 @@ pub fn kit(t: &Theme) -> Kit {
     k
 }
 
+/// Scroll bar style matching Ferrite's palette: a slim always-visible pill while
+/// content overflows, brightening and widening under the pointer.
+pub fn scroll_style(t: &Theme) -> rune_kit::ScrollBarStyle {
+    rune_kit::ScrollBarStyle::from_kit(&kit(t))
+        .thumb(t.text_faint)
+        .thumb_hover(t.text_secondary)
+        .thumb_press(t.accent)
+        .always_visible()
+}
+
 pub mod ty {
     use super::TextStyle;
     pub const PAGE_TITLE: TextStyle = TextStyle::new(32.0, 650.0).lh(36.0);
