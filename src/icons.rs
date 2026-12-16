@@ -127,6 +127,14 @@ pub const X: Icon = line(
     "x",
     r#"<path d="M18 6 6 18M6 6l12 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
+pub const PIN: Icon = line(
+    "pin",
+    r#"<path d="M9 3h6l-1 5 3 3v2H7v-2l3-3-1-5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 13v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+pub const PIN_FILLED: Icon = line(
+    "pin-filled",
+    r#"<path fill="currentColor" stroke="none" d="M9 3h6l-1 5 3 3v2H7v-2l3-3-1-5Z"/><path d="M12 13v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
 pub const CLOCK: Icon = line(
     "clock",
     r#"<circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="1.8"/><path d="M12 6v6l4 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
