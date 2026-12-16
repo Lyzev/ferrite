@@ -91,6 +91,8 @@ pub fn kit(t: &Theme) -> Kit {
 /// content overflows, brightening and widening under the pointer.
 pub fn scroll_style(t: &Theme) -> rune_kit::ScrollBarStyle {
     rune_kit::ScrollBarStyle::from_kit(&kit(t))
+        .width(3.0)
+        .hover_width(4.5)
         .thumb(t.text_faint)
         .thumb_hover(t.text_secondary)
         .thumb_press(t.accent)
