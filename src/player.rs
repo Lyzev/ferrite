@@ -87,7 +87,10 @@ pub fn send(tx: &CmdSender, cmd: PlayerCmd) {
 }
 
 fn volume_u16(v: f32) -> u16 {
-    (v.clamp(0.0, 1.0).powi(2) * u16::MAX as f32) as u16
+    // librespot's SoftMixer (VolumeCtrl::Log, 60 dB) applies the perceptual
+    // loudness curve itself, so feed it linear 0..1. Squaring here as well
+    // double-curved the slider (50% became ~-45 dB, almost silent).
+    (v.clamp(0.0, 1.0) * u16::MAX as f32).round() as u16
 }
 
 struct Built {
@@ -781,5 +784,17 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
             load_seq,
         )),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::volume_u16;
+
+    #[test]
+    fn volume_percent_maps_linearly_to_mixer_u16() {
+        assert_eq!(volume_u16(0.0), 0);
+        assert_eq!(volume_u16(0.5), 32768);
+        assert_eq!(volume_u16(1.0), u16::MAX);
     }
 }
