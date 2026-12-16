@@ -95,8 +95,26 @@ pub struct DetailCacheEntry {
     pub saved_at: u64,
     pub detail: Detail,
     /// Server raw offset the cached tracks were fetched up to (load-more resumes here).
-    #[serde(default)]
+    /// Required: legacy entries without it fail to parse (cache miss) rather than
+    /// resuming load-more at offset 0 and duplicating tracks.
     pub next_offset: u32,
+}
+
+/// Detail prefetch bookkeeping, all behind one mutex. Kinds: 0 playlist, 1 album,
+/// 2 artist. Sets are keyed by owned id and queried with &str (no per-check clone).
+#[derive(Default)]
+pub struct DetailPrefetch {
+    /// Rows of the current viewport waiting behind the concurrency cap (FIFO).
+    pub queue: std::collections::VecDeque<(u8, String)>,
+    pub in_flight: [std::collections::HashSet<String>; 3],
+    /// Warm or attempted this session: never refetch on re-reports/failure.
+    pub done: [std::collections::HashSet<String>; 3],
+    /// Visible window awaiting the dwell debounce: (kind, start, end, due).
+    pub pending: Option<(u8, usize, usize, Instant)>,
+    /// A coalesced dwell timer task is currently waiting to fire.
+    pub timer_scheduled: bool,
+    /// Bumped on sign-out so in-flight landings from the old session are dropped.
+    pub epoch: u64,
 }
 
 /// Memoized track-list snapshot: (source ptr, len, version, rows).
@@ -157,13 +175,8 @@ pub struct State {
     pub liked_writer:
         std::sync::Mutex<Option<std::sync::mpsc::Sender<crate::library::LikedSaveMsg>>>,
     pub liked_blob: std::cell::RefCell<LikedBlob>,
-    /// Detail prefetches in flight: (kind, id), kind 0=playlist 1=album 2=artist.
-    pub detail_prefetching: std::sync::Mutex<std::collections::HashSet<(u8, String)>>,
-    /// Detail prefetches queued behind the concurrency cap (FIFO).
-    pub detail_prefetch_queue:
-        std::sync::Mutex<std::collections::VecDeque<(u8, String)>>,
-    /// Details already warm this session (prefetch landed or disk cache hit).
-    pub detail_prefetch_done: std::sync::Mutex<std::collections::HashSet<(u8, String)>>,
+    /// Detail prefetch queue/in-flight/done bookkeeping (single mutex).
+    pub prefetch: std::sync::Mutex<DetailPrefetch>,
     /// Liked disk-cache load (async): in flight / attempted this session.
     pub liked_cache_loading: bool,
     pub liked_cache_done: bool,
@@ -307,9 +320,7 @@ impl State {
             liked_cache_seq: 0,
             liked_writer: std::sync::Mutex::new(None),
             liked_blob: std::cell::RefCell::new(None),
-            detail_prefetching: std::sync::Mutex::new(std::collections::HashSet::new()),
-            detail_prefetch_queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            detail_prefetch_done: std::sync::Mutex::new(std::collections::HashSet::new()),
+            prefetch: std::sync::Mutex::new(DetailPrefetch::default()),
             liked_cache_loading: false,
             liked_cache_done: false,
             liked_total: 0,
@@ -575,6 +586,7 @@ impl State {
     // -- navigation & library loads --------------------------------------------
 
     pub fn open_page(&mut self, page: Page) {
+        self.reset_prefetch_view();
         self.context_menu = None;
         self.status = None;
         self.status_set_at = None;
@@ -710,18 +722,19 @@ impl State {
         self.liked_cache_done = false;
         self.liked_cache_seq += 1;
         self.detail_gen += 1;
-        self.detail_prefetching
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.detail_prefetch_queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.detail_prefetch_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        {
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            pre.epoch += 1;
+            pre.queue.clear();
+            pre.pending = None;
+            pre.timer_scheduled = false;
+            for set in &mut pre.in_flight {
+                set.clear();
+            }
+            for set in &mut pre.done {
+                set.clear();
+            }
+        }
         self.albums.clear();
         self.artists.clear();
         self.detail = None;

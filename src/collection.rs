@@ -1,6 +1,21 @@
 use crate::model::*;
 use crate::state::{Detail, ListKind, Page, State};
 use std::ops::Range;
+use std::time::{Duration, Instant};
+
+/// Rows must stay on screen this long before their detail is prefetched:
+/// fast scrolling sweeps issue no requests.
+const PREFETCH_DWELL: Duration = Duration::from_millis(350);
+/// Concurrent detail prefetches (each is 1-2 GETs).
+const PREFETCH_MAX: usize = 2;
+
+fn prefetch_tag(kind: u8) -> &'static str {
+    match kind {
+        0 => "playlist",
+        1 => "album",
+        _ => "artist",
+    }
+}
 
 fn detail_cache_name(kind: &str, id: &str) -> String {
     format!("detail-{kind}-{id}")
@@ -65,6 +80,7 @@ impl State {
     }
 
     fn begin_detail(&mut self, is_artist: bool) {
+        self.reset_prefetch_view();
         self.detail_next_offset = 0;
         self.detail_gen += 1;
         self.popover = None;
@@ -168,101 +184,205 @@ impl State {
         self.open_page(target);
     }
 
-    /// Warm the disk detail cache for a likely click (visible list rows):
-    /// deduped, at most 2 concurrent, first page only. Landing persists to
-    /// disk only -- it never touches the visible detail.
-    pub(crate) fn prefetch_detail(&self, kind: u8, id: String) {
-        let tag = match kind {
-            0 => "playlist",
-            1 => "album",
-            _ => "artist",
-        };
-        if self
-            .detail_prefetch_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(kind, id.clone()))
-        {
+    /// Cancel queued/pending prefetches for the list being left (in-flight
+    /// requests may still finish and warm the disk cache).
+    pub(crate) fn reset_prefetch_view(&self) {
+        let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        pre.queue.clear();
+        pre.pending = None;
+    }
+
+    /// Record the visible window and arm the coalesced dwell timer; the
+    /// window is enqueued only if it stays put. Queued rows from a previous
+    /// window are dropped -- the queue never becomes a scroll-away backlog.
+    fn note_prefetch_window(&self, kind: u8, start: usize, end: usize) {
+        let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+        pre.queue.clear();
+        pre.pending = Some((kind, start, end, Instant::now() + PREFETCH_DWELL));
+        if pre.timer_scheduled {
             return;
         }
-        if self
-            .detail_prefetching
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&(kind, id.clone()))
-        {
-            return;
-        }
-        {
-            let mut queue = self
-                .detail_prefetch_queue
+        pre.timer_scheduled = true;
+        let epoch = pre.epoch;
+        drop(pre);
+        self.arm_prefetch_timer(PREFETCH_DWELL, epoch);
+    }
+
+    /// One coalesced timer task per pending window (never one per scroll
+    /// report): lands via `update_if`, re-arms itself if a newer window
+    /// arrived while it slept.
+    fn arm_prefetch_timer(&self, delay: Duration, epoch: u64) {
+        let Some(handle) = self.handle() else {
+            self.prefetch
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if queue.contains(&(kind, id.clone())) {
-                return;
+                .unwrap_or_else(|e| e.into_inner())
+                .timer_scheduled = false;
+            return;
+        };
+        let spawned = rune::task::spawn_after("ferrite-prefetch-timer", delay, move || {
+            handle.update_if(move |s, _| s.prefetch_timer_land(epoch));
+        });
+        if spawned.is_err() {
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            if pre.epoch == epoch {
+                pre.timer_scheduled = false;
             }
+        }
+    }
+
+    fn prefetch_timer_land(&mut self, epoch: u64) -> bool {
+        let due = {
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            if pre.epoch != epoch {
+                return false;
+            }
+            match pre.pending {
+                Some((kind, start, end, at)) => {
+                    let now = Instant::now();
+                    if now < at {
+                        drop(pre);
+                        self.arm_prefetch_timer(at - now, epoch);
+                        return false;
+                    }
+                    pre.pending = None;
+                    pre.timer_scheduled = false;
+                    Some((kind, start, end))
+                }
+                None => {
+                    pre.timer_scheduled = false;
+                    return false;
+                }
+            }
+        };
+        if let Some((kind, start, end)) = due {
+            self.enqueue_prefetch_window(kind, start, end);
+        }
+        false
+    }
+
+    fn mark_detail_done(&self, kind: u8, id: &str) {
+        self.prefetch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .done[kind as usize]
+            .insert(id.to_string());
+    }
+
+    /// Enqueue the still-visible, never-seen cold rows (first page only),
+    /// then drain through the concurrency cap.
+    fn enqueue_prefetch_window(&mut self, kind: u8, start: usize, end: usize) {
+        let ids: Vec<String> = match (self.page, kind) {
+            (Page::Playlists, 0) => {
+                let lo = start.min(self.playlists.len());
+                let hi = end.min(self.playlists.len());
+                self.playlists[lo..hi].iter().map(|p| p.id.clone()).collect()
+            }
+            (Page::Albums, 1) => {
+                let lo = start.min(self.albums.len());
+                let hi = end.min(self.albums.len());
+                self.albums[lo..hi].iter().map(|a| a.id.clone()).collect()
+            }
+            (Page::Artists, 2) => {
+                let lo = start.min(self.artists.len());
+                let hi = end.min(self.artists.len());
+                self.artists[lo..hi].iter().map(|a| a.id.clone()).collect()
+            }
+            _ => return,
+        };
+        let tag = prefetch_tag(kind);
+        let mut to_queue = Vec::new();
+        {
+            let pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            let k = kind as usize;
+            for id in ids {
+                if pre.done[k].contains(&id) || pre.in_flight[k].contains(&id) {
+                    continue;
+                }
+                to_queue.push(id);
+            }
+        }
+        // Filesystem stats outside the lock, only for never-seen visible rows.
+        let mut warm = Vec::new();
+        let mut cold = Vec::new();
+        for id in to_queue {
             if detail_cache_exists(tag, &id) {
-                drop(queue);
-                self.mark_detail_done(kind, &id);
-                return;
+                warm.push(id);
+            } else {
+                cold.push(id);
             }
-            queue.push_back((kind, id));
+        }
+        {
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            let k = kind as usize;
+            for id in warm {
+                pre.done[k].insert(id);
+            }
+            for id in cold {
+                if !pre.done[k].contains(&id) && !pre.in_flight[k].contains(&id) {
+                    pre.queue.push_back((kind, id));
+                }
+            }
         }
         self.drain_prefetch_queue();
     }
 
-    fn mark_detail_done(&self, kind: u8, id: &str) {
-        self.detail_prefetch_done
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((kind, id.to_string()));
+    /// Landing for a prefetch task: drop stale-session results, mark attempted
+    /// (success or failure) so re-reports never refetch in a loop, persist the
+    /// first page, then free the slot for the next queued row.
+    fn prefetch_landing(
+        &mut self,
+        epoch: u64,
+        kind: u8,
+        id: &str,
+        result: Option<(Detail, u32)>,
+    ) -> bool {
+        {
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            if pre.epoch != epoch {
+                return false;
+            }
+            let k = (kind as usize).min(2);
+            pre.in_flight[k].remove(id);
+            pre.done[k].insert(id.to_string());
+        }
+        if let Some((detail, next_offset)) = result {
+            save_detail_cache(prefetch_tag(kind), id, &detail, next_offset);
+        }
+        self.drain_prefetch_queue();
+        false
     }
 
-    /// Spawn queued prefetches up to the concurrency cap. Called on enqueue
-    /// and from each landing (which frees a slot without any view change,
-    /// hence `false` — no redraw needed for bookkeeping + disk writes).
+    /// Spawn queued prefetches up to the concurrency cap. Called after
+    /// enqueue and from each landing (no view change -> returns false).
     fn drain_prefetch_queue(&self) {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
         loop {
             let next = {
-                let done = self
-                    .detail_prefetch_done
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let mut flight = self
-                    .detail_prefetching
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if flight.len() >= 2 {
+                let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+                if pre.in_flight.iter().map(|s| s.len()).sum::<usize>() >= PREFETCH_MAX {
                     break;
                 }
-                let mut queue = self
-                    .detail_prefetch_queue
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
                 let mut picked = None;
-                while let Some(candidate) = queue.pop_front() {
-                    if !done.contains(&candidate) && !flight.contains(&candidate) {
-                        flight.insert(candidate.clone());
-                        picked = Some(candidate);
-                        break;
+                while let Some((kind, id)) = pre.queue.pop_front() {
+                    let k = (kind as usize).min(2);
+                    if pre.done[k].contains(&id) || pre.in_flight[k].contains(&id) {
+                        continue;
                     }
+                    pre.in_flight[k].insert(id.clone());
+                    picked = Some((kind, id, pre.epoch));
+                    break;
                 }
                 picked
             };
-            let Some((kind, id)) = next else {
+            let Some((kind, id, epoch)) = next else {
                 break;
             };
-            let tag = match kind {
-                0 => "playlist",
-                1 => "album",
-                _ => "artist",
-            };
+            let key = (kind, id.clone());
             let api = api.clone();
             let handle = handle.clone();
-            let _ = rune::task::spawn("ferrite-prefetch", move || {
+            let spawned = rune::task::spawn("ferrite-prefetch", move || {
                 let result: Option<(Detail, u32)> = match kind {
                     0 => api.playlist(&id, 0).ok().map(|page| {
                         let next = page.raw_count;
@@ -308,19 +428,18 @@ impl State {
                         })
                         .ok(),
                 };
-                handle.update_if(move |s, _| {
-                    s.detail_prefetching
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&(kind, id.clone()));
-                    if let Some((detail, next_offset)) = result {
-                        save_detail_cache(tag, &id, &detail, next_offset);
-                        s.mark_detail_done(kind, &id);
-                    }
-                    s.drain_prefetch_queue();
-                    false
-                });
+                handle.update_if(move |s, _| s.prefetch_landing(epoch, kind, &id, result));
             });
+            if spawned.is_err() {
+                // Out of threads: mark this row attempted, drop the batch and
+                // stop (never leak an in-flight slot / spin on spawn errors).
+                let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+                let k = (key.0 as usize).min(2);
+                pre.in_flight[k].remove(&key.1);
+                pre.done[k].insert(key.1);
+                pre.queue.clear();
+                break;
+            }
         }
     }
 
@@ -668,25 +787,13 @@ impl State {
             }
             return false;
         }
-        // Warm detail caches for rows entering the viewport (deduped, max 2
-        // concurrent inside prefetch_detail): clicking one then renders from
-        // disk/memory instead of waiting on the network.
+        // Warm detail caches for rows that dwell in the viewport: clicking
+        // one then renders from disk instead of waiting on the network.
+        // Debounced in poll (PREFETCH_DWELL) so scroll sweeps stay request-free.
         match kind {
-            ListKind::Playlists => {
-                for p in &self.playlists[range.clone()] {
-                    self.prefetch_detail(0, p.id.clone());
-                }
-            }
-            ListKind::Albums => {
-                for a in &self.albums[range.clone()] {
-                    self.prefetch_detail(1, a.id.clone());
-                }
-            }
-            ListKind::Artists => {
-                for a in &self.artists[range.clone()] {
-                    self.prefetch_detail(2, a.id.clone());
-                }
-            }
+            ListKind::Playlists => self.note_prefetch_window(0, range.start, range.end),
+            ListKind::Albums => self.note_prefetch_window(1, range.start, range.end),
+            ListKind::Artists => self.note_prefetch_window(2, range.start, range.end),
             _ => {}
         }
         let art_requests: Vec<(String, f32)> = match kind {
