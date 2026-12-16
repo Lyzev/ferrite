@@ -89,7 +89,7 @@ fn metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
             Value::from(format!("spotify:track:{}", snap.track_id)),
         );
         if !snap.art_url.is_empty() {
-            put("xesam:artUrl", Value::from(snap.art_url.clone()));
+            put("mpris:artUrl", Value::from(snap.art_url.clone()));
         }
     }
     m
@@ -412,5 +412,28 @@ async fn serve(handle: AppHandle<State>, snap: SharedSnapshot) -> zbus::Result<(
                 )
                 .await?;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_uses_standard_mpris_art_key() {
+        let snap = MprisSnapshot {
+            title: "Track".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            art_url: "https://i.scdn.co/image/abc".to_string(),
+            track_id: "trackid123".to_string(),
+            duration_ms: 200_000,
+            ..Default::default()
+        };
+        let meta = metadata_map(&snap);
+        assert!(meta.contains_key("mpris:artUrl"));
+        assert!(!meta.contains_key("xesam:artUrl"));
+        assert!(meta.contains_key("mpris:trackid"));
+        assert!(meta.contains_key("mpris:length"));
     }
 }
