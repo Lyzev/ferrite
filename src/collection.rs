@@ -463,12 +463,21 @@ impl State {
                 Detail::Playlist { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
                 _ => Vec::new(),
             };
+            let header_url = match &cached {
+                Detail::Playlist { images, .. } => {
+                    pick_image(images, crate::detail::DETAIL_ART_MIN_WIDTH)
+                }
+                _ => None,
+            };
             self.detail_gen += 1;
             self.detail_next_offset = entry.next_offset;
             self.mark_detail_done(0, &id);
             self.detail = Some(cached);
             self.detail_loading = false;
             self.version += 1;
+            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
+                self.art.request(&url, 168.0, &handle);
+            }
             self.request_like_states(uris);
         } else {
             self.detail = None;
@@ -491,7 +500,8 @@ impl State {
                         s.detail_pending = None;
                         s.detail_next_offset = page.raw_count;
                         let uris: Vec<String> = page.tracks.iter().map(|t| t.uri.clone()).collect();
-                        let header_url = pick_image(&page.images, 300);
+                        let header_url =
+                            pick_image(&page.images, crate::detail::DETAIL_ART_MIN_WIDTH);
                         let detail = Detail::Playlist {
                             id: id.clone(),
                             name: page.name,
@@ -536,12 +546,21 @@ impl State {
                 Detail::Album { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
                 _ => Vec::new(),
             };
+            let header_url = match &cached {
+                Detail::Album { album, .. } => {
+                    pick_image(&album.images, crate::detail::DETAIL_ART_MIN_WIDTH)
+                }
+                _ => None,
+            };
             self.detail_gen += 1;
             self.detail_next_offset = entry.next_offset;
             self.mark_detail_done(1, &id);
             self.detail = Some(cached);
             self.detail_loading = false;
             self.version += 1;
+            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
+                self.art.request(&url, 168.0, &handle);
+            }
             self.request_like_states(uris);
         } else {
             self.detail = None;
@@ -564,7 +583,8 @@ impl State {
                         s.detail_pending = None;
                         s.detail_next_offset = page.raw_count;
                         let total = page.album.total_tracks;
-                        let header_url = pick_image(&page.album.images, 300);
+                        let header_url =
+                            pick_image(&page.album.images, crate::detail::DETAIL_ART_MIN_WIDTH);
                         let detail = Detail::Album {
                             album: page.album,
                             total,
@@ -606,12 +626,21 @@ impl State {
         self.page = Page::Detail;
         // Cache-first (see open_playlist): instant render, async revalidate.
         if let Some(entry) = load_detail_cache("artist", &id) {
+            let header_url = match &entry.detail {
+                Detail::Artist { artist, .. } => {
+                    pick_image(&artist.images, crate::detail::DETAIL_ART_MIN_WIDTH)
+                }
+                _ => None,
+            };
             self.detail_gen += 1;
             self.detail_next_offset = entry.next_offset;
             self.mark_detail_done(2, &id);
             self.detail = Some(entry.detail);
             self.detail_loading = false;
             self.version += 1;
+            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
+                self.art.request(&url, 168.0, &handle);
+            }
         } else {
             self.detail = None;
             self.detail_loading = true;
@@ -637,7 +666,8 @@ impl State {
                     Ok((artist, albums, total, raw)) => {
                         s.detail_pending = None;
                         s.detail_next_offset = raw;
-                        let header_url = pick_image(&artist.images, 300);
+                        let header_url =
+                            pick_image(&artist.images, crate::detail::DETAIL_ART_MIN_WIDTH);
                         let detail = Detail::Artist {
                             artist,
                             albums,

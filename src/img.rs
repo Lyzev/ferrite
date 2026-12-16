@@ -11,6 +11,12 @@ use std::collections::{HashMap, HashSet, VecDeque};
 pub struct ArtStore {
     pub images: HashMap<String, rune::Image>,
     pub pending: HashSet<String>,
+    /// Logical point size each cached image was decoded for, so a later
+    /// larger display of the same URL (e.g. list row -> detail header)
+    /// triggers a higher-resolution decode instead of stretching the thumb.
+    sizes: HashMap<String, f32>,
+    /// Largest requested size for URLs currently queued or in flight.
+    targets: HashMap<String, f32>,
     order: VecDeque<String>,
     queue: VecDeque<(String, f32)>,
     in_flight: usize,
@@ -33,24 +39,43 @@ impl ArtStore {
         }
     }
 
-    /// Queue a fetch for `url` decoded at `size_pt` points. No-op if present/pending.
+    /// Queue a fetch for `url` decoded at `size_pt` points. No-op if the
+    /// image already exists at least this large or a matching fetch is
+    /// already queued/in flight; upgrades to a larger decode when needed.
     pub fn request(&mut self, url: &str, size_pt: f32, handle: &AppHandle<State>) {
-        if url.is_empty() || self.images.contains_key(url) || !self.pending.insert(url.to_string())
-        {
+        if url.is_empty() || size_pt <= 0.0 {
             return;
         }
+        if self.pending.contains(url) {
+            let target = self.targets.get(url).copied().unwrap_or(0.0);
+            if size_pt > target + 0.01 {
+                // A queued/in-flight decode will notice the larger target
+                // when it lands (or use it when dequeued).
+                self.targets.insert(url.to_string(), size_pt);
+            }
+            return;
+        }
+        let decoded = self.sizes.get(url).copied().unwrap_or(0.0);
+        if self.images.contains_key(url) && size_pt <= decoded + 0.01 {
+            return;
+        }
+        self.pending.insert(url.to_string());
+        self.targets.insert(url.to_string(), size_pt);
         self.queue.push_back((url.to_string(), size_pt));
         self.pump(handle);
     }
 
     fn pump(&mut self, handle: &AppHandle<State>) {
         while self.in_flight < MAX_ART_FETCHES {
-            let Some((url, size_pt)) = self.queue.pop_front() else {
+            let Some((url, queued_size)) = self.queue.pop_front() else {
                 break;
             };
             if !self.pending.contains(&url) {
                 continue;
             }
+            // The target may have been upgraded while this entry was queued.
+            let size_pt = self.targets.get(&url).copied().unwrap_or(queued_size);
+            let size_pt = size_pt.max(queued_size);
             self.in_flight += 1;
             let generation = self.generation;
             let clear_gen = store::clear_generation();
@@ -62,15 +87,28 @@ impl ArtStore {
                     if s.art.generation != generation {
                         return;
                     }
-                    s.art.pending.remove(&url);
                     s.art.in_flight = s.art.in_flight.saturating_sub(1);
-                    if let (Some(bytes), Some(cache)) = (bytes, s.art.cache.as_ref()) {
+                    let target = s.art.targets.get(&url).copied().unwrap_or(size_pt);
+                    let settled = if let (Some(bytes), Some(cache)) = (bytes, s.art.cache.as_ref())
+                    {
                         let img = cache.load_scaled(bytes, size_pt, 2.0);
                         if !s.art.images.contains_key(&url) {
                             s.art.order.push_back(url.clone());
                         }
-                        s.art.images.insert(url, img);
+                        s.art.images.insert(url.clone(), img);
+                        s.art.sizes.insert(url.clone(), size_pt);
                         s.art.evict();
+                        // A larger size was requested while this decode was in
+                        // flight: decode again from the already cached bytes.
+                        target <= size_pt + 0.01
+                    } else {
+                        true
+                    };
+                    if settled {
+                        s.art.pending.remove(&url);
+                        s.art.targets.remove(&url);
+                    } else {
+                        s.art.queue.push_back((url.clone(), target));
                     }
                     if let Some(handle) = s.handle() {
                         s.art.pump(&handle);
@@ -91,6 +129,7 @@ impl ArtStore {
                 break;
             };
             self.images.remove(&oldest);
+            self.sizes.remove(&oldest);
         }
     }
 
@@ -98,6 +137,8 @@ impl ArtStore {
         self.generation = self.generation.wrapping_add(1);
         self.images.clear();
         self.pending.clear();
+        self.sizes.clear();
+        self.targets.clear();
         self.order.clear();
         self.queue.clear();
         self.in_flight = 0;
