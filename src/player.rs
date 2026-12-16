@@ -46,6 +46,16 @@ pub enum PlayerCmd {
         offset_uri: Option<String>,
         seq: u64,
     },
+    Restore {
+        context: Option<String>,
+        tracks: Option<Vec<String>>,
+        offset_uri: Option<String>,
+        position_ms: u64,
+        shuffle: bool,
+        repeat_context: bool,
+        repeat_track: bool,
+        seq: u64,
+    },
     Play,
     Pause,
     Next,
@@ -700,6 +710,55 @@ async fn handle_cmd(
     match cmd {
         PlayerCmd::Restart(_) => Flow::Restart,
         PlayerCmd::Shutdown => Flow::Shutdown,
+        PlayerCmd::Restore {
+            context,
+            tracks,
+            offset_uri,
+            position_ms,
+            shuffle,
+            repeat_context,
+            repeat_track,
+            seq,
+        } => {
+            *thread_load_seq = seq;
+            *last_shuffle = shuffle;
+            *last_repeat_ctx = repeat_context;
+            *last_repeat_track = repeat_track;
+            activate(spirc, activated).await;
+            let position_ms = position_ms.min(u32::MAX as u64) as u32;
+            let load_cmd = PlayerCmd::Load {
+                context: context.clone(),
+                tracks: tracks.clone(),
+                offset_uri: offset_uri.clone(),
+                seq,
+            };
+            match handle_load(
+                spirc,
+                &load_cmd,
+                false,
+                position_ms,
+                shuffle,
+                repeat_context,
+                repeat_track,
+            )
+            .await
+            {
+                Ok(()) => {
+                    *last_track_uri =
+                        offset_uri.or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
+                    *last_position_ms = position_ms;
+                    *was_playing = false;
+                    *awaiting_playing = false;
+                    *load_retries = 0;
+                    *last_load = Some(load_cmd);
+                    last_queue_adds.clear();
+                    pending_queue_adds.clear();
+                    *thread_load_in_flight = true;
+                }
+                Err(e) => emit(handle, session, PlayerEvt::Failed(e, seq)),
+            }
+            Flow::Continue
+        }
         PlayerCmd::Load { seq, .. } => {
             *thread_load_seq = seq;
             activate(spirc, activated).await;

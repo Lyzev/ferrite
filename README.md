@@ -33,9 +33,11 @@ art are cached on disk and prefetched so browsing stays immediate.
   active-line glow, and karaoke-style animated active lyrics are in Settings → Lyrics. Lyrics
   come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
-- A private local cache of library data and art to stay within Spotify's personal-tier API
-  quotas. No telemetry, analytics, or tracking; lyrics lookups go only to the sources listed
-  below.
+- Remembers the last browsing page and restores the previous local queue/track paused on
+  launch when no other device is actively playing.
+- A private local cache of library data, details, art, and lyrics to stay within Spotify's
+  personal-tier API quotas, with bounded pruning of old/excess entries. No telemetry, analytics,
+  or tracking; lyrics lookups go only to the sources listed below.
 
 ## Requirements
 
@@ -126,7 +128,9 @@ player so GNOME/KDE media widgets and `playerctl` can control it.
 - Settings: `<config_dir>/ferrite/settings.json`
 - Credential-store fallback: `<config_dir>/ferrite/token.json` (mode `0600`)
 - Cache: `<cache_dir>/ferrite/` — library lists, cached detail pages, album art, cached lyrics,
-  librespot credentials, and a bounded librespot audio cache (256 MB).
+  the paused playback session, librespot credentials, and a bounded librespot audio cache
+  (256 MB). Old/excess detail and lyrics entries and least-recently-written art are pruned on
+  startup; librespot's audio cache has its own 256 MB cap.
 - `<config_dir>` is `~/.config` and `<cache_dir>` is `~/.cache` on Linux; `%APPDATA%` and
   `%LOCALAPPDATA%` on Windows.
 
@@ -173,6 +177,10 @@ cargo run -- --snap out.png --scene library
 ```
 
 Live scenes (`live-playlists`, `live-albums`, `live-artists`) require a stored token.
+
+## Security
+
+See [SECURITY.md](SECURITY.md) for the current dependency-advisory triage and risk notes.
 
 ## License
 

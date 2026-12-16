@@ -42,6 +42,10 @@ impl State {
                 self.playback.load_seq = prev_load_seq;
                 return;
             }
+            self.playback.session_origin = Some(crate::playback::SessionOrigin {
+                ui_context: None,
+                tracks: Some(uris.clone()),
+            });
             self.local_cmd(PlayerCmd::Load {
                 context: None,
                 tracks: Some(uris),

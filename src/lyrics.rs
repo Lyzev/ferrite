@@ -213,6 +213,23 @@ impl State {
         if let Some(url) = art_url {
             self.art.request(&url, 640.0, &handle);
         }
+        if let Some(doc) = sources::fresh_cached_lyrics(&track_id) {
+            // Fresh cache hits render immediately without a Loading flash or
+            // provider round-trip.
+            self.lyrics = LyricsState {
+                open,
+                full,
+                track_id: Some(track_id),
+                status: LyricsStatus::Ready,
+                synced: doc.synced,
+                instrumental: doc.instrumental,
+                source: doc.source,
+                lines: doc.lines,
+                ..Default::default()
+            };
+            self.version += 1;
+            return;
+        }
         self.lyrics = LyricsState {
             open,
             full,
@@ -767,7 +784,8 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             "No lyrics found",
             "This track isn't in LRCLIB, NetEase Cloud Music, or Lyrics.ovh.",
             t,
-        ),
+        )
+        .child(retry_button(t)),
         LyricsStatus::Error => {
             let msg = s
                 .lyrics

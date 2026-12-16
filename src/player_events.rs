@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 
 impl State {
     pub fn apply_player_event(&mut self, evt: PlayerEvt) {
+        let force_session_save = matches!(
+            &evt,
+            PlayerEvt::TrackStarted(..)
+                | PlayerEvt::Paused(..)
+                | PlayerEvt::Stopped(..)
+                | PlayerEvt::Seeked(..)
+                | PlayerEvt::Failed(..)
+        );
         // Local-thread events must never mutate the bar while a remote device
         // is targeted (late local Playing/Paused would overwrite remote state;
         // transfer-away also makes our spirc disconnect, whose Failed would
@@ -284,6 +292,7 @@ impl State {
                 }
             }
         }
+        self.persist_local_session(force_session_save);
         #[cfg(target_os = "linux")]
         self.publish_mpris();
     }

@@ -6,7 +6,7 @@ use crate::eq::{CustomPreset, EqSettings};
 use rand::RngCore;
 use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const SERVICE: &str = "dev.ferrite.spotify";
 const ACCOUNT: &str = "refresh";
@@ -60,6 +60,9 @@ pub struct Settings {
     pub lyrics_glow_active: bool,
     #[serde(default = "default_true")]
     pub lyrics_animate_active: bool,
+    /// Last top-level browsing page, restored on the next launch.
+    #[serde(default = "default_last_page")]
+    pub last_page: String,
 }
 
 fn default_device_name() -> String {
@@ -86,6 +89,10 @@ fn default_lyrics_width() -> f32 {
     300.0
 }
 
+fn default_last_page() -> String {
+    "home".to_string()
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -109,6 +116,7 @@ impl Default for Settings {
             lyrics_show_cover: true,
             lyrics_glow_active: true,
             lyrics_animate_active: true,
+            last_page: default_last_page(),
         }
     }
 }
@@ -496,6 +504,148 @@ pub fn clear_cache() {
     let _ = std::fs::remove_dir_all(cache_dir());
 }
 
+/// Remove one named JSON cache entry (e.g. the saved playback session).
+pub fn delete_json_cache(name: &str) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::fs::remove_file(cached_path(name));
+}
+
+/// Whether librespot already has cached playback credentials, so restoring a
+/// paused local session cannot unexpectedly open the OAuth browser prompt.
+pub fn local_credentials_present() -> bool {
+    cache_dir()
+        .join("librespot")
+        .join("credentials.json")
+        .is_file()
+}
+
+#[derive(Clone, Copy)]
+struct CacheLimits {
+    lyrics_max_files: usize,
+    lyrics_max_age_secs: u64,
+    detail_max_files: usize,
+    detail_max_age_secs: u64,
+    img_max_bytes: u64,
+    img_max_age_secs: u64,
+}
+
+const CACHE_LIMITS: CacheLimits = CacheLimits {
+    lyrics_max_files: 2000,
+    // Expired lyrics stay usable as an offline fallback for a while, then go.
+    lyrics_max_age_secs: 90 * 24 * 60 * 60,
+    detail_max_files: 300,
+    detail_max_age_secs: 90 * 24 * 60 * 60,
+    img_max_bytes: 64 * 1024 * 1024,
+    img_max_age_secs: 180 * 24 * 60 * 60,
+};
+
+/// Bound on-disk cache growth: drop old/excess lyrics and detail JSON plus
+/// least-recently-written album art. Never touches librespot's own cache.
+pub fn prune_cache() {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    prune_cache_dir(&cache_dir(), now_unix(), CACHE_LIMITS);
+}
+
+fn mtime_unix(modified: std::time::SystemTime) -> u64 {
+    modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn prune_prefixed_files(dir: &Path, prefix: &str, now: u64, max_age_secs: u64, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(prefix) || !name.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if now.saturating_sub(mtime_unix(modified)) > max_age_secs {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        kept.push((modified, path));
+    }
+    if kept.len() > max_files {
+        kept.sort_by_key(|(modified, _)| *modified);
+        let excess = kept.len() - max_files;
+        for (_, path) in kept.into_iter().take(excess) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn prune_images(dir: &Path, now: u64, max_bytes: u64, max_age_secs: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut kept: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+        if now.saturating_sub(mtime_unix(modified)) > max_age_secs {
+            let _ = std::fs::remove_file(&path);
+            continue;
+        }
+        kept.push((modified, meta.len(), path));
+    }
+    let mut total: u64 = kept.iter().map(|(_, len, _)| *len).sum();
+    if total > max_bytes {
+        kept.sort_by_key(|(modified, _, _)| *modified);
+        for (_, len, path) in kept {
+            if total <= max_bytes {
+                break;
+            }
+            let _ = std::fs::remove_file(path);
+            total = total.saturating_sub(len);
+        }
+    }
+}
+
+fn prune_cache_dir(dir: &Path, now: u64, limits: CacheLimits) {
+    prune_prefixed_files(
+        dir,
+        "lyrics-",
+        now,
+        limits.lyrics_max_age_secs,
+        limits.lyrics_max_files,
+    );
+    prune_prefixed_files(
+        dir,
+        "detail-",
+        now,
+        limits.detail_max_age_secs,
+        limits.detail_max_files,
+    );
+    prune_images(
+        &dir.join("img"),
+        now,
+        limits.img_max_bytes,
+        limits.img_max_age_secs,
+    );
+}
+
 /// Raw album-art bytes keyed by a stable FNV-1a hash of the URL (decode stays in img.rs;
 /// the cache stores exactly what the CDN sent).
 fn art_path(url: &str) -> PathBuf {
@@ -542,5 +692,67 @@ mod tests {
             0o700
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_at(path: &Path, bytes: &[u8], when: std::time::SystemTime) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
+
+    #[test]
+    fn cache_prune_bounds_old_and_excess_files_without_touching_librespot() {
+        let base = std::env::temp_dir().join(format!("ferrite-cache-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let now = 1_800_000_000u64;
+        let age = |days: u64| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(now.saturating_sub(days * 24 * 60 * 60))
+        };
+        let limits = CacheLimits {
+            lyrics_max_files: 2,
+            lyrics_max_age_secs: 90 * 24 * 60 * 60,
+            detail_max_files: 1,
+            detail_max_age_secs: 90 * 24 * 60 * 60,
+            img_max_bytes: 10,
+            img_max_age_secs: 180 * 24 * 60 * 60,
+        };
+        write_at(&base.join("lyrics-old.json"), b"x", age(100));
+        write_at(&base.join("lyrics-a.json"), b"x", age(3));
+        write_at(&base.join("lyrics-b.json"), b"x", age(2));
+        write_at(&base.join("lyrics-c.json"), b"x", age(1));
+        write_at(&base.join("detail-old.json"), b"x", age(100));
+        write_at(&base.join("detail-a.json"), b"x", age(2));
+        write_at(&base.join("detail-b.json"), b"x", age(1));
+        write_at(&base.join("img/old.bin"), &[0u8; 4], age(200));
+        write_at(&base.join("img/a.bin"), &[0u8; 4], age(3));
+        write_at(&base.join("img/b.bin"), &[0u8; 4], age(2));
+        write_at(&base.join("img/c.bin"), &[0u8; 4], age(1));
+        write_at(&base.join("librespot/credentials.json"), b"{}", age(500));
+        write_at(&base.join("playback-session.json"), b"{}", age(500));
+
+        prune_cache_dir(&base, now, limits);
+
+        assert!(!base.join("lyrics-old.json").exists());
+        assert!(!base.join("lyrics-a.json").exists());
+        assert!(base.join("lyrics-b.json").exists());
+        assert!(base.join("lyrics-c.json").exists());
+        assert!(!base.join("detail-old.json").exists());
+        assert!(!base.join("detail-a.json").exists());
+        assert!(base.join("detail-b.json").exists());
+        assert!(!base.join("img/old.bin").exists());
+        assert!(!base.join("img/a.bin").exists());
+        assert!(base.join("img/b.bin").exists());
+        assert!(base.join("img/c.bin").exists());
+        assert!(base.join("librespot/credentials.json").exists());
+        assert!(base.join("playback-session.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -49,6 +49,32 @@ pub enum Page {
     Detail,
 }
 
+impl Page {
+    fn saved_key(self) -> Option<&'static str> {
+        match self {
+            Page::Home => Some("home"),
+            Page::Liked => Some("liked"),
+            Page::Playlists => Some("playlists"),
+            Page::Albums => Some("albums"),
+            Page::Artists => Some("artists"),
+            Page::Search => Some("search"),
+            Page::Settings | Page::Eq | Page::Detail => None,
+        }
+    }
+
+    fn from_saved(key: &str) -> Option<Self> {
+        match key {
+            "home" => Some(Page::Home),
+            "liked" => Some(Page::Liked),
+            "playlists" => Some(Page::Playlists),
+            "albums" => Some(Page::Albums),
+            "artists" => Some(Page::Artists),
+            "search" => Some(Page::Search),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Pop {
     Devices,
@@ -204,6 +230,9 @@ pub struct State {
     /// Local queue URIs from Spirc SetQueue events (metadata fetched lazily).
     pub queue_uris: Vec<String>,
     pub playback: PlaybackState,
+    /// Last local playback session read from disk; restored paused once the
+    /// first player poll reports nothing active elsewhere.
+    pub(crate) pending_restore: Option<crate::playback::SavedSession>,
     pub target: crate::playback::Target,
     pub player_tx: Option<crate::player::CmdSender>,
     pub eq_params: crate::eq::SharedEq,
@@ -299,11 +328,14 @@ impl State {
         let eq_params = crate::eq::shared(&settings.eq);
         let mut playback0 = PlaybackState::default();
         playback0.volume = settings.volume;
+        let pending_restore =
+            store::load_json_cache::<crate::playback::SavedSession>("playback-session");
+        let page = Page::from_saved(&settings.last_page).unwrap_or(Page::Home);
         let client_id = env_client_id()
             .or_else(|| settings.client_id.clone())
             .unwrap_or_default();
         Self {
-            page: Page::Home,
+            page,
             display_name: None,
             product: String::new(),
             user_id: String::new(),
@@ -356,6 +388,7 @@ impl State {
             nav_history: Vec::new(),
             queue_uris: Vec::new(),
             playback: playback0,
+            pending_restore,
             target: crate::playback::Target::default(),
             player_tx: None,
             eq_params,
@@ -447,6 +480,7 @@ impl State {
     pub fn attach_setup(&mut self, waker: rune::Waker) {
         self.search.set_waker(waker.clone());
         self.art.attach_cache(rune::ImageCache::new(waker));
+        let _ = rune::task::spawn("ferrite-cache-prune", store::prune_cache);
     }
 
     pub fn dark(&self, system_dark: bool) -> bool {
@@ -683,6 +717,12 @@ impl State {
             self.nav_history.clear();
         }
         self.page = page;
+        if let Some(key) = page.saved_key()
+            && self.settings.last_page != key
+        {
+            self.settings.last_page = key.to_string();
+            store::save_settings(&self.settings);
+        }
         self.popover = None;
         match page {
             Page::Home => self.ensure_home(),
@@ -900,6 +940,10 @@ impl State {
         self.art.clear();
         self.settings.profile_name = None;
         self.settings.profile_id = None;
+        self.settings.last_page = "home".to_string();
+        self.pending_restore = None;
+        self.playback.session_origin = None;
+        self.playback.session_saved_at = None;
         store::save_settings(&self.settings);
         // Bump CLEAR_GEN before clearing cache so queued Liked saves from the
         // old session are discarded instead of resurrecting liked.json.

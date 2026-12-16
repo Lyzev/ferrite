@@ -661,6 +661,15 @@ fn fetch_remote(title: &str, artist: &str, album: &str, duration_ms: u64) -> Fet
     }
 }
 
+pub(crate) fn fresh_cached_lyrics(track_id: &str) -> Option<LyricsDoc> {
+    let cached = store::load_json_cache::<CachedLyrics>(&cache_name(track_id))?;
+    if store::now_unix().saturating_sub(cached.saved_at) < CACHE_TTL_SECS {
+        Some(cached.doc)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn load_lyrics(
     track_id: &str,
     title: &str,
