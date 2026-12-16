@@ -304,7 +304,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 .child(tracklist::simple_rows(
                     s,
                     &[tr],
-                    "",
+                    crate::playback::CONTEXT_SEARCH_TRACKS,
                     t,
                     true,
                     false,
@@ -324,7 +324,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 &r.tracks[track_start..track_start + shown]
                     .iter()
                     .collect::<Vec<_>>(),
-                "",
+                crate::playback::CONTEXT_SEARCH_TRACKS,
                 t,
                 true,
                 false,

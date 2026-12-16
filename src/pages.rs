@@ -696,7 +696,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
             .child(tracklist::simple_rows(
                 s,
                 &s.home_recent[..shown].iter().collect::<Vec<_>>(),
-                "",
+                crate::playback::CONTEXT_HOME_RECENT,
                 t,
                 true,
                 false,
@@ -818,7 +818,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
             .child(tracklist::simple_rows(
                 s,
                 &s.home_top_tracks[..shown].iter().collect::<Vec<_>>(),
-                "",
+                crate::playback::CONTEXT_HOME_TOP_TRACKS,
                 t,
                 true,
                 true,
