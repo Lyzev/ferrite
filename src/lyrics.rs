@@ -6,9 +6,24 @@ use crate::model::TrackRow;
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::{icons, store, widgets};
-use rune::{El, ScrollSpec, col, el, icon, row, text};
+use rune::tok::TextStyle;
+use rune::{Beat, Easing, El, ScrollSpec, Sequence, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 use std::time::{Duration, Instant};
+
+/// Per-character wave for the active synced line: each character is delayed by
+/// a fraction of the period so a gentle rise travels along the lyric.
+const SING_WAVE: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0),
+    Beat::new(0.20)
+        .translate(0.0, -2.6)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.46)
+        .translate(0.0, 0.0)
+        .easing(Easing::EASE_IN_OUT),
+    Beat::new(1.20).translate(0.0, 0.0),
+];
+const SING_WAVE_PERIOD: f64 = 1.20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum LyricsStatus {
@@ -43,13 +58,26 @@ impl State {
         self.lyrics.open = !self.lyrics.open;
         if !self.lyrics.open {
             self.lyrics.full = false;
-        } else if self.lyrics.status == LyricsStatus::Error {
-            // Let the user retry by opening again unless a cooldown is active.
-            if self.lyrics.cooldown_until.is_none() {
-                self.lyrics.status = LyricsStatus::Idle;
+        } else {
+            self.ensure_lyrics_art();
+            if self.lyrics.status == LyricsStatus::Error {
+                // Let the user retry by opening again unless a cooldown is active.
+                if self.lyrics.cooldown_until.is_none() {
+                    self.lyrics.status = LyricsStatus::Idle;
+                }
             }
         }
         self.version += 1;
+    }
+
+    /// Warm the high-resolution cover used by the lyrics backdrop and cover art.
+    pub fn ensure_lyrics_art(&mut self) {
+        let Some(url) = self.playback.track().and_then(|t| t.art(640)) else {
+            return;
+        };
+        if let Some(handle) = self.handle() {
+            self.art.request(&url, 640.0, &handle);
+        }
     }
 
     pub fn close_lyrics(&mut self) {
@@ -96,6 +124,7 @@ impl State {
         let Some(handle) = self.handle() else {
             return;
         };
+        let art_url = track.art(640);
         let track_id = track.id.clone();
         let title = track.title;
         let artist = track.artist;
@@ -103,6 +132,9 @@ impl State {
         let duration_ms = track.duration_ms;
         let open = self.lyrics.open;
         let full = self.lyrics.full;
+        if let Some(url) = art_url {
+            self.art.request(&url, 640.0, &handle);
+        }
         self.lyrics = LyricsState {
             open,
             full,
@@ -268,6 +300,195 @@ fn retry_button(t: &Theme) -> El {
         .on_press(|s: &mut State| s.retry_lyrics())
 }
 
+fn art_pixels<'a>(s: &'a State, track: &TrackRow) -> Option<&'a rune::Pixels> {
+    [640u32, 300, 96].into_iter().find_map(|width| {
+        let url = track.art(width)?;
+        s.art.image(&url).map(|img| img.pixels())
+    })
+}
+
+fn cover_art(pixels: Option<&rune::Pixels>, size: f32, radius: f32, t: &Theme) -> El {
+    let mut e = el()
+        .key("lyrics-cover")
+        .size(size, size)
+        .radius(radius)
+        .clip_rounded(radius)
+        .fill(t.art_placeholder)
+        .center();
+    match pixels {
+        Some(px) => e = e.pixels_fit(px, rune::SurfaceFit::Fill),
+        None => e = e.child(icon(&icons::MUSIC, size * 0.36).color(t.text_faint)),
+    }
+    e.shadow(8.0, 24.0, rune::Color::BLACK.alpha(0.35))
+}
+
+fn backdrop_layer(pixels: &rune::Pixels, t: &Theme, full: bool) -> El {
+    let sigma = if full { 42.0 } else { 28.0 };
+    let scrim: [(f32, rune::Color); 3] = if full {
+        [
+            (0.0, t.bg.alpha(0.20)),
+            (0.55, t.bg.alpha(0.34)),
+            (1.0, t.bg.alpha(0.66)),
+        ]
+    } else {
+        [
+            (0.0, t.bg.alpha(0.22)),
+            (0.55, t.bg.alpha(0.38)),
+            (1.0, t.bg.alpha(0.72)),
+        ]
+    };
+    col()
+        .key("lyrics-backdrop")
+        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .child(
+            el().key("lyrics-backdrop-img")
+                .pin(Some(-56.0), Some(-56.0), Some(-56.0), Some(-56.0))
+                .pixels_fit(pixels, rune::SurfaceFit::Fill)
+                .blur(sigma),
+        )
+        .child(
+            el().key("lyrics-backdrop-scrim")
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .linear_gradient(std::f32::consts::PI, scrim),
+        )
+}
+
+fn side_cover_hero(s: &State, pixels: Option<&rune::Pixels>, t: &Theme) -> El {
+    let Some(track) = s.playback.track() else {
+        return el();
+    };
+    row()
+        .key("lyrics-cover-hero")
+        .w_full()
+        .gap(12.0)
+        .center_y()
+        .px(16.0)
+        .pt(12.0)
+        .pb(4.0)
+        .child(cover_art(pixels, 56.0, 8.0, t))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(track.title.clone())
+                        .w_full()
+                        .font(ty::ROW_TITLE)
+                        .color(t.text)
+                        .single_line()
+                        .truncate(),
+                )
+                .child(
+                    text(track.artist.clone())
+                        .w_full()
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary)
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+}
+
+fn full_cover(pixels: Option<&rune::Pixels>, t: &Theme) -> El {
+    col()
+        .key("lyrics-cover-col")
+        .w(300.0)
+        .h_full()
+        .center()
+        .padding(24.0)
+        .child(cover_art(pixels, 220.0, 16.0, t))
+}
+
+/// Rune draws each character as its own shaped text node when animating, which
+/// would break joining scripts and combining marks. Restrict the per-character
+/// wave to scripts that shape independently and fall back to a whole-line wave
+/// for everything else.
+fn wave_chars_safe(text: &str) -> bool {
+    if text.chars().count() > 140 || text.split_whitespace().any(|w| w.chars().count() > 24) {
+        return false;
+    }
+    text.chars().all(|c| {
+        c.is_ascii()
+            || matches!(c as u32,
+                0x00A0..=0x024F
+                | 0x0370..=0x04FF
+                | 0x2000..=0x206F
+                | 0x3000..=0x30FF
+                | 0x4E00..=0x9FFF
+                | 0xAC00..=0xD7AF
+                | 0xFF01..=0xFF5E)
+    })
+}
+
+fn active_line_body(
+    line: &str,
+    font: TextStyle,
+    t: &Theme,
+    glow: bool,
+    animate: bool,
+    full: bool,
+) -> El {
+    let stylize = |el: El| -> El {
+        if !glow {
+            return el;
+        }
+        el.text_shadow(
+            0.0,
+            0.0,
+            if full { 12.0 } else { 10.0 },
+            t.accent.alpha(0.65),
+        )
+        .text_shadow(
+            0.0,
+            0.0,
+            if full { 24.0 } else { 20.0 },
+            t.accent.alpha(0.32),
+        )
+    };
+    if !animate {
+        return stylize(
+            text(line.to_string())
+                .w_full()
+                .font(font)
+                .color(t.text)
+                .wrap(),
+        );
+    }
+    if wave_chars_safe(line) {
+        let mut out = row()
+            .w_full()
+            .flex_wrap()
+            .gaps(if full { 8.0 } else { 6.0 }, if full { 7.0 } else { 5.0 });
+        let mut index: usize = 0;
+        for word in line.split_whitespace() {
+            let mut word_el = row().gap(0.0);
+            for ch in word.chars() {
+                let delay = (index as f64 * 0.038) % SING_WAVE_PERIOD;
+                word_el = word_el.child(stylize(
+                    text(ch.to_string())
+                        .font(font)
+                        .color(t.text)
+                        .sequence(Sequence::new(SING_WAVE).delay(delay).fps(30.0).repeating()),
+                ));
+                index += 1;
+            }
+            out = out.child(word_el);
+            index += 1;
+        }
+        out
+    } else {
+        stylize(
+            text(line.to_string())
+                .w_full()
+                .font(font)
+                .color(t.text)
+                .wrap()
+                .sequence(Sequence::new(SING_WAVE).fps(30.0).repeating()),
+        )
+    }
+}
+
 fn panel_body(s: &State, t: &Theme, full: bool) -> El {
     if s.playback.track().is_none() {
         return message("Nothing playing", "Play a track to see its lyrics.", t);
@@ -317,6 +538,8 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                 list = list.max_w(760.0);
             }
             let clickable = s.lyrics.synced;
+            let glow_active = s.settings.lyrics_glow_active;
+            let animate_active = s.settings.lyrics_animate_active && s.playback.is_playing();
             for (i, line) in s.lyrics.lines.iter().enumerate() {
                 if line.text.trim().is_empty() {
                     list = list.child(el().key(format!("lyric-line-{i}")).w_full().h(if full {
@@ -346,15 +569,23 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                             .hover(t.hover)
                             .on_press(move |s: &mut State| s.seek_lyric(i));
                     }
-                    list = list.child(
-                        item.child(
-                            text(line.text.clone())
-                                .w_full()
-                                .font(if active { active_font } else { text_font })
-                                .color(if active { t.text } else { t.text_secondary })
-                                .wrap(),
-                        ),
-                    );
+                    let body = if active {
+                        active_line_body(
+                            &line.text,
+                            active_font,
+                            t,
+                            glow_active,
+                            animate_active,
+                            full,
+                        )
+                    } else {
+                        text(line.text.clone())
+                            .w_full()
+                            .font(text_font)
+                            .color(t.text_secondary)
+                            .wrap()
+                    };
+                    list = list.child(item.child(body));
                 }
             }
             let content: El = if full {
@@ -398,6 +629,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
 
 pub fn panel(s: &State, t: &Theme) -> El {
     let full = s.lyrics.full;
+    let art = s.playback.track().and_then(|tr| art_pixels(s, tr));
     let title: El = if full {
         let mut left = row()
             .grow(1.0)
@@ -465,10 +697,38 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .fill(t.bar)
             .border(1.0, t.border)
     };
-    panel
+    if s.settings.lyrics_blur_backdrop
+        && let Some(pixels) = art
+    {
+        panel = panel
+            .clip_rounded(0.0)
+            .child(backdrop_layer(pixels, t, full));
+    }
+    panel = panel
         .child(header)
-        .child(el().w_full().h(1.0).fill(t.border))
-        .child(panel_body(s, t, full))
+        .child(el().w_full().h(1.0).fill(t.border));
+    if full {
+        let mut stage = row().w_full().grow(1.0).min_h(0.0);
+        if s.settings.lyrics_show_cover {
+            stage = stage.child(full_cover(art, t));
+        }
+        stage = stage.child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .child(panel_body(s, t, true)),
+        );
+        panel.child(stage)
+    } else {
+        let mut content = col().w_full().grow(1.0).min_h(0.0);
+        if s.settings.lyrics_show_cover {
+            content = content.child(side_cover_hero(s, art, t));
+        }
+        content = content.child(panel_body(s, t, false));
+        panel.child(content)
+    }
 }
 
 /// Drag handle between the main area and the side lyrics panel.
@@ -507,4 +767,22 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
                 }
             },
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wave_chars_safe;
+
+    #[test]
+    fn char_wave_restricts_to_simple_scripts() {
+        assert!(wave_chars_safe("Cruel Summer (Taylor's Version)"));
+        assert!(wave_chars_safe("7 M\u{e4}dchen \u{2013} HardTekk"));
+        assert!(wave_chars_safe("\u{541b}\u{306e}\u{540d}\u{306f}"));
+        assert!(!wave_chars_safe("\u{645}\u{631}\u{62d}\u{628}\u{627}"));
+        assert!(!wave_chars_safe(
+            "\u{939}\u{92e}\u{938}\u{94d}\u{924}\u{947}"
+        ));
+        assert!(!wave_chars_safe("e\u{0301}clair"));
+        assert!(!wave_chars_safe(&"a".repeat(141)));
+    }
 }

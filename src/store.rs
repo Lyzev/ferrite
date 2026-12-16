@@ -52,6 +52,14 @@ pub struct Settings {
     pub pinned_playlists: Vec<String>,
     #[serde(default = "default_lyrics_width")]
     pub lyrics_width: f32,
+    #[serde(default = "default_true")]
+    pub lyrics_blur_backdrop: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_show_cover: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_glow_active: bool,
+    #[serde(default = "default_true")]
+    pub lyrics_animate_active: bool,
 }
 
 fn default_device_name() -> String {
@@ -97,6 +105,10 @@ impl Default for Settings {
             profile_id: None,
             pinned_playlists: Vec::new(),
             lyrics_width: default_lyrics_width(),
+            lyrics_blur_backdrop: true,
+            lyrics_show_cover: true,
+            lyrics_glow_active: true,
+            lyrics_animate_active: true,
         }
     }
 }
