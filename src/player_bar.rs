@@ -494,44 +494,61 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(devices_pop)
         .child(eq_btn)
         .child(lyrics_btn)
-        .child(vol_btn)
         .child(
-            rune_kit::Slider::new("volume", pct as f32)
-                .range(0.0..=100.0)
-                .step(1.0)
-                .control_size(rune_kit::ControlSize::Small)
-                .label("Volume")
-                .hide_label()
-                .value_text(format!("{pct}%"))
-                .width(96.0)
-                .on_change(|s: &mut State, v, done| {
-                    if !done && s.playback.volume_before_drag.is_none() {
-                        s.playback.volume_before_drag = Some(s.playback.volume);
+            row()
+                .key("volume-controls")
+                .gap(4.0)
+                .center_y()
+                .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx| {
+                    if ev.phase == rune::GesturePhase::Ended {
+                        s.playback.volume_wheel_remainder = 0.0;
+                        return ev.dy.abs() > f32::EPSILON || ev.ticks.is_some();
                     }
-                    s.playback.volume = v / 100.0;
-                    if done {
-                        s.playback.volume_before_drag = None;
-                        // Only the resting value becomes the unmute point --
-                        // a drag ending at 0 must not overwrite it with ~1%.
-                        if v > 0.0 {
-                            s.playback.prev_volume = v / 100.0;
-                        }
-                        s.set_volume_percent(crate::playback::volume_pct(v / 100.0));
-                    }
+                    let Some(delta) = crate::playback::wheel_volume_delta(&ev) else {
+                        return false;
+                    };
+                    s.adjust_volume_wheel(delta);
+                    true
                 })
-                .on_cancel(|s: &mut State| {
-                    let before = s.playback.volume_before_drag.take();
-                    if let Some(v) = before {
-                        s.playback.volume = v;
-                    }
-                })
-                .build(&k),
-        )
-        .child(
-            text(format!("{pct}%"))
-                .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                .color(t.text_secondary)
-                .w(36.0),
+                .child(vol_btn)
+                .child(
+                    rune_kit::Slider::new("volume", pct as f32)
+                        .range(0.0..=100.0)
+                        .step(1.0)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .label("Volume")
+                        .hide_label()
+                        .value_text(format!("{pct}%"))
+                        .width(96.0)
+                        .on_change(|s: &mut State, v, done| {
+                            if !done && s.playback.volume_before_drag.is_none() {
+                                s.playback.volume_before_drag = Some(s.playback.volume);
+                            }
+                            s.playback.volume = v / 100.0;
+                            if done {
+                                s.playback.volume_before_drag = None;
+                                // Only the resting value becomes the unmute point --
+                                // a drag ending at 0 must not overwrite it with ~1%.
+                                if v > 0.0 {
+                                    s.playback.prev_volume = v / 100.0;
+                                }
+                                s.set_volume_percent(crate::playback::volume_pct(v / 100.0));
+                            }
+                        })
+                        .on_cancel(|s: &mut State| {
+                            let before = s.playback.volume_before_drag.take();
+                            if let Some(v) = before {
+                                s.playback.volume = v;
+                            }
+                        })
+                        .build(&k),
+                )
+                .child(
+                    text(format!("{pct}%"))
+                        .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                        .color(t.text_secondary)
+                        .w(36.0),
+                ),
         );
 
     row()
