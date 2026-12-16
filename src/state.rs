@@ -1059,7 +1059,9 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.poll_playback(clock);
-    changed |= s.poll_lyrics(clock, tx);
+    let lyrics_poll = s.poll_lyrics(clock, tx);
+    let lyrics_animate = lyrics_poll.animate;
+    changed |= lyrics_poll.changed;
     // Self-heal: a success timestamp whose status was overwritten/cleared
     // elsewhere must not arm the 1Hz wake forever.
     if s.status_set_at.is_some()
@@ -1092,7 +1094,13 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_at(clock + 1.0);
     }
     if changed {
-        tx.instant();
+        if lyrics_animate {
+            // Auto line switches glide the scroll and play the active-line
+            // entrance instead of snapping under the poll's default instant commit.
+            tx.animated();
+        } else {
+            tx.instant();
+        }
     }
     changed
 }
