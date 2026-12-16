@@ -455,7 +455,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             s.account_confirm_sign_out = false;
         })
         .build(&k, layer);
-    let sidebar = col()
+    let mut sidebar = col()
         .key("sidebar")
         .w(240.0)
         .h_full()
@@ -490,8 +490,89 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| s.open_page(Page::Home)),
         )
         .child(el().h(14.0))
-        .child(nav_list)
-        .child(el().grow(1.0))
+        .child(nav_list);
+    let pinned_active: Option<&str> = match (s.page, &s.detail) {
+        (Page::Detail, Some(Detail::Playlist { id, .. })) => Some(id.as_str()),
+        _ => None,
+    };
+    let mut pinned_rows = col().key("pinned-list").gap(2.0);
+    let mut has_pinned = false;
+    for pinned_id in &s.settings.pinned_playlists {
+        let Some(p) = s.playlists.iter().find(|p| &p.id == pinned_id) else {
+            continue;
+        };
+        has_pinned = true;
+        let active = pinned_active == Some(p.id.as_str());
+        let open_id = p.id.clone();
+        let art = crate::model::pick_image(&p.images, 96);
+        pinned_rows = pinned_rows.child(
+            row()
+                .key(format!("pinned-{}", p.id))
+                .role("button")
+                .label(p.name.clone())
+                .checked(active)
+                .focusable(true)
+                .focus_ring(2.0, 2.0, t.accent)
+                .w_full()
+                .h(32.0)
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .radius(6.0)
+                .fill(if active {
+                    t.selected
+                } else {
+                    rune::Color::TRANSPARENT
+                })
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.hover)
+                .child(widgets::art_el(s, art.as_deref(), 22.0, 4.0, t))
+                .child(
+                    text(p.name.clone())
+                        .font(ty::SIDEBAR)
+                        .color(if active { t.text } else { t.text_secondary })
+                        .single_line()
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .on_press(move |s: &mut State| s.open_playlist(open_id.clone())),
+        );
+    }
+    if has_pinned {
+        sidebar = sidebar.child(
+            col()
+                .key("pinned-section")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .gap(4.0)
+                .pt(8.0)
+                .child(
+                    row()
+                        .px(8.0)
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(&icons::PIN, 12.0).color(t.text_faint))
+                        .child(text("PINNED").font(ty::LABEL_CAPS).color(t.text_faint)),
+                )
+                .child(
+                    col()
+                        .key("pinned-scroll")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(rune::ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(pinned_rows)
+                        .scroll_bar_styled(theme::scroll_style(t)),
+                ),
+        );
+    } else {
+        sidebar = sidebar.child(el().grow(1.0));
+    }
+    let sidebar = sidebar
         .child(el().h(1.0).fill(t.border).mx(8.0))
         .child(
             widgets::nav_button_row(&icons::GEAR, "Settings", active == Page::Settings, t)
