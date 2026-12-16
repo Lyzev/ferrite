@@ -721,7 +721,7 @@ fn active_line_content(
         KaraokeMode::Chars => {
             let mut unit = 0usize;
             for word in line.split_whitespace() {
-                let mut word_el = row().gap(0.0);
+                let mut word_el = row().gap(0.0).transition(Transition::none());
                 for ch in word.chars() {
                     let Some(color) = colors.get(unit) else {
                         break;
