@@ -150,6 +150,17 @@ impl State {
         });
     }
 
+    fn reset_lyrics(&mut self) {
+        self.lyrics_seq += 1;
+        let open = self.lyrics.open;
+        let full = self.lyrics.full;
+        self.lyrics = LyricsState {
+            open,
+            full,
+            ..Default::default()
+        };
+    }
+
     /// Poll hook: lazily loads lyrics for the current track (while the panel is
     /// open), tracks the active synced line, and schedules sub-second updates.
     pub(crate) fn poll_lyrics(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
@@ -172,18 +183,21 @@ impl State {
         }
         let Some(track) = self.playback.track().cloned() else {
             if self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle {
-                self.lyrics_seq += 1;
-                let open = self.lyrics.open;
-                let full = self.lyrics.full;
-                self.lyrics = LyricsState {
-                    open,
-                    full,
-                    ..Default::default()
-                };
+                self.reset_lyrics();
                 changed = true;
             }
             return changed;
         };
+        // Local TrackStarted events insert a placeholder row and hydrate its
+        // metadata asynchronously. Querying providers with an empty title/artist
+        // would cache "unavailable" for the real track, so wait for hydration.
+        if track.title.trim().is_empty() || track.artist.trim().is_empty() {
+            if self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle {
+                self.reset_lyrics();
+                changed = true;
+            }
+            return changed;
+        }
         let track_changed = self.lyrics.track_id.as_deref() != Some(track.id.as_str());
         if (track_changed || self.lyrics.status == LyricsStatus::Idle)
             && self.lyrics.cooldown_until.is_none()
