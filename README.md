@@ -58,6 +58,26 @@ chmod +x ferrite-linux-x86_64.AppImage
 The AppImage bundles Ferrite only; ensure your system has `libasound.so.2` installed
 (`alsa-lib` on Fedora/Arch, `libasound2` on Debian/Ubuntu).
 
+### Flatpak (Linux x86_64)
+
+The release includes a single-file Flatpak bundle (`ferrite-linux-x86_64.flatpak`). It uses
+the Freedesktop 26.08 runtime from Flathub and works on distributions with Flatpak installed:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+flatpak install --user ./ferrite-linux-x86_64.flatpak
+flatpak run dev.ferrite.Ferrite
+```
+
+Ferrite's Flatpak has network, Wayland/X11, GPU, audio, MPRIS, and Secret Service (keyring)
+access. Its config/cache live under `~/.var/app/dev.ferrite.Ferrite/`.
+
+To build the bundle locally from source:
+
+```sh
+./flatpak/build.sh
+```
+
 ### Tarball (Linux x86_64)
 
 The release tarball uses FHS paths (`usr/bin`, `usr/share/applications`,
@@ -160,8 +180,8 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-`cargo build --release` produces `target/release/ferrite`. Release bundles (AppImage, tarball,
-Windows zip) are built by the `Release` workflow on version tags (`v*`) and attach a
+`cargo build --release` produces `target/release/ferrite`. Release bundles (AppImage, Flatpak,
+tarball, Windows zip) are built by the `Release` workflow on version tags (`v*`) and attach a
 `SHA256SUMS` file to the GitHub release.
 
 ### Development scenes

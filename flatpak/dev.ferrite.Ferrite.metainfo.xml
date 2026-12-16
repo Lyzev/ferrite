@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.ferrite.Ferrite</id>
+  <name>Ferrite</name>
+  <summary>Native Spotify client built with Rust and Rune</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <description>
+    <p>
+      Ferrite is a native Spotify client for Linux and Windows built with Rust and the Rune
+      UI toolkit. It acts as its own Spotify Connect device for local playback and can also
+      control other Connect devices.
+    </p>
+    <ul>
+      <li>Local playback via librespot and remote Connect device control</li>
+      <li>Liked Songs, playlists, albums, artists, home, and search</li>
+      <li>Synced lyrics with clickable lines and karaoke-style highlighting</li>
+      <li>10-band graphic equalizer with presets and loudness normalization</li>
+      <li>Queue editing, playlist creation, playlist pinning, and MPRIS controls</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.ferrite.Ferrite.desktop</launchable>
+  <url type="homepage">https://github.com/Lyzev/ferrite</url>
+  <url type="bugtracker">https://github.com/Lyzev/ferrite/issues</url>
+  <developer id="dev.ferrite">
+    <name>Lyzev</name>
+  </developer>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-16">
+      <description>
+        <p>Initial release.</p>
+      </description>
+    </release>
+  </releases>
+</component>

@@ -42,6 +42,13 @@ jobs:
         run: cargo build --locked --manifest-path rune-src/Cargo.toml -p rune-cli
       - name: Bundle (AppImage + tarball)
         run: PATH=/tmp:$PATH rune-src/target/debug/rune bundle --json
+      - name: Install Flatpak tooling
+        run: |
+          sudo apt-get install -y flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
+      - name: Bundle (Flatpak)
+        run: SKIP_BUILD=1 ./flatpak/build.sh
       - name: Checksums
         run: (cd target/bundle && sha256sum ferrite-linux-x86_64.* > SHA256SUMS)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -102,7 +109,7 @@ jobs:
       - name: Assemble release files
         run: |
           mkdir release
-          cp dist/linux/ferrite-linux-x86_64.AppImage dist/linux/ferrite-linux-x86_64.tar.gz release/
+          cp dist/linux/ferrite-linux-x86_64.AppImage dist/linux/ferrite-linux-x86_64.tar.gz dist/linux/ferrite-linux-x86_64.flatpak release/
           cp dist/windows/ferrite-windows-x86_64.zip release/
           (cd release && sha256sum ferrite-* > SHA256SUMS)
           cat release/SHA256SUMS

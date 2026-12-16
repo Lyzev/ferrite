@@ -1,0 +1,41 @@
+# Packages the release binary built by `cargo build --release`.
+# Run `flatpak/build.sh` (or build the binary first, then flatpak-builder on this
+# manifest) to produce an installable single-file `.flatpak` bundle.
+app-id: dev.ferrite.Ferrite
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: ferrite
+
+finish-args:
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.secrets
+  - --own-name=org.mpris.MediaPlayer2.ferrite
+  - --own-name=dev.ferrite.Ferrite
+
+modules:
+  - name: ferrite
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 ferrite /app/bin/ferrite
+      - install -Dm644 dev.ferrite.Ferrite.desktop /app/share/applications/dev.ferrite.Ferrite.desktop
+      - install -Dm644 dev.ferrite.Ferrite.metainfo.xml /app/share/metainfo/dev.ferrite.Ferrite.metainfo.xml
+      - install -Dm644 dev.ferrite.Ferrite.svg /app/share/icons/hicolor/scalable/apps/dev.ferrite.Ferrite.svg
+      - install -Dm644 LICENSE /app/share/licenses/dev.ferrite.Ferrite/LICENSE
+    sources:
+      - type: file
+        path: ../target/release/ferrite
+      - type: file
+        path: ../dev.ferrite.Ferrite.desktop
+      - type: file
+        path: dev.ferrite.Ferrite.metainfo.xml
+      - type: file
+        path: ../assets/ferrite.svg
+        dest-filename: dev.ferrite.Ferrite.svg
+      - type: file
+        path: ../LICENSE
