@@ -6,6 +6,9 @@ use crate::tracklist;
 use crate::widgets;
 use rune::{El, col, el, icon, row, text};
 
+/// Request/bundle covers at least this wide so the 168pt header is sharp at 2x.
+pub(crate) const DETAIL_ART_MIN_WIDTH: u32 = 400;
+
 fn plural<'a>(n: u32, one: &'a str, many: &'a str) -> String {
     if n == 1 {
         format!("{n} {one}")
@@ -225,7 +228,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     t,
                     "PLAYLIST",
                     name,
-                    pick_image(images, 300),
+                    pick_image(images, DETAIL_ART_MIN_WIDTH),
                     &meta,
                     Some(ctx.clone()),
                     8.0,
@@ -281,7 +284,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     t,
                     "ALBUM",
                     &album.name,
-                    pick_image(&album.images, 300),
+                    pick_image(&album.images, DETAIL_ART_MIN_WIDTH),
                     &meta,
                     Some(ctx.clone()),
                     8.0,
@@ -328,7 +331,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     t,
                     "ARTIST",
                     &artist.name,
-                    pick_image(&artist.images, 300),
+                    pick_image(&artist.images, DETAIL_ART_MIN_WIDTH),
                     &plural(*total, "release", "releases"),
                     Some(ctx),
                     84.0,
