@@ -63,6 +63,12 @@ pub struct Settings {
     /// Last top-level browsing page, restored on the next launch.
     #[serde(default = "default_last_page")]
     pub last_page: String,
+    /// Default lyric delay in milliseconds (positive shows lines later).
+    #[serde(default)]
+    pub lyrics_offset_ms: i32,
+    /// Per-track lyric delay overrides keyed by Spotify track id.
+    #[serde(default)]
+    pub lyrics_track_offsets: std::collections::HashMap<String, i32>,
 }
 
 fn default_device_name() -> String {
@@ -117,6 +123,8 @@ impl Default for Settings {
             lyrics_glow_active: true,
             lyrics_animate_active: true,
             last_page: default_last_page(),
+            lyrics_offset_ms: 0,
+            lyrics_track_offsets: std::collections::HashMap::new(),
         }
     }
 }
@@ -201,6 +209,15 @@ pub fn load_settings() -> Settings {
     } else {
         default_lyrics_width()
     };
+    settings.lyrics_offset_ms = settings.lyrics_offset_ms.clamp(-10_000, 10_000);
+    settings.lyrics_track_offsets = settings
+        .lyrics_track_offsets
+        .into_iter()
+        .filter_map(|(id, offset)| {
+            let offset = offset.clamp(-10_000, 10_000);
+            (!id.is_empty() && offset != 0).then_some((id, offset))
+        })
+        .collect();
     settings.eq = settings.eq.sanitized();
     settings.custom_presets = settings
         .custom_presets
@@ -212,7 +229,7 @@ pub fn load_settings() -> Settings {
 }
 
 #[cfg(unix)]
-fn ensure_config_dir(dir: &std::path::Path) {
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let _ = std::fs::DirBuilder::new()
         .recursive(true)
@@ -222,8 +239,12 @@ fn ensure_config_dir(dir: &std::path::Path) {
 }
 
 #[cfg(not(unix))]
-fn ensure_config_dir(dir: &std::path::Path) {
+pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
+}
+
+fn ensure_config_dir(dir: &std::path::Path) {
+    ensure_private_dir(dir);
 }
 
 pub fn save_settings(settings: &Settings) {
@@ -313,7 +334,11 @@ pub fn save_refresh_token_gen(client_id: &str, refresh: &str, generation: u64) -
 fn save_refresh_token_locked(client_id: &str, refresh: &str) -> bool {
     let secret = encode_token(client_id, refresh);
     match Credentials::system().write(SERVICE, ACCOUNT, &secret) {
-        Ok(()) => true,
+        Ok(()) => {
+            // A successful keyring write supersedes any legacy no-keyring file.
+            let _ = std::fs::remove_file(token_path());
+            true
+        }
         Err(CredentialError::Unsupported) => {
             let path = token_path();
             match write_token_file(&path, &secret) {
@@ -408,15 +433,65 @@ fn cached_path(name: &str) -> PathBuf {
     cache_dir().join(format!("{name}.json"))
 }
 
-pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedList<T>> {
-    let raw = std::fs::read_to_string(cached_path(name)).ok()?;
-    serde_json::from_str(&raw).ok()
-}
-
 static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Serialize-and-write a cached list from borrowed parts (no item clones).
-/// Field order matches `CachedList`, so the on-disk JSON is unchanged.
+fn cached_list_raw<T: Serialize>(
+    total: u32,
+    items: &[T],
+    server_offset: u32,
+    unlisted: &[String],
+) -> Option<String> {
+    #[derive(Serialize)]
+    struct CachedListRef<'a, T: Serialize> {
+        saved_at: u64,
+        total: u32,
+        items: &'a [T],
+        server_offset: u32,
+        unlisted: &'a [String],
+    }
+    serde_json::to_string(&CachedListRef {
+        saved_at: now_unix(),
+        total,
+        items,
+        server_offset,
+        unlisted,
+    })
+    .ok()
+}
+
+type CacheWriteMsg = (String, String, u64);
+
+fn enqueue_cache_write(name: String, raw: String) {
+    static WRITER: std::sync::OnceLock<std::sync::mpsc::Sender<CacheWriteMsg>> =
+        std::sync::OnceLock::new();
+    let tx = WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<CacheWriteMsg>();
+        std::thread::Builder::new()
+            .name("ferrite-cache-writer".into())
+            .spawn(move || {
+                while let Ok((name, raw, clear_gen)) = rx.recv() {
+                    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                    if clear_generation() != clear_gen {
+                        continue;
+                    }
+                    write_cache_raw_unlocked(&name, &raw);
+                }
+            })
+            .expect("spawn ferrite-cache-writer");
+        tx
+    });
+    let _ = tx.send((name, raw, clear_generation()));
+}
+
+fn write_cache_raw_unlocked(name: &str, raw: &str) {
+    let dir = cache_dir();
+    ensure_private_dir(&dir);
+    let tmp = dir.join(format!("{name}.json.tmp"));
+    if std::fs::write(&tmp, raw).is_ok() {
+        let _ = std::fs::rename(tmp, cached_path(name));
+    }
+}
+
 pub fn save_cached_slice<T: Serialize>(
     name: &str,
     total: u32,
@@ -424,12 +499,25 @@ pub fn save_cached_slice<T: Serialize>(
     server_offset: u32,
     unlisted: &[String],
 ) {
-    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    save_cached_slice_unlocked(name, total, items, server_offset, unlisted);
+    if let Some(raw) = cached_list_raw(total, items, server_offset, unlisted) {
+        enqueue_cache_write(name.to_string(), raw);
+    }
 }
 
-/// Off-thread writer save: skip if a sign-out cleared credentials since the
-/// message was enqueued (prevents a stale queued Liked save resurrecting data).
+pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedList<T>> {
+    let path = cached_path(name);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
+}
+
+/// Serialize-and-write a cached list off the UI thread; skips if a sign-out
+/// clear happened after enqueue.
 pub fn save_cached_slice_if_current<T: Serialize>(
     name: &str,
     total: u32,
@@ -442,52 +530,36 @@ pub fn save_cached_slice_if_current<T: Serialize>(
     if clear_generation() != clear_gen {
         return;
     }
-    save_cached_slice_unlocked(name, total, items, server_offset, unlisted);
-}
-
-fn save_cached_slice_unlocked<T: Serialize>(
-    name: &str,
-    total: u32,
-    items: &[T],
-    server_offset: u32,
-    unlisted: &[String],
-) {
-    #[derive(Serialize)]
-    struct CachedListRef<'a, T: Serialize> {
-        saved_at: u64,
-        total: u32,
-        items: &'a [T],
-        server_offset: u32,
-        unlisted: &'a [String],
-    }
-    let dir = cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let list = CachedListRef {
-        saved_at: now_unix(),
-        total,
-        items,
-        server_offset,
-        unlisted,
-    };
-    if let Ok(raw) = serde_json::to_string(&list) {
-        let tmp = dir.join(format!("{name}.json.tmp"));
-        let _ = std::fs::write(&tmp, raw);
-        let _ = std::fs::rename(tmp, cached_path(name));
+    if let Some(raw) = cached_list_raw(total, items, server_offset, unlisted) {
+        write_cache_raw_unlocked(name, &raw);
     }
 }
 
 pub fn load_json_cache<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
-    let raw = std::fs::read_to_string(cached_path(name)).ok()?;
-    serde_json::from_str(&raw).ok()
+    let path = cached_path(name);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&raw) {
+        Ok(value) => Some(value),
+        Err(_) => {
+            let _ = std::fs::remove_file(path);
+            None
+        }
+    }
 }
 
+/// Small durable cache writes (lyrics fallback, playback session): synchronous
+/// but locked and private. Larger library/detail writes use the async helpers.
 pub fn save_json_cache<T: Serialize>(name: &str, value: &T) {
-    let dir = cache_dir();
-    let _ = std::fs::create_dir_all(&dir);
     if let Ok(raw) = serde_json::to_string(value) {
-        let tmp = dir.join(format!("{name}.json.tmp"));
-        let _ = std::fs::write(&tmp, raw);
-        let _ = std::fs::rename(tmp, cached_path(name));
+        let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_cache_raw_unlocked(name, &raw);
+    }
+}
+
+/// Off-thread disk write for detail/list caches; skipped if sign-out cleared.
+pub fn save_json_cache_async<T: Serialize>(name: &str, value: &T) {
+    if let Ok(raw) = serde_json::to_string(value) {
+        enqueue_cache_write(name.to_string(), raw);
     }
 }
 
@@ -543,7 +615,23 @@ const CACHE_LIMITS: CacheLimits = CacheLimits {
 /// least-recently-written album art. Never touches librespot's own cache.
 pub fn prune_cache() {
     let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    prune_cache_dir(&cache_dir(), now_unix(), CACHE_LIMITS);
+    let dir = cache_dir();
+    ensure_private_dir(&dir);
+    for sub in ["img", "librespot"] {
+        let path = dir.join(sub);
+        if path.is_dir() {
+            ensure_private_dir(&path);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let creds = dir.join("librespot").join("credentials.json");
+        if creds.is_file() {
+            let _ = std::fs::set_permissions(&creds, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    prune_cache_dir(&dir, now_unix(), CACHE_LIMITS);
 }
 
 fn mtime_unix(modified: std::time::SystemTime) -> u64 {
@@ -661,10 +749,14 @@ pub fn read_art(url: &str) -> Option<Vec<u8>> {
     std::fs::read(art_path(url)).ok()
 }
 
-pub fn write_art(url: &str, bytes: &[u8]) {
+pub fn write_art(url: &str, bytes: &[u8], clear_gen: u64) {
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if clear_generation() != clear_gen {
+        return;
+    }
     let path = art_path(url);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        ensure_private_dir(parent);
     }
     let tmp = path.with_extension("bin.tmp");
     if std::fs::write(&tmp, bytes).is_ok() {
@@ -675,6 +767,22 @@ pub fn write_art(url: &str, bytes: &[u8]) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_cache_dirs_use_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-cache-perms-test-{}-nested",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        ensure_private_dir(&dir);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn token_file_is_private_and_atomic() {

@@ -290,6 +290,7 @@ fn track_row(
                 .label(cell_label)
                 .focusable(true)
                 .press_on_return()
+                .focus_ring(2.0, 2.0, t.accent)
                 .size(28.0, 28.0)
                 .radius(14.0)
                 .center()
@@ -352,6 +353,7 @@ fn track_row(
                     btn = btn
                         .focusable(true)
                         .press_on_return()
+                        .focus_ring(2.0, 2.0, t.accent)
                         .cursor(rune::Cursor::Pointer)
                         .hover(t.raised)
                         .on_press({

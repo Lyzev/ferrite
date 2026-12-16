@@ -83,12 +83,15 @@ fn cache_name(track_id: &str) -> String {
     format!("lyrics-{hex}")
 }
 
-fn http_agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(10))
-        .user_agent(USER_AGENT)
-        .build()
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(10))
+            .user_agent(USER_AGENT)
+            .build()
+    })
 }
 
 fn enc_q(key: &str, value: &str) -> String {
@@ -174,9 +177,6 @@ pub(crate) fn parse_lrc(raw: &str) -> Vec<LyricLine> {
             continue;
         }
         let text = s.trim().to_string();
-        if text.is_empty() {
-            continue;
-        }
         for t in times {
             let t_adj = (i64::from(t) + offset_ms).clamp(0, i64::from(u32::MAX)) as u32;
             out.push(LyricLine {
@@ -220,7 +220,7 @@ fn doc_from_record(record: &LrcRecord, source: &str) -> Option<LyricsDoc> {
     }
     if let Some(lrc) = record.synced_lyrics.as_deref() {
         let lines = parse_lrc(lrc);
-        if !lines.is_empty() {
+        if lines.iter().any(|l| !l.text.trim().is_empty()) {
             return Some(LyricsDoc {
                 synced: true,
                 instrumental: false,
@@ -574,7 +574,7 @@ fn fetch_netease(agent: &ureq::Agent, title: &str, artist: &str, duration_ms: u6
         Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
     };
     let lines = parse_netease_lrc(&resp.lrc.map(|l| l.lyric).unwrap_or_default());
-    if lines.is_empty() {
+    if !lines.iter().any(|l| !l.text.trim().is_empty()) {
         return FetchOutcome::Unavailable;
     }
     FetchOutcome::Doc(LyricsDoc {
@@ -626,14 +626,14 @@ fn fetch_remote(title: &str, artist: &str, album: &str, duration_ms: u64) -> Fet
     let mut rate_limit: Option<u64> = None;
     let mut failed = false;
 
-    match fetch_lrclib(&agent, title, artist, album, duration_ms) {
+    match fetch_lrclib(agent, title, artist, album, duration_ms) {
         FetchOutcome::Doc(doc) if doc.synced || doc.instrumental => return FetchOutcome::Doc(doc),
         FetchOutcome::Doc(doc) => plain = Some(doc),
         FetchOutcome::RateLimited(secs) => rate_limit = Some(secs),
         FetchOutcome::Error(_) => failed = true,
         FetchOutcome::Unavailable => {}
     }
-    match fetch_netease(&agent, title, artist, duration_ms) {
+    match fetch_netease(agent, title, artist, duration_ms) {
         FetchOutcome::Doc(doc) => return FetchOutcome::Doc(doc),
         FetchOutcome::RateLimited(secs) => {
             rate_limit = Some(rate_limit.map_or(secs, |old| old.max(secs)));
@@ -644,7 +644,7 @@ fn fetch_remote(title: &str, artist: &str, album: &str, duration_ms: u64) -> Fet
     if let Some(doc) = plain {
         return FetchOutcome::Doc(doc);
     }
-    match fetch_lyrics_ovh(&agent, title, artist) {
+    match fetch_lyrics_ovh(agent, title, artist) {
         FetchOutcome::Doc(doc) => return FetchOutcome::Doc(doc),
         FetchOutcome::RateLimited(secs) => {
             rate_limit = Some(rate_limit.map_or(secs, |old| old.max(secs)));
@@ -720,6 +720,14 @@ mod tests {
             (lines[3].t_ms, lines[3].text.as_str()),
             (62445, "Last line")
         );
+    }
+
+    #[test]
+    fn timed_empty_lines_survive_as_interludes() {
+        let lines = parse_lrc("[00:01.00]First\n[00:05.00]\n[00:09.50]Second");
+        assert_eq!(lines.len(), 3);
+        assert_eq!((lines[1].t_ms, lines[1].text.as_str()), (5000, ""));
+        assert_eq!((lines[2].t_ms, lines[2].text.as_str()), (9500, "Second"));
     }
 
     #[test]

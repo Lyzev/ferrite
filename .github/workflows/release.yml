@@ -11,9 +11,14 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   bundle-linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -40,8 +45,19 @@ jobs:
           chmod +x /tmp/appimagetool
       - name: Build rune CLI
         run: cargo build --locked --manifest-path rune-src/Cargo.toml -p rune-cli
+      - name: Verify tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "v${version}" = "${GITHUB_REF_NAME}" || {
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo version ${version}" >&2
+            exit 1
+          }
+      - name: Build release binary (locked)
+        run: cargo build --release --locked
       - name: Bundle (AppImage + tarball)
-        run: PATH=/tmp:$PATH rune-src/target/debug/rune bundle --json
+        run: PATH=/tmp:$PATH rune-src/target/debug/rune bundle --bin-path target/release/ferrite --json
       - name: Install Flatpak tooling
         run: |
           sudo apt-get install -y flatpak flatpak-builder
@@ -58,6 +74,7 @@ jobs:
 
   bundle-windows:
     runs-on: windows-latest
+    timeout-minutes: 45
     env:
       # The release zip must run without a separately installed Visual C++ runtime.
       RUSTFLAGS: -C target-feature=+crt-static
@@ -77,8 +94,19 @@ jobs:
             rune-cli-${{ runner.os }}-
       - name: Build rune CLI
         run: cargo build --locked --manifest-path rune-src/Cargo.toml -p rune-cli
+      - name: Verify tag matches Cargo version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          test "v${version}" = "${GITHUB_REF_NAME}" || {
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo version ${version}" >&2
+            exit 1
+          }
+      - name: Build release binary (locked)
+        run: cargo build --release --locked
       - name: Bundle (zip)
-        run: rune-src/target/debug/rune.exe bundle --format win-zip --json
+        run: rune-src/target/debug/rune.exe bundle --bin-path target/release/ferrite.exe --format win-zip --json
       - name: Checksums
         shell: pwsh
         run: |
@@ -94,6 +122,7 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [bundle-linux, bundle-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -116,4 +145,9 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" release/* --title "Ferrite ${GITHUB_REF_NAME}" --generate-notes
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release/* --title "Ferrite ${GITHUB_REF_NAME}" --generate-notes
+          fi

@@ -261,8 +261,8 @@ fn finish_login(
         write_failure_reply(&mut stream);
         return Err("LOGIN_CANCELLED".to_string());
     }
-    let agent = crate::api::http_agent();
-    let token = match auth::exchange_code(&agent, client_id, &code, redirect, verifier) {
+    let agent = crate::api::shared_http_agent();
+    let token = match auth::exchange_code(agent, client_id, &code, redirect, verifier) {
         Ok(token) => token,
         Err(e) => {
             write_failure_reply(&mut stream);

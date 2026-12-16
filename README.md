@@ -28,10 +28,13 @@ art are cached on disk and prefetched so browsing stays immediate.
 - Queue popover, queue editing, playlist creation, playlist pinning (pinned items appear in
   the sidebar), like/unlike, and track context menus.
 - Synced lyrics panel with clickable time-seeking lines, active-line highlighting and
-  auto-scroll, a drag-resizable side panel, and a full-window lyrics mode (Esc exits; the top
-  bar auto-hides until pointer activity). Optional blurred cover backdrop, cover art,
-  active-line glow, and karaoke-style animated active lyrics are in Settings → Lyrics. Lyrics
-  come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
+  auto-scroll (manual scrolling pauses follow until you jump back to the current line), a
+  drag-resizable side panel, and a full-window lyrics mode (Esc exits; the top bar auto-hides
+  until pointer activity). Global and per-track lyric delay controls, optional blurred cover
+  backdrop, cover art, active-line glow, and karaoke-style animated active lyrics (disabled
+  under Reduce Motion) are available from the panel and Settings → Lyrics. Timed interlude
+  gaps render as markers. Lyrics come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh
+  fallbacks; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
 - Remembers the last browsing page and restores the previous local queue/track paused on
   launch when no other device is actively playing.

@@ -458,13 +458,18 @@ impl State {
                                 .as_ref()
                                 .map(|d| Some(&d.id) == s.our_device_id().as_ref())
                                 .unwrap_or(false);
-                            if s.player_tx.is_none()
-                                && !device_is_ours
-                                && let Some(dev) = &snap.device
-                                && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
+                            let following_remote =
+                                s.player_tx.is_none() || matches!(s.target, Target::Remote(_));
+                            if following_remote && !device_is_ours {
+                                if let Some(dev) = &snap.device
+                                    && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
+                                {
+                                    s.target = Target::Remote(dev.id.clone());
+                                    s.clear_saved_session();
+                                }
+                            } else if matches!(s.target, Target::Remote(_)) && s.player_tx.is_some()
                             {
-                                s.target = Target::Remote(dev.id.clone());
-                                s.clear_saved_session();
+                                s.target = Target::Local;
                             }
                             if let Some(track) = &snap.track {
                                 s.request_like_states(vec![track.uri.clone()]);
@@ -541,6 +546,31 @@ impl State {
     // -- transport commands (routed local vs remote) -----------------------------
 
     pub fn play_context(&mut self, context_uri: String, offset_uri: Option<String>) {
+        if let Some(device) = self.remote_device().map(str::to_string) {
+            if self.playback.pending_prev_context.is_none() {
+                self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+                self.playback.pending_prev_target = Some(self.target.clone());
+            }
+            self.supersede_pending(true);
+            self.playback.pending_wanted_context = Some(Some(context_uri.clone()));
+            self.playback.load_in_flight = true;
+            self.playback.context_uri = Some(context_uri.clone());
+            if context_uri.contains(":collection") && !self.liked.is_empty() {
+                let mut uris: Vec<String> = self.liked.iter().map(|t| t.uri.clone()).collect();
+                if let Some(offset) = &offset_uri {
+                    uris.retain(|u| u != offset);
+                    uris.insert(0, offset.clone());
+                }
+                self.remote_cmd("ferrite-play-context", true, move |api| {
+                    api.play_uris(Some(&device), &uris)
+                });
+                return;
+            }
+            self.remote_cmd("ferrite-play-context", true, move |api| {
+                api.play_context(Some(&device), &context_uri, offset_uri.as_deref())
+            });
+            return;
+        }
         if self.playback.pending_prev_context.is_none() {
             self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
             self.playback.pending_prev_target = Some(self.target.clone());
@@ -591,6 +621,20 @@ impl State {
     }
 
     pub fn play_uris(&mut self, uris: Vec<String>) {
+        if let Some(device) = self.remote_device().map(str::to_string) {
+            if self.playback.pending_prev_context.is_none() {
+                self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+                self.playback.pending_prev_target = Some(self.target.clone());
+            }
+            self.supersede_pending(true);
+            self.playback.pending_wanted_context = Some(None);
+            self.playback.load_in_flight = true;
+            self.playback.context_uri = None;
+            self.remote_cmd("ferrite-play-uris", true, move |api| {
+                api.play_uris(Some(&device), &uris)
+            });
+            return;
+        }
         if self.playback.pending_prev_context.is_none() {
             self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
             self.playback.pending_prev_target = Some(self.target.clone());
@@ -776,6 +820,21 @@ impl State {
     fn play_list_context(&mut self, context_uri: &str, uris: Vec<String>, uri: &str) {
         if !uris.iter().any(|u| u == uri) {
             self.play_uris(vec![uri.to_string()]);
+            return;
+        }
+        if let Some(device) = self.remote_device().map(str::to_string) {
+            if self.playback.pending_prev_context.is_none() {
+                self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+                self.playback.pending_prev_target = Some(self.target.clone());
+            }
+            self.supersede_pending(true);
+            self.playback.pending_wanted_context = Some(Some(context_uri.to_string()));
+            self.playback.load_in_flight = true;
+            self.playback.context_uri = Some(context_uri.to_string());
+            let current = uri.to_string();
+            self.remote_cmd("ferrite-play-list", true, move |api| {
+                api.play_uris_from(Some(&device), &uris, &current)
+            });
             return;
         }
         if self.playback.pending_prev_context.is_none() {
@@ -966,9 +1025,9 @@ impl State {
     }
 
     pub fn transfer(&mut self, device_id: String) {
-        self.invalidate_pending();
         let ours = store::ensure_device_id(&mut self.settings);
         if device_id == ours {
+            self.invalidate_pending();
             self.target = Target::Local;
             if let Some(origin) = self.origin_from_current_snapshot() {
                 self.playback.session_origin = Some(origin);
@@ -982,11 +1041,68 @@ impl State {
             }
             return;
         }
+        let prev_target = self.target.clone();
+        let was_local = matches!(prev_target, Target::Local);
+        let local_was_playing =
+            self.playback.is_playing() || self.playback.play_pending == Some(true);
+        self.invalidate_pending();
+        self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+        self.playback.pending_prev_target = Some(prev_target);
+        let load_seq = self.playback.cmd_seq;
         self.target = Target::Remote(device_id.clone());
-        self.local_cmd(PlayerCmd::Pause);
-        self.clear_saved_session();
-        self.remote_cmd("ferrite-transfer", false, move |api| {
-            api.transfer(&device_id)
+        if was_local {
+            self.local_cmd(PlayerCmd::Pause);
+        }
+        let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
+            self.settle_load(true);
+            if was_local && local_was_playing {
+                self.local_cmd(PlayerCmd::Play);
+            }
+            return;
+        };
+        let session = self.session;
+        let target_id = device_id.clone();
+        let _ = rune::task::spawn("ferrite-transfer", move || {
+            let result = api.transfer(&device_id);
+            handle.update(move |s, _| {
+                if s.session != session {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if s.playback.cmd_seq == load_seq {
+                            s.playback.pending_prev_context = None;
+                            s.playback.pending_prev_target = None;
+                            s.playback.pending_wanted_context = None;
+                            s.playback.load_in_flight = false;
+                            if matches!(&s.target, Target::Remote(id) if id == &target_id) {
+                                s.clear_saved_session();
+                            }
+                        }
+                        s.refresh_player();
+                    }
+                    Err(e) => {
+                        if s.playback.cmd_seq == load_seq {
+                            // A failed transfer must not strand playback paused
+                            // locally with the remote target active.
+                            s.settle_load(true);
+                            if was_local
+                                && local_was_playing
+                                && s.is_local_target()
+                                && s.player_tx.is_some()
+                            {
+                                s.local_cmd(PlayerCmd::Play);
+                            }
+                        }
+                        s.status = Some(if e == "NO_DEVICE" {
+                            "No active device — open Spotify somewhere, or pick a device below."
+                                .to_string()
+                        } else {
+                            e
+                        });
+                    }
+                }
+            });
         });
     }
 

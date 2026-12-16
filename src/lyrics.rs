@@ -9,6 +9,7 @@ use crate::{icons, store, widgets};
 use rune::{El, ScrollSpec, Spring, Transition, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 use std::cell::RefCell;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 pub(crate) struct LyricsPoll {
@@ -62,6 +63,8 @@ pub struct LyricsState {
     pub clock_ms: u64,
     pub karaoke: RefCell<Option<KaraokeAnim>>,
     pub(crate) cooldown_until: Option<Instant>,
+    /// Manual scrolling suspends auto-centering until the user resumes follow.
+    pub scroll_locked: bool,
 }
 
 /// Backwards player-position jumps up to this size are treated as event
@@ -71,6 +74,41 @@ const LYRIC_CLOCK_BACK_TOLERANCE_MS: u64 = 1000;
 /// Full-window lyrics top bar: auto-hide after this much pointer inactivity.
 const LYRIC_CHROME_HIDE_DELAY: Duration = Duration::from_secs(3);
 const LYRIC_CHROME_HIDDEN_OFFSET: [f32; 2] = [0.0, -80.0];
+const LYRIC_OFFSET_LIMIT_MS: i32 = 10_000;
+
+/// Effective lyric delay: positive delays line highlighting/karaoke.
+fn lyric_offset_ms(s: &State) -> i64 {
+    let track_id = s
+        .playback
+        .track()
+        .map(|t| t.id.as_str())
+        .or(s.lyrics.track_id.as_deref());
+    let per_track = track_id
+        .and_then(|id| s.settings.lyrics_track_offsets.get(id))
+        .copied()
+        .unwrap_or(0);
+    i64::from(s.settings.lyrics_offset_ms) + i64::from(per_track)
+}
+
+fn shift_lyric_time(pos: u64, offset: i64) -> u64 {
+    if offset >= 0 {
+        pos.saturating_sub(offset as u64)
+    } else {
+        pos.saturating_add(offset.unsigned_abs())
+    }
+}
+
+fn unshift_lyric_time(t_ms: u64, offset: i64) -> u64 {
+    if offset >= 0 {
+        t_ms.saturating_add(offset as u64)
+    } else {
+        t_ms.saturating_sub(offset.unsigned_abs())
+    }
+}
+
+fn format_delay(offset_ms: i64) -> String {
+    format!("{:+.1}s", offset_ms as f32 / 1000.0)
+}
 
 impl State {
     pub fn toggle_lyrics(&mut self) {
@@ -190,9 +228,104 @@ impl State {
         let Some(line) = self.lyrics.lines.get(index) else {
             return;
         };
-        self.seek_ms(u64::from(line.t_ms));
+        let mut target = unshift_lyric_time(u64::from(line.t_ms), lyric_offset_ms(self));
+        let duration = self
+            .playback
+            .snapshot
+            .as_ref()
+            .map(|s| s.duration_ms)
+            .unwrap_or(0);
+        if duration > 0 {
+            target = target.min(duration);
+        }
+        self.seek_ms(target);
         self.lyrics.active = Some(index);
+        self.lyrics.scroll_locked = false;
         self.version += 1;
+    }
+
+    /// Centre the scroll on the active line and resume auto-follow.
+    pub fn resume_lyrics_follow(&mut self, tx: &mut rune::Tx) {
+        self.lyrics.scroll_locked = false;
+        if let Some(i) = self.lyrics.active {
+            tx.scroll_center_in("lyrics-scroll", format!("lyric-line-{i}"));
+        }
+        self.version += 1;
+    }
+
+    fn sync_lyric_active_to_offset(&mut self) {
+        if self.lyrics.status == LyricsStatus::Ready
+            && self.lyrics.synced
+            && !self.lyrics.lines.is_empty()
+        {
+            let pos = shift_lyric_time(self.lyrics.clock_ms, lyric_offset_ms(self));
+            let idx = self
+                .lyrics
+                .lines
+                .partition_point(|l| u64::from(l.t_ms) <= pos);
+            self.lyrics.active = (idx > 0).then_some(idx - 1);
+            if self.settings.lyrics_animate_active && !self.reduce_motion.get() {
+                self.update_karaoke();
+            }
+        }
+    }
+
+    pub fn adjust_lyric_delay(&mut self, delta_ms: i32, per_track: bool) {
+        if per_track {
+            let Some(id) = self.track_id_for_lyrics_offset() else {
+                return;
+            };
+            let current = self
+                .settings
+                .lyrics_track_offsets
+                .get(&id)
+                .copied()
+                .unwrap_or(0);
+            let next = current
+                .saturating_add(delta_ms)
+                .clamp(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS);
+            if next == 0 {
+                self.settings.lyrics_track_offsets.remove(&id);
+            } else {
+                self.settings.lyrics_track_offsets.insert(id, next);
+            }
+        } else {
+            self.settings.lyrics_offset_ms = self
+                .settings
+                .lyrics_offset_ms
+                .saturating_add(delta_ms)
+                .clamp(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS);
+        }
+        store::save_settings(&self.settings.clone());
+        self.sync_lyric_active_to_offset();
+        self.version += 1;
+    }
+
+    pub fn reset_lyric_delay(&mut self, per_track: bool) {
+        if per_track {
+            let Some(id) = self.track_id_for_lyrics_offset() else {
+                return;
+            };
+            if self.settings.lyrics_track_offsets.remove(&id).is_none() {
+                return;
+            }
+        } else {
+            if self.settings.lyrics_offset_ms == 0 {
+                return;
+            }
+            self.settings.lyrics_offset_ms = 0;
+        }
+        store::save_settings(&self.settings.clone());
+        self.sync_lyric_active_to_offset();
+        self.version += 1;
+    }
+
+    fn track_id_for_lyrics_offset(&self) -> Option<String> {
+        self.playback
+            .track()
+            .map(|t| t.id.clone())
+            .or_else(|| self.lyrics.track_id.clone())
+            .filter(|id| !id.is_empty())
     }
 
     fn start_lyrics_fetch(&mut self, track: TrackRow) {
@@ -321,6 +454,10 @@ impl State {
         self.poll_lyrics_chrome(clock, tx);
         let mut changed = false;
         let mut animate = false;
+        if self.lyrics_scroll_input.swap(false, Ordering::Relaxed) && !self.lyrics.scroll_locked {
+            self.lyrics.scroll_locked = true;
+            changed = true;
+        }
         if let Some(until) = self.lyrics.cooldown_until {
             let now = Instant::now();
             if now < until {
@@ -368,28 +505,28 @@ impl State {
             let raw_pos = self.playback.current_position_ms();
             let pos = next_lyric_clock(self.lyrics.clock_ms, raw_pos, self.playback.is_playing());
             self.lyrics.clock_ms = pos;
+            let lyric_pos = shift_lyric_time(pos, lyric_offset_ms(self));
             let idx = self
                 .lyrics
                 .lines
-                .partition_point(|l| u64::from(l.t_ms) <= pos);
+                .partition_point(|l| u64::from(l.t_ms) <= lyric_pos);
             let active = if idx == 0 { None } else { Some(idx - 1) };
             if active != self.lyrics.active {
                 self.lyrics.active = active;
-                if let Some(i) = active {
+                if let Some(i) = active
+                    && !self.lyrics.scroll_locked
+                {
                     tx.scroll_center_unless_visible_in("lyrics-scroll", format!("lyric-line-{i}"));
                 }
                 changed = true;
                 animate = true;
             }
-            if self.settings.lyrics_animate_active {
+            let animate_active = self.settings.lyrics_animate_active && !self.reduce_motion.get();
+            if animate_active {
                 self.update_karaoke();
             }
             if self.playback.is_playing() {
-                let interval = if self.settings.lyrics_animate_active {
-                    1.0 / 30.0
-                } else {
-                    0.2
-                };
+                let interval = if animate_active { 1.0 / 30.0 } else { 0.2 };
                 tx.wake_at(clock + interval);
             }
         }
@@ -422,6 +559,7 @@ fn retry_button(t: &Theme) -> El {
         .role("button")
         .label("Retry lyrics")
         .focusable(true)
+        .press_on_return()
         .focus_ring(2.0, 2.0, t.accent)
         .h(32.0)
         .px(12.0)
@@ -433,6 +571,99 @@ fn retry_button(t: &Theme) -> El {
         .hover(t.hover)
         .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
         .on_press(|s: &mut State| s.retry_lyrics())
+}
+
+fn delay_button(
+    key: String,
+    label: &'static str,
+    per_track: bool,
+    action: Option<i32>,
+    t: &Theme,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(24.0)
+        .px(7.0)
+        .radius(6.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .child(text(label).font(ty::ROW_SECONDARY).color(t.text))
+        .on_press(move |s: &mut State| match action {
+            Some(delta) => s.adjust_lyric_delay(delta, per_track),
+            None => s.reset_lyric_delay(per_track),
+        })
+}
+
+/// Compact lyric-delay controls (shared by the panel chrome and Settings).
+/// `per_track` edits the current track's override; otherwise the global default.
+pub(crate) fn timing_controls(s: &State, t: &Theme, per_track: bool) -> El {
+    let offset = if per_track {
+        lyric_offset_ms(s)
+    } else {
+        i64::from(s.settings.lyrics_offset_ms)
+    };
+    let prefix = if per_track {
+        "lyrics-delay-track"
+    } else {
+        "lyrics-delay-global"
+    };
+    let mut out = row()
+        .key(format!("{prefix}-row"))
+        .flex_wrap()
+        .gap(4.0)
+        .center_y()
+        .child(
+            text(format!("Delay {}", format_delay(offset)))
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary),
+        );
+    for (label, delta) in [("-0.5", -500), ("-0.1", -100), ("+0.1", 100), ("+0.5", 500)] {
+        out = out.child(delay_button(
+            format!("{prefix}-{delta}"),
+            label,
+            per_track,
+            Some(delta),
+            t,
+        ));
+    }
+    out = out.child(delay_button(
+        format!("{prefix}-reset"),
+        "Reset",
+        per_track,
+        None,
+        t,
+    ));
+    if per_track && s.lyrics.scroll_locked && s.lyrics.active.is_some() {
+        out = out.child(
+            el().key("lyrics-jump-current")
+                .role("button")
+                .label("Jump to current line")
+                .focusable(true)
+                .press_on_return()
+                .focus_ring(2.0, 2.0, t.accent)
+                .h(24.0)
+                .px(8.0)
+                .radius(6.0)
+                .fill(t.accent)
+                .center()
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.accent)
+                .child(
+                    text("Jump to current line")
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.accent_ink),
+                )
+                .on_press(|s: &mut State, tx: &mut rune::Tx| s.resume_lyrics_follow(tx)),
+        );
+    }
+    out
 }
 
 fn art_pixels<'a>(s: &'a State, track: &TrackRow) -> Option<&'a rune::Pixels> {
@@ -570,15 +801,16 @@ fn line_span(s: &State, index: usize) -> (u64, u64) {
         return (0, 1);
     };
     let start = u64::from(line.t_ms);
+    let chars = line.text.chars().count() as u64;
+    let est = start + (chars * 200).clamp(1600, 8000);
     let next = lines[index + 1..]
         .iter()
         .map(|l| u64::from(l.t_ms))
         .find(|&t| t > start);
     let end = match next {
+        Some(t) if t.saturating_sub(start) > 12_000 => est.min(t),
         Some(t) => t,
         None => {
-            let chars = line.text.chars().count() as u64;
-            let est = start + (chars * 200).clamp(1600, 8000);
             let duration = s
                 .playback
                 .snapshot
@@ -597,7 +829,7 @@ fn line_span(s: &State, index: usize) -> (u64, u64) {
 
 fn karaoke_progress(s: &State, index: usize) -> f32 {
     let (start, end) = line_span(s, index);
-    let pos = s.lyrics.clock_ms;
+    let pos = shift_lyric_time(s.lyrics.clock_ms, lyric_offset_ms(s));
     ((pos.saturating_sub(start)) as f32 / (end - start) as f32).clamp(0.0, 1.0)
 }
 
@@ -825,14 +1057,21 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             }
             let clickable = s.lyrics.synced;
             let glow_active = s.settings.lyrics_glow_active;
-            let animate_active = s.settings.lyrics_animate_active;
+            let animate_active = s.settings.lyrics_animate_active && !s.reduce_motion.get();
             for (i, line) in s.lyrics.lines.iter().enumerate() {
                 if line.text.trim().is_empty() {
-                    list = list.child(el().key(format!("lyric-line-{i}")).w_full().h(if full {
-                        12.0
-                    } else {
-                        8.0
-                    }));
+                    list = list.child(
+                        row()
+                            .key(format!("lyric-line-{i}"))
+                            .w_full()
+                            .h(if full { 38.0 } else { 26.0 })
+                            .justify_center()
+                            .center_y()
+                            .child(
+                                icon(&icons::MUSIC, if full { 16.0 } else { 13.0 })
+                                    .color(t.text_faint),
+                            ),
+                    );
                 } else {
                     let active = clickable && s.lyrics.active == Some(i);
                     let mut item = el().key(format!("lyric-line-{i}")).w_full();
@@ -847,7 +1086,10 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                             .focusable(true)
                             .focus_ring(2.0, 2.0, t.accent)
                             .cursor(rune::Cursor::Pointer)
-                            .on_press(move |s: &mut State| s.seek_lyric(i));
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.seek_lyric(i);
+                                s.resume_lyrics_follow(tx);
+                            });
                     }
                     let mut chip = el()
                         .key(format!("lyric-chip-{i}"))
@@ -889,6 +1131,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             } else {
                 list
             };
+            let scroll_input = s.lyrics_scroll_input.clone();
             let mut body = col().w_full().grow(1.0).min_h(0.0).child(
                 col()
                     .key("lyrics-scroll")
@@ -898,17 +1141,34 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .chain_scroll_offset(move |pos: rune::ScrollPos| {
+                        if matches!(
+                            pos.source,
+                            rune::ScrollSource::Direct | rune::ScrollSource::Momentum
+                        ) {
+                            scroll_input.store(true, Ordering::Relaxed);
+                        }
+                    })
                     .child(content)
                     .scroll_bar_styled(crate::theme::scroll_style(t)),
             );
             if !full {
-                body = body.child(
-                    row().w_full().justify_center().px(16.0).py(10.0).child(
+                let mut footer = col().w_full().gap(4.0).px(12.0).py(8.0).child(
+                    row().w_full().justify_center().child(
                         text(format!("Lyrics via {}", lyrics_source(s)))
                             .font(ty::ROW_SECONDARY)
                             .color(t.text_faint),
                     ),
                 );
+                if clickable && !s.lyrics.lines.is_empty() {
+                    footer = footer.child(
+                        row()
+                            .w_full()
+                            .justify_center()
+                            .child(timing_controls(s, t, true)),
+                    );
+                }
+                body = body.child(footer);
             }
             body
         }
@@ -982,15 +1242,29 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .child(close_btn)
     };
     let header = if full {
-        col()
+        let mut chrome = col()
             .key("lyrics-chrome")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .w_full()
             .fill(t.bg.alpha(0.93))
             .live_opacity(s.lyrics_chrome_live.smooth(Spring::new(0.24, 0.0)))
             .live_offset(s.lyrics_chrome_offset_live.smooth(Spring::new(0.30, -0.05)))
-            .child(header_inner)
-            .child(el().w_full().h(1.0).fill(t.border))
+            .child(header_inner);
+        if s.lyrics.status == LyricsStatus::Ready
+            && s.lyrics.synced
+            && !s.lyrics.instrumental
+            && !s.lyrics.lines.is_empty()
+        {
+            chrome = chrome.child(
+                row()
+                    .w_full()
+                    .justify_end()
+                    .px(24.0)
+                    .pb(8.0)
+                    .child(timing_controls(s, t, true)),
+            );
+        }
+        chrome.child(el().w_full().h(1.0).fill(t.border))
     } else {
         header_inner
     };
@@ -1083,7 +1357,10 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::{karaoke_chars_safe, karaoke_unit_color, next_lyric_clock};
+    use super::{
+        format_delay, karaoke_chars_safe, karaoke_unit_color, next_lyric_clock, shift_lyric_time,
+        unshift_lyric_time,
+    };
 
     #[test]
     fn karaoke_chars_restrict_to_simple_scripts() {
@@ -1109,6 +1386,26 @@ mod tests {
         let mid = karaoke_unit_color(unsung, sung, 0.375, 1, 4);
         assert!(mid.r > 0.0 && mid.r < 1.0);
         assert_eq!(karaoke_unit_color(unsung, sung, 1.0, 3, 4), sung);
+    }
+
+    #[test]
+    fn lyric_offset_delays_and_round_trips_seek_targets() {
+        // Positive delay means lines activate later: lyric time = playback - delay.
+        assert_eq!(shift_lyric_time(10_500, 500), 10_000);
+        assert_eq!(shift_lyric_time(200, 500), 0);
+        // Negative delay means lines activate earlier.
+        assert_eq!(shift_lyric_time(10_000, -500), 10_500);
+        // Seeking to a line at t with delay 500 lands playback at t + 500,
+        // whose shifted lyric time is exactly t again.
+        assert_eq!(unshift_lyric_time(10_000, 500), 10_500);
+        assert_eq!(
+            shift_lyric_time(unshift_lyric_time(10_000, 500), 500),
+            10_000
+        );
+        assert_eq!(unshift_lyric_time(10_000, -500), 9_500);
+        assert_eq!(format_delay(500), "+0.5s");
+        assert_eq!(format_delay(-100), "-0.1s");
+        assert_eq!(format_delay(0), "+0.0s");
     }
 
     #[test]

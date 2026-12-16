@@ -154,7 +154,7 @@ async fn build(
     session: u64,
 ) -> Result<Built, String> {
     let dir = crate::store::cache_dir().join("librespot");
-    let _ = std::fs::create_dir_all(&dir);
+    crate::store::ensure_private_dir(&dir);
     let make_cache = || {
         Cache::new(
             Some(dir.clone()),

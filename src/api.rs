@@ -67,6 +67,12 @@ pub fn http_agent() -> ureq::Agent {
         .build()
 }
 
+/// Process-wide pooled HTTP agent for image fetches and one-shot requests.
+pub(crate) fn shared_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(http_agent)
+}
+
 impl Client {
     pub fn new(token: Token) -> Arc<Self> {
         Arc::new(Self {

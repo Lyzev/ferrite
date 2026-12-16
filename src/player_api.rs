@@ -143,12 +143,40 @@ impl Client {
 }
 
 impl Client {
-    pub fn play_uris(&self, device: Option<&str>, uris: &[String]) -> Result<(), String> {
-        let body = serde_json::json!({ "uris": uris }).to_string();
+    fn start_playback(&self, device: Option<&str>, body: serde_json::Value) -> Result<(), String> {
         self.send(
             "PUT",
             &Self::with_device("/me/player/play", device),
-            Some(body),
+            Some(body.to_string()),
+        )
+    }
+
+    pub fn play_context(
+        &self,
+        device: Option<&str>,
+        context_uri: &str,
+        offset_uri: Option<&str>,
+    ) -> Result<(), String> {
+        let mut body = serde_json::json!({ "context_uri": context_uri });
+        if let Some(uri) = offset_uri {
+            body["offset"] = serde_json::json!({ "uri": uri });
+        }
+        self.start_playback(device, body)
+    }
+
+    pub fn play_uris(&self, device: Option<&str>, uris: &[String]) -> Result<(), String> {
+        self.start_playback(device, serde_json::json!({ "uris": uris }))
+    }
+
+    pub fn play_uris_from(
+        &self,
+        device: Option<&str>,
+        uris: &[String],
+        offset_uri: &str,
+    ) -> Result<(), String> {
+        self.start_playback(
+            device,
+            serde_json::json!({ "uris": uris, "offset": { "uri": offset_uri } }),
         )
     }
 

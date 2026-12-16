@@ -118,6 +118,8 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                     .role("button")
                     .label(format!("Confirm delete {name} preset"))
                     .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
                     .h(32.0)
                     .px(10.0)
                     .radius(16.0)
@@ -178,6 +180,8 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
     } else {
         save_btn = save_btn
             .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
             .fill(t.accent)
             .cursor(rune::Cursor::Pointer)
             .child(text("Save").font(ty::ROW_TITLE).color(t.accent_ink))
@@ -408,6 +412,8 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                             .role("button")
                             .label("Play on this computer")
                             .focusable(true)
+                            .press_on_return()
+                            .focus_ring(2.0, 2.0, t.accent)
                             .h(36.0)
                             .px(14.0)
                             .radius(8.0)
@@ -690,6 +696,8 @@ where
     } else {
         chip = chip
             .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
             .cursor(rune::Cursor::Pointer)
             .hover(fill)
             .on_press(on_press);
