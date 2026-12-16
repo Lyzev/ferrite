@@ -14,11 +14,11 @@
 <rect x="72" y="400" width="210" height="8" rx="4" fill="#2ECC7A"/>
 <rect x="330" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
 <text x="354" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">COLD START</text>
-<text x="354" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">0.14 s</text>
+<text x="354" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">0.15 s</text>
 <text x="354" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">spawn → first frame</text>
 <text x="354" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">rendered (headless)</text>
 <rect x="354" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="354" y="400" width="29" height="8" rx="4" fill="#2ECC7A"/>
+<rect x="354" y="400" width="32" height="8" rx="4" fill="#2ECC7A"/>
 <rect x="612" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
 <text x="636" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">FRAME CPU (P95)</text>
 <text x="636" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">0.36 ms</text>
@@ -35,6 +35,6 @@
 <rect x="918" y="400" width="143" height="8" rx="4" fill="#2ECC7A"/>
 <rect x="48" y="484" width="1104" height="1" fill="#2E2A26"/>
 <text x="48" y="516" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#A8A29A">AMD Ryzen 7 3700X · 62 GB RAM · Fedora Silverblue · Dec 2026 · release build</text>
-<text x="48" y="546" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" fill="#8A857E">EQ: Rock preset, 44.1 kHz stereo, 20 biquads · Frame CPU: scripted navigation, 151 frames · Peak RSS (first frame): 83 MB</text>
+<text x="48" y="546" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" fill="#8A857E">EQ: Rock preset, 44.1 kHz stereo, 20 biquads · Frame CPU: scripted navigation, 151 frames · Peak RSS (first frame): 81 MB</text>
 <path d="M48 612 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0" fill="none" stroke="#2ECC7A" stroke-width="3" stroke-linecap="round" opacity="0.35"/>
 </svg>
