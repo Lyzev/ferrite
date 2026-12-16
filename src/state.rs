@@ -220,6 +220,8 @@ pub struct State {
     pub lyrics_chrome_deadline: Option<Instant>,
     pub lyrics_chrome_live: rune::Live<f32>,
     pub lyrics_chrome_offset_live: rune::Live<[f32; 2]>,
+    /// Full-window bottom transport chrome offset (auto-hides with the top bar).
+    pub lyrics_chrome_bottom_offset_live: rune::Live<[f32; 2]>,
     pub lyrics_timing_open: bool,
     pub detail_loading: bool,
     pub devices: Vec<Device>,
@@ -384,6 +386,7 @@ impl State {
             lyrics_chrome_deadline: None,
             lyrics_chrome_live: rune::Live::new(1.0),
             lyrics_chrome_offset_live: rune::Live::new([0.0, 0.0]),
+            lyrics_chrome_bottom_offset_live: rune::Live::new([0.0, 0.0]),
             lyrics_timing_open: false,
             detail_loading: false,
             devices: Vec::new(),

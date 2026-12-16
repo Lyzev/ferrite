@@ -499,6 +499,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .key("volume-controls")
                 .gap(4.0)
                 .center_y()
+                .hit()
                 .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx| {
                     if ev.phase == rune::GesturePhase::Ended {
                         s.playback.volume_wheel_remainder = 0.0;

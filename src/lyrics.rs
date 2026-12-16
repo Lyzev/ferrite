@@ -2,12 +2,12 @@
 
 pub(crate) use crate::lyrics_sources::LyricLine;
 use crate::lyrics_sources::{self as sources, FetchOutcome};
-use crate::model::TrackRow;
+use crate::model::{RepeatMode, TrackRow, fmt_duration};
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::{icons, store, widgets};
 use rune::{El, ScrollSpec, Spring, Transition, col, el, icon, row, text};
-use rune_kit::ScrollBar as _;
+use rune_kit::{Loader, ScrollBar as _};
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -65,6 +65,12 @@ pub struct LyricsState {
     pub(crate) cooldown_until: Option<Instant>,
     /// Manual scrolling suspends auto-centering until the user resumes follow.
     pub scroll_locked: bool,
+    /// Ask the next poll to re-center the active line (opening lyrics,
+    /// entering full-window mode, or enabling the always-center setting).
+    pub recenter_requested: bool,
+    /// Last measured height of the lyrics scroll viewport, used to pad the
+    /// list so even the first and last lines can sit at its vertical centre.
+    pub viewport_h: std::cell::Cell<f32>,
 }
 
 /// Backwards player-position jumps up to this size are treated as event
@@ -74,6 +80,7 @@ const LYRIC_CLOCK_BACK_TOLERANCE_MS: u64 = 1000;
 /// Full-window lyrics top bar: auto-hide after this much pointer inactivity.
 const LYRIC_CHROME_HIDE_DELAY: Duration = Duration::from_secs(3);
 const LYRIC_CHROME_HIDDEN_OFFSET: [f32; 2] = [0.0, -80.0];
+const LYRIC_CHROME_BOTTOM_HIDDEN_OFFSET: [f32; 2] = [0.0, 80.0];
 const LYRIC_OFFSET_LIMIT_MS: i32 = 10_000;
 
 /// Effective lyric delay: positive delays line highlighting/karaoke.
@@ -117,6 +124,8 @@ impl State {
             self.lyrics.full = false;
             self.reset_lyrics_chrome();
         } else {
+            self.lyrics.scroll_locked = false;
+            self.lyrics.recenter_requested = true;
             self.ensure_lyrics_art();
             if self.lyrics.status == LyricsStatus::Error {
                 // Let the user retry by opening again unless a cooldown is active.
@@ -155,10 +164,13 @@ impl State {
         self.lyrics_chrome_deadline = None;
         self.lyrics_chrome_live.set(1.0);
         self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+        self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
     }
 
     pub fn leave_lyrics_full(&mut self) {
         self.lyrics.full = false;
+        self.lyrics.scroll_locked = false;
+        self.lyrics.recenter_requested = true;
         self.reset_lyrics_chrome();
         self.version += 1;
     }
@@ -169,8 +181,11 @@ impl State {
             return;
         }
         self.lyrics.full = true;
+        self.lyrics.scroll_locked = false;
+        self.lyrics.recenter_requested = true;
         self.lyrics_chrome_live.set(1.0);
         self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+        self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
         self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
         tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
         self.version += 1;
@@ -186,6 +201,7 @@ impl State {
         if self.lyrics_chrome_live.get() < 1.0 {
             self.lyrics_chrome_live.set(1.0);
             self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+            self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
         }
         self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
         tx.live_only();
@@ -194,13 +210,13 @@ impl State {
         }
     }
 
-    fn poll_lyrics_chrome(&mut self, clock: f64, tx: &mut rune::Tx) {
+    fn poll_lyrics_chrome(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
         if !self.lyrics.full {
             self.lyrics_chrome_deadline = None;
-            return;
+            return false;
         }
         let Some(deadline) = self.lyrics_chrome_deadline else {
-            return;
+            return false;
         };
         let now = Instant::now();
         if now >= deadline {
@@ -208,8 +224,12 @@ impl State {
             self.lyrics_chrome_live.set(0.0);
             self.lyrics_chrome_offset_live
                 .set(LYRIC_CHROME_HIDDEN_OFFSET);
+            self.lyrics_chrome_bottom_offset_live
+                .set(LYRIC_CHROME_BOTTOM_HIDDEN_OFFSET);
+            true
         } else {
             tx.wake_at(clock + (deadline - now).as_secs_f64().max(0.05));
+            false
         }
     }
 
@@ -304,6 +324,9 @@ impl State {
         }
         store::save_settings(&self.settings.clone());
         self.sync_lyric_active_to_offset();
+        if self.settings.lyrics_center_active {
+            self.lyrics.recenter_requested = true;
+        }
         self.version += 1;
     }
 
@@ -323,6 +346,9 @@ impl State {
         }
         store::save_settings(&self.settings.clone());
         self.sync_lyric_active_to_offset();
+        if self.settings.lyrics_center_active {
+            self.lyrics.recenter_requested = true;
+        }
         self.version += 1;
     }
 
@@ -457,12 +483,23 @@ impl State {
                 animate: false,
             };
         }
-        self.poll_lyrics_chrome(clock, tx);
-        let mut changed = false;
-        let mut animate = false;
+        let chrome_hidden = self.poll_lyrics_chrome(clock, tx);
+        let mut changed = chrome_hidden;
+        let mut animate = chrome_hidden;
         if self.lyrics_scroll_input.swap(false, Ordering::Relaxed) && !self.lyrics.scroll_locked {
             self.lyrics.scroll_locked = true;
             changed = true;
+        }
+        if self.lyrics.recenter_requested {
+            self.lyrics.recenter_requested = false;
+            if !self.lyrics.scroll_locked
+                && let Some(i) = self.lyrics.active
+                && self.lyrics.lines.get(i).is_some()
+            {
+                tx.scroll_center_in("lyrics-scroll", format!("lyric-line-{i}"));
+                changed = true;
+                animate = true;
+            }
         }
         if let Some(until) = self.lyrics.cooldown_until {
             let now = Instant::now();
@@ -522,7 +559,14 @@ impl State {
                 if let Some(i) = active
                     && !self.lyrics.scroll_locked
                 {
-                    tx.scroll_center_unless_visible_in("lyrics-scroll", format!("lyric-line-{i}"));
+                    if self.settings.lyrics_center_active {
+                        tx.scroll_center_in("lyrics-scroll", format!("lyric-line-{i}"));
+                    } else {
+                        tx.scroll_center_unless_visible_in(
+                            "lyrics-scroll",
+                            format!("lyric-line-{i}"),
+                        );
+                    }
                 }
                 changed = true;
                 animate = true;
@@ -1104,10 +1148,19 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             if s.lyrics.instrumental {
                 return message("Instrumental", "No lyrics for this track.", t);
             }
-            let (text_font, gap, pt, pb) = if full {
+            let (text_font, gap, base_pt, base_pb): (rune::tok::TextStyle, f32, f32, f32) = if full
+            {
                 (ty::LYRIC_FULL, 16.0, 110.0, 140.0)
             } else {
                 (ty::LYRIC, 10.0, 96.0, 120.0)
+            };
+            let (pt, pb) = if s.settings.lyrics_center_active {
+                let viewport_h = s.lyrics.viewport_h.get();
+                let line_h = if full { 38.0 } else { 30.0 };
+                let center_pad = ((viewport_h - line_h) * 0.5).max(0.0);
+                (base_pt.max(center_pad), base_pb.max(center_pad))
+            } else {
+                (base_pt, base_pb)
             };
             let mut list = col().w_full().gap(gap).pt(pt).pb(pb);
             if !full {
@@ -1201,6 +1254,15 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
+                    .on_layout(|s: &mut State, rect: [f32; 4]| {
+                        let h = rect[3];
+                        if (s.lyrics.viewport_h.get() - h).abs() > 0.5 {
+                            s.lyrics.viewport_h.set(h);
+                            if s.settings.lyrics_center_active {
+                                s.lyrics.recenter_requested = true;
+                            }
+                        }
+                    })
                     .chain_scroll_offset(move |pos: rune::ScrollPos| {
                         if matches!(
                             pos.source,
@@ -1226,6 +1288,242 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             body
         }
     }
+}
+
+fn full_chrome_transport(s: &State, t: &Theme, k: &rune_kit::Kit) -> El {
+    let has_track = s.playback.track().is_some();
+    let playing = s.playback.is_playing();
+    let pending = s.playback.play_pending;
+    let snapshot = s.playback.snapshot.as_ref();
+    let shuffle_on = snapshot.map(|snap| snap.shuffle).unwrap_or(false);
+    let repeat_mode = snapshot.map(|snap| snap.repeat).unwrap_or(RepeatMode::Off);
+
+    let play_btn = if !has_track && pending.is_none() {
+        el().key("lyrics-play-pause")
+            .role("button")
+            .label("Play")
+            .checked(false)
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(t.hover)
+            .center()
+            .disabled(true)
+            .child(icon(&icons::PLAY, 22.0).color(t.text_faint))
+    } else if let Some(want) = pending {
+        el().key("lyrics-play-pause")
+            .role("button")
+            .label(if want { "Loading" } else { "Pausing" })
+            .checked(want)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(t.accent)
+            .center()
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.accent)
+            .child(
+                Loader::new()
+                    .size(22.0)
+                    .essential(true)
+                    .color(t.accent_ink)
+                    .build(k),
+            )
+            .on_press(|s: &mut State| s.toggle_play())
+    } else {
+        el().key("lyrics-play-pause")
+            .role("button")
+            .label(if playing { "Pause" } else { "Play" })
+            .checked(playing)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
+            .size(44.0, 44.0)
+            .radius(22.0)
+            .fill(t.accent)
+            .center()
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.accent)
+            .child(
+                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 22.0).color(t.accent_ink),
+            )
+            .on_press(|s: &mut State| s.toggle_play())
+    };
+
+    let mut shuffle_btn = widgets::toggle_btn(
+        &icons::SHUFFLE,
+        if shuffle_on { "Shuffle on" } else { "Shuffle" },
+        t,
+        shuffle_on,
+        false,
+        !has_track,
+    )
+    .key("lyrics-shuffle");
+    if has_track {
+        shuffle_btn = shuffle_btn.on_press(|s: &mut State| s.toggle_shuffle());
+    }
+    let mut prev_btn =
+        widgets::icon_btn_state(&icons::PREV, "Previous", 42.0, t, false, !has_track)
+            .key("lyrics-prev");
+    if has_track {
+        prev_btn = prev_btn.on_press(|s: &mut State| s.prev_track());
+    }
+    let mut next_btn = widgets::icon_btn_state(&icons::NEXT, "Next", 42.0, t, false, !has_track)
+        .key("lyrics-next");
+    if has_track {
+        next_btn = next_btn.on_press(|s: &mut State| s.next_track());
+    }
+    let mut repeat_btn = widgets::toggle_btn(
+        &icons::REPEAT,
+        match repeat_mode {
+            RepeatMode::Off => "Repeat off",
+            RepeatMode::Context => "Repeat all",
+            RepeatMode::Track => "Repeat one",
+        },
+        t,
+        repeat_mode != RepeatMode::Off,
+        repeat_mode == RepeatMode::Track,
+        !has_track,
+    )
+    .key("lyrics-repeat");
+    if has_track {
+        repeat_btn = repeat_btn.on_press(|s: &mut State| s.cycle_repeat());
+    }
+
+    let duration_ms = snapshot.map(|snap| snap.duration_ms).unwrap_or(0);
+    let progress_ms = s.playback.display_ms.min(if duration_ms == 0 {
+        s.playback.display_ms
+    } else {
+        duration_ms
+    });
+    let shown_ms = s
+        .playback
+        .seek_preview
+        .unwrap_or(progress_ms)
+        .min(if duration_ms == 0 {
+            s.playback.seek_preview.unwrap_or(progress_ms)
+        } else {
+            duration_ms
+        });
+    let time_color = if duration_ms == 0 {
+        t.text_faint
+    } else {
+        t.text_secondary
+    };
+    let left_clock = if duration_ms == 0 && has_track {
+        "0:00".to_string()
+    } else {
+        fmt_duration(shown_ms)
+    };
+    let right_clock = if duration_ms == 0 && has_track {
+        "--:--".to_string()
+    } else {
+        fmt_duration(duration_ms)
+    };
+    let seek = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            row().w(48.0).justify_end().child(
+                text(left_clock)
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(time_color),
+            ),
+        )
+        .child(
+            rune_kit::Slider::new(
+                "lyrics-seek",
+                if duration_ms == 0 {
+                    0.0
+                } else {
+                    (shown_ms / 1000) as f32
+                },
+            )
+            .range(0.0..=(duration_ms.max(1000) / 1000) as f32)
+            .step(1.0)
+            .control_size(rune_kit::ControlSize::Small)
+            .label("Seek")
+            .hide_label()
+            .disabled(duration_ms == 0)
+            .value_text(fmt_duration(shown_ms))
+            .fill()
+            .on_change(|s: &mut State, v, done| {
+                if done {
+                    s.seek_ms((v * 1000.0) as u64);
+                } else {
+                    s.playback.seek_preview = Some((v * 1000.0) as u64);
+                }
+            })
+            .on_cancel(|s: &mut State| {
+                s.playback.seek_preview = None;
+            })
+            .build(k),
+        )
+        .child(
+            row().w(48.0).justify_end().child(
+                text(right_clock)
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(time_color),
+            ),
+        );
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .justify_center()
+                .center_y()
+                .gap(8.0)
+                .child(shuffle_btn)
+                .child(prev_btn)
+                .child(play_btn)
+                .child(next_btn)
+                .child(repeat_btn),
+        )
+        .child(seek)
+}
+
+fn full_bottom_chrome(s: &State, t: &Theme) -> El {
+    let k = crate::theme::kit(t);
+    col()
+        .key("lyrics-chrome-bottom")
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
+        .w_full()
+        .fill(t.bg.alpha(0.93))
+        .live_opacity(s.lyrics_chrome_live.smooth(Spring::new(0.24, 0.0)))
+        .live_offset(
+            s.lyrics_chrome_bottom_offset_live
+                .smooth(Spring::new(0.30, -0.05)),
+        )
+        .child(el().w_full().h(1.0).fill(t.border))
+        .child(
+            row().w_full().justify_center().child(
+                col()
+                    .w_full()
+                    .max_w(760.0)
+                    .px(24.0)
+                    .pt(10.0)
+                    .pb(14.0)
+                    .child(full_chrome_transport(s, t, &k)),
+            ),
+        )
+}
+
+fn full_song_transition(s: &State) -> (Transition, f32, bool) {
+    if !s.settings.lyrics_track_transition || s.reduce_motion.get() {
+        return (Transition::none(), 0.0, false);
+    }
+    let secs = (s.settings.lyrics_track_transition_ms.clamp(150, 1500) as f32) / 1000.0;
+    let tr = match s.settings.lyrics_track_transition_style.as_str() {
+        "slide" => Transition::push(rune::Edge::Bottom),
+        "blur" => Transition::blur_replace(),
+        _ => Transition::opacity(),
+    };
+    (tr, secs, true)
 }
 
 pub fn panel(s: &State, t: &Theme) -> El {
@@ -1312,30 +1610,38 @@ pub fn panel(s: &State, t: &Theme) -> El {
     } else {
         header_inner
     };
-    let mut panel = col().key("lyrics-panel").h_full();
-    panel = if full {
-        panel
-            .w_full()
-            .fill(t.bg)
-            .on_pointer_move_local(|s: &mut State, _p, tx| s.lyrics_pointer_activity(tx))
-    } else {
-        panel
-            .w(s.settings
-                .lyrics_width
-                .clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH))
-            .live_width(&s.lyrics_width_live)
-            .fill(t.bar)
-            .border(1.0, t.border)
-    };
-    if s.settings.lyrics_blur_backdrop
-        && let Some(pixels) = art
-    {
-        panel = panel
-            .clip_rounded(0.0)
-            .child(backdrop_layer(pixels, t, full));
-    }
     if full {
-        let mut stage = row().w_full().grow(1.0).min_h(0.0);
+        let track_key = s
+            .playback
+            .track()
+            .map(|tr| tr.id.as_str())
+            .or(s.lyrics.track_id.as_deref())
+            .unwrap_or("none");
+        let (tr, secs, animate) = full_song_transition(s);
+        let mut song = col()
+            .key(format!("lyrics-full-song-{track_key}"))
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .w_full()
+            .h_full()
+            .clip_rounded(0.0)
+            .transition(tr);
+        if animate {
+            song = song
+                .transition_motion(
+                    rune::Curve::tween(secs, rune::Easing::EASE_OUT),
+                    rune::Curve::tween(secs * 0.75, rune::Easing::EASE_IN),
+                )
+                .transition_opacity_motion(
+                    rune::Curve::tween(secs, rune::Easing::EASE_OUT),
+                    rune::Curve::tween(secs * 0.75, rune::Easing::EASE_IN),
+                );
+        }
+        if s.settings.lyrics_blur_backdrop
+            && let Some(pixels) = art
+        {
+            song = song.child(backdrop_layer(pixels, t, true));
+        }
+        let mut stage = row().w_full().h_full().min_h(0.0);
         if s.settings.lyrics_show_cover {
             stage = stage.child(full_cover(art, t));
         }
@@ -1347,8 +1653,34 @@ pub fn panel(s: &State, t: &Theme) -> El {
                 .min_h(0.0)
                 .child(panel_body(s, t, true)),
         );
-        panel.child(stage).child(header)
+        song = song.child(stage);
+        col()
+            .key("lyrics-panel")
+            .w_full()
+            .h_full()
+            .fill(t.bg)
+            .clip_rounded(0.0)
+            .on_pointer_move_local(|s: &mut State, _p, tx| s.lyrics_pointer_activity(tx))
+            .child(song)
+            .child(header)
+            .child(full_bottom_chrome(s, t))
     } else {
+        let mut panel = col()
+            .key("lyrics-panel")
+            .h_full()
+            .w(s.settings
+                .lyrics_width
+                .clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH))
+            .live_width(&s.lyrics_width_live)
+            .fill(t.bar)
+            .border(1.0, t.border);
+        if s.settings.lyrics_blur_backdrop
+            && let Some(pixels) = art
+        {
+            panel = panel
+                .clip_rounded(0.0)
+                .child(backdrop_layer(pixels, t, false));
+        }
         let mut content = col().w_full().grow(1.0).min_h(0.0);
         if s.settings.lyrics_show_cover {
             content = content.child(side_cover_hero(s, art, t));

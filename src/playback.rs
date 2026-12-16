@@ -1105,6 +1105,7 @@ impl State {
         self.playback.volume_wheel_remainder = remainder;
         if next != current {
             self.apply_volume_percent(next);
+            self.version += 1;
         }
     }
 
