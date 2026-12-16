@@ -20,6 +20,7 @@ mod img;
 mod keys;
 mod library;
 mod login;
+mod lyrics;
 mod menus;
 mod model;
 #[cfg(target_os = "linux")]

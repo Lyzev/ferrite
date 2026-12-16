@@ -110,6 +110,8 @@ pub mod ty {
     pub const LABEL_CAPS: TextStyle = TextStyle::new(11.0, 600.0).lh(14.0);
     pub const BODY: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
     pub const TIME: TextStyle = TextStyle::new(12.0, 500.0).lh(16.0);
+    pub const LYRIC: TextStyle = TextStyle::new(16.0, 500.0).lh(24.0);
+    pub const LYRIC_ACTIVE: TextStyle = TextStyle::new(18.0, 700.0).lh(26.0);
 }
 
 /// Tabular figures for durations/clocks — durations must not jitter sideways.

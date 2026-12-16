@@ -127,6 +127,10 @@ pub const X: Icon = line(
     "x",
     r#"<path d="M18 6 6 18M6 6l12 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
+pub const LYRICS: Icon = line(
+    "lyrics",
+    r#"<path d="M4 5h16v11H9l-5 4V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9h8M8 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
 pub const PIN: Icon = line(
     "pin",
     r#"<path d="M9 3h6l-1 5 3 3v2H7v-2l3-3-1-5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 13v8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,

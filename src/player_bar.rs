@@ -477,12 +477,23 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             s.page = Page::Eq;
         });
 
+    let lyrics_btn =
+        widgets::icon_btn_state(&icons::LYRICS, "Lyrics", 36.0, t, s.lyrics.open, false)
+            .key("lyrics-btn")
+            .fill(if s.lyrics.open {
+                t.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .on_press(|s: &mut State| s.toggle_lyrics());
+
     let right = row()
         .gap(4.0)
         .center_y()
         .child(queue_pop)
         .child(devices_pop)
         .child(eq_btn)
+        .child(lyrics_btn)
         .child(vol_btn)
         .child(
             rune_kit::Slider::new("volume", pct as f32)

@@ -25,7 +25,9 @@ art are cached on disk and prefetched so browsing stays immediate.
 - Liked Songs, Playlists, Albums, Artists, Home, and Search, with a filter on Liked Songs.
 - 10-band EQ (31 Hz–16 kHz) with presets, custom presets, preamp, bypass, and a draggable
   curve editor; loudness normalization (Auto/Track/Album) with pregain offset.
-- Queue popover, queue editing, playlist creation, like/unlike, and track context menus.
+- Queue popover, queue editing, playlist creation, playlist pinning (pinned items appear in
+  the sidebar), like/unlike, and track context menus.
+- Synced lyrics panel (LRCLIB) with active-line highlighting and auto-scroll; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
 - A private local cache of library data and art to stay within Spotify's personal-tier API
   quotas. No telemetry, analytics, or third-party services.
@@ -118,10 +120,14 @@ player so GNOME/KDE media widgets and `playerctl` can control it.
 
 - Settings: `<config_dir>/ferrite/settings.json`
 - Credential-store fallback: `<config_dir>/ferrite/token.json` (mode `0600`)
-- Cache: `<cache_dir>/ferrite/` — library lists, cached detail pages, album art, librespot
-  credentials, and a bounded librespot audio cache (256 MB).
+- Cache: `<cache_dir>/ferrite/` — library lists, cached detail pages, album art, cached lyrics,
+  librespot credentials, and a bounded librespot audio cache (256 MB).
 - `<config_dir>` is `~/.config` and `<cache_dir>` is `~/.cache` on Linux; `%APPDATA%` and
   `%LOCALAPPDATA%` on Windows.
+
+When the lyrics panel is opened, Ferrite queries the free open lyrics database
+[lrclib.net](https://lrclib.net) using the track title, artist, album, and duration (no account
+token or personal data is sent) and caches the result locally for 30 days.
 
 Spotify's personal tier has small per-endpoint daily quotas. Ferrite caches lists, details, and
 art to reduce requests; known data stays visible while a refresh is in progress, and a
@@ -155,8 +161,8 @@ do not compile them):
 ```sh
 cargo run -- --snap out.png --scene library
 # scenes: logged-out | library | playing | paused | pending | search | devices |
-#         account-menu | home | showcase | context-menu | queue-popover | settings |
-#         create-playlist | eq | detail | detail-artist
+#         account-menu | home | showcase | lyrics | context-menu | queue-popover |
+#         settings | create-playlist | eq | detail | detail-artist
 ```
 
 Live scenes (`live-playlists`, `live-albums`, `live-artists`) require a stored token.
