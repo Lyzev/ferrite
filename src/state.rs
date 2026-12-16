@@ -188,6 +188,8 @@ pub struct State {
     pub artists_total: u32,
     pub detail: Option<Detail>,
     pub lyrics: LyricsState,
+    /// Live-bound width of the side lyrics panel (drag resizes without view rebuilds).
+    pub lyrics_width_live: rune::Live<f32>,
     pub detail_loading: bool,
     pub devices: Vec<Device>,
     pub queue_tracks: Vec<TrackRow>,
@@ -337,6 +339,7 @@ impl State {
             artists_total: 0,
             detail: None,
             lyrics: LyricsState::default(),
+            lyrics_width_live: rune::Live::new(settings.lyrics_width),
             detail_loading: false,
             devices: Vec::new(),
             queue_tracks: Vec::new(),

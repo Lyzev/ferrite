@@ -726,6 +726,7 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .w(s.settings
                 .lyrics_width
                 .clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH))
+            .live_width(&s.lyrics_width_live)
             .fill(t.bar)
             .border(1.0, t.border)
     };
@@ -746,24 +747,28 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
         .hover(t.hover)
         .child(el().w(1.0).h_full().fill(t.border))
         .on_drag(
-            |s: &mut State, drag: &mut rune::Drag, _tx| match drag.phase {
+            |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| match drag.phase {
                 rune::Phase::Down => {
                     drag.data = s.settings.lyrics_width;
                 }
                 rune::Phase::Move => {
                     let w = (drag.data - drag.dx).clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH);
-                    if (w - s.settings.lyrics_width).abs() >= 0.5 {
-                        s.settings.lyrics_width = w;
-                        s.version += 1;
-                    }
+                    s.lyrics_width_live.set(w);
+                    // Live width reflows the panel in place; skip rerunning the view.
+                    tx.live_only();
                 }
                 rune::Phase::Up => {
-                    if drag.cancelled() {
-                        s.settings.lyrics_width = drag.data;
-                        s.version += 1;
+                    let w = if drag.cancelled() {
+                        drag.data
                     } else {
+                        (drag.data - drag.dx).clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH)
+                    };
+                    s.settings.lyrics_width = w;
+                    s.lyrics_width_live.set(w);
+                    if !drag.cancelled() {
                         store::save_settings(&s.settings);
                     }
+                    s.version += 1;
                 }
             },
         )
