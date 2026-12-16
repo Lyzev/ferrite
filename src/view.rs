@@ -761,6 +761,9 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .footer(actions)
             .build(&k, layer);
     }
+    if s.lyrics_timing_open {
+        crate::lyrics::timing_dialog(s, t, layer);
+    }
     let body = if s.lyrics.open && s.lyrics.full {
         crate::lyrics::panel(s, t)
     } else {

@@ -141,7 +141,13 @@ impl State {
     pub fn close_lyrics(&mut self) {
         self.lyrics.open = false;
         self.lyrics.full = false;
+        self.lyrics_timing_open = false;
         self.reset_lyrics_chrome();
+        self.version += 1;
+    }
+
+    pub fn open_lyrics_timing(&mut self) {
+        self.lyrics_timing_open = true;
         self.version += 1;
     }
 
@@ -580,52 +586,41 @@ fn delay_button(
     action: Option<i32>,
     t: &Theme,
 ) -> El {
-    el().key(key)
+    let mut b = el()
+        .key(key)
         .role("button")
         .label(label)
         .focusable(true)
         .press_on_return()
         .focus_ring(2.0, 2.0, t.accent)
-        .h(24.0)
-        .px(7.0)
-        .radius(6.0)
-        .fill(t.raised)
+        .h(32.0)
+        .px(11.0)
+        .radius(8.0)
         .border(1.0, t.border)
         .center()
         .cursor(rune::Cursor::Pointer)
         .hover(t.hover)
-        .child(text(label).font(ty::ROW_SECONDARY).color(t.text))
-        .on_press(move |s: &mut State| match action {
-            Some(delta) => s.adjust_lyric_delay(delta, per_track),
-            None => s.reset_lyric_delay(per_track),
-        })
+        .child(text(label).font(ty::ROW_TITLE).color(t.text));
+    b = if action.is_none() {
+        b.fill(t.raised)
+    } else {
+        b.fill(t.bg)
+    };
+    b.on_press(move |s: &mut State| match action {
+        Some(delta) => s.adjust_lyric_delay(delta, per_track),
+        None => s.reset_lyric_delay(per_track),
+    })
 }
 
-/// Compact lyric-delay controls (shared by the panel chrome and Settings).
-/// `per_track` edits the current track's override; otherwise the global default.
-pub(crate) fn timing_controls(s: &State, t: &Theme, per_track: bool) -> El {
-    let offset = if per_track {
-        lyric_offset_ms(s)
-    } else {
-        i64::from(s.settings.lyrics_offset_ms)
-    };
-    let prefix = if per_track {
-        "lyrics-delay-track"
-    } else {
-        "lyrics-delay-global"
-    };
-    let mut out = row()
-        .key(format!("{prefix}-row"))
-        .flex_wrap()
-        .gap(4.0)
-        .center_y()
-        .child(
-            text(format!("Delay {}", format_delay(offset)))
-                .font(ty::ROW_SECONDARY)
-                .color(t.text_secondary),
-        );
-    for (label, delta) in [("-0.5", -500), ("-0.1", -100), ("+0.1", 100), ("+0.5", 500)] {
-        out = out.child(delay_button(
+fn delay_section(title: &str, value_ms: i64, per_track: bool, prefix: &str, t: &Theme) -> El {
+    let mut controls = row().w_full().gap(6.0).center_y();
+    for (label, delta) in [
+        ("-0.5s", -500),
+        ("-0.1s", -100),
+        ("+0.1s", 100),
+        ("+0.5s", 500),
+    ] {
+        controls = controls.child(delay_button(
             format!("{prefix}-{delta}"),
             label,
             per_track,
@@ -633,37 +628,102 @@ pub(crate) fn timing_controls(s: &State, t: &Theme, per_track: bool) -> El {
             t,
         ));
     }
-    out = out.child(delay_button(
+    controls = controls.child(el().grow(1.0)).child(delay_button(
         format!("{prefix}-reset"),
         "Reset",
         per_track,
         None,
         t,
     ));
-    if per_track && s.lyrics.scroll_locked && s.lyrics.active.is_some() {
-        out = out.child(
-            el().key("lyrics-jump-current")
-                .role("button")
-                .label("Jump to current line")
-                .focusable(true)
-                .press_on_return()
-                .focus_ring(2.0, 2.0, t.accent)
-                .h(24.0)
-                .px(8.0)
-                .radius(6.0)
-                .fill(t.accent)
-                .center()
-                .cursor(rune::Cursor::Pointer)
-                .hover(t.accent)
+    col()
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(title).font(ty::ROW_TITLE).color(t.text).grow(1.0))
                 .child(
-                    text("Jump to current line")
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.accent_ink),
-                )
-                .on_press(|s: &mut State, tx: &mut rune::Tx| s.resume_lyrics_follow(tx)),
+                    text(format_delay(value_ms))
+                        .font(ty::BODY.features(crate::theme::TIME_FEATURES))
+                        .color(t.text_secondary),
+                ),
+        )
+        .child(controls)
+}
+
+pub(crate) fn timing_open_button(t: &Theme, size: f32) -> El {
+    widgets::icon_btn(&icons::CLOCK, "Lyric timing", size, t, false)
+        .key("lyrics-timing-open")
+        .on_press(|s: &mut State| s.open_lyrics_timing())
+}
+
+pub(crate) fn timing_dialog(s: &State, t: &Theme, layer: &mut Vec<El>) {
+    let k = crate::theme::kit(t);
+    let global = i64::from(s.settings.lyrics_offset_ms);
+    let mut body = col().w_full().gap(14.0).child(delay_section(
+        "This track",
+        lyric_offset_ms(s),
+        true,
+        "lyrics-delay-track",
+        t,
+    ));
+    if global != 0 {
+        body = body.child(
+            text(format!(
+                "Includes the default delay {}",
+                format_delay(global)
+            ))
+            .font(ty::ROW_SECONDARY)
+            .color(t.text_faint),
         );
     }
-    out
+    body = body
+        .child(el().w_full().h(1.0).fill(t.border))
+        .child(delay_section(
+            "Default for all tracks",
+            global,
+            false,
+            "lyrics-delay-global",
+            t,
+        ))
+        .child(
+            text("Positive values show lyric highlighting and karaoke later.")
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_faint)
+                .wrap(),
+        );
+    let done = el()
+        .key("lyrics-timing-done")
+        .role("button")
+        .label("Done")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(36.0)
+        .px(16.0)
+        .radius(8.0)
+        .fill(t.accent)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .child(text("Done").font(ty::ROW_TITLE).color(t.accent_ink))
+        .on_press(|s: &mut State| {
+            s.lyrics_timing_open = false;
+            s.version += 1;
+        });
+    rune_kit::Dialog::new("lyrics-timing", "Lyric timing")
+        .description("Fine-tune when lines highlight without leaving the lyrics.")
+        .width(440.0)
+        .fit()
+        .body_padded(true)
+        .open(true)
+        .on_close(|s: &mut State| {
+            s.lyrics_timing_open = false;
+            s.version += 1;
+        })
+        .child(body)
+        .footer(row().w_full().justify_end().child(done))
+        .build(&k, layer);
 }
 
 fn art_pixels<'a>(s: &'a State, track: &TrackRow) -> Option<&'a rune::Pixels> {
@@ -1153,22 +1213,15 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     .scroll_bar_styled(crate::theme::scroll_style(t)),
             );
             if !full {
-                let mut footer = col().w_full().gap(4.0).px(12.0).py(8.0).child(
-                    row().w_full().justify_center().child(
-                        text(format!("Lyrics via {}", lyrics_source(s)))
-                            .font(ty::ROW_SECONDARY)
-                            .color(t.text_faint),
-                    ),
+                let mut source_row = row().w_full().justify_center().center_y().gap(2.0).child(
+                    text(format!("Lyrics via {}", lyrics_source(s)))
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_faint),
                 );
                 if clickable && !s.lyrics.lines.is_empty() {
-                    footer = footer.child(
-                        row()
-                            .w_full()
-                            .justify_center()
-                            .child(timing_controls(s, t, true)),
-                    );
+                    source_row = source_row.child(timing_open_button(t, 26.0));
                 }
-                body = body.child(footer);
+                body = body.child(row().w_full().py(6.0).child(source_row));
             }
             body
         }
@@ -1219,16 +1272,21 @@ pub fn panel(s: &State, t: &Theme) -> El {
                 .single_line()
                 .truncate(),
         );
-        row()
+        let mut right = row().gap(8.0).center_y().child(left);
+        if s.lyrics.status == LyricsStatus::Ready
+            && s.lyrics.synced
+            && !s.lyrics.instrumental
+            && !s.lyrics.lines.is_empty()
+        {
+            right = right.child(timing_open_button(t, 32.0));
+        }
+        right
+            .child(full_toggle)
+            .child(close_btn)
             .w_full()
-            .gap(8.0)
-            .center_y()
             .px(24.0)
             .pt(12.0)
             .pb(10.0)
-            .child(left)
-            .child(full_toggle)
-            .child(close_btn)
     } else {
         row()
             .w_full()
@@ -1242,7 +1300,7 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .child(close_btn)
     };
     let header = if full {
-        let mut chrome = col()
+        let chrome = col()
             .key("lyrics-chrome")
             .pin(Some(0.0), Some(0.0), Some(0.0), None)
             .w_full()
@@ -1250,20 +1308,6 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .live_opacity(s.lyrics_chrome_live.smooth(Spring::new(0.24, 0.0)))
             .live_offset(s.lyrics_chrome_offset_live.smooth(Spring::new(0.30, -0.05)))
             .child(header_inner);
-        if s.lyrics.status == LyricsStatus::Ready
-            && s.lyrics.synced
-            && !s.lyrics.instrumental
-            && !s.lyrics.lines.is_empty()
-        {
-            chrome = chrome.child(
-                row()
-                    .w_full()
-                    .justify_end()
-                    .px(24.0)
-                    .pb(8.0)
-                    .child(timing_controls(s, t, true)),
-            );
-        }
         chrome.child(el().w_full().h(1.0).fill(t.border))
     } else {
         header_inner
