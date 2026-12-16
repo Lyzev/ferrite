@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 492x realtime EQ throughput, 0.16s cold start, 0.36ms p95 frame CPU, 31.8MB AppImage (Ryzen 7 3700X, Dec 2026)">
+  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 1395x realtime EQ throughput, 0.15s cold start, 0.36ms p95 frame CPU, 25.1MB AppImage (Ryzen 7 3700X, Dec 2026)">
 </p>
 
 # Ferrite
