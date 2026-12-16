@@ -270,6 +270,7 @@ pub struct State {
     pub search_pending_offset: u32,
     pub search_failed_append: bool,
     pub home_recent_failed: bool,
+    pub home_error: Option<String>,
     pub home_top_failed: bool,
     pub home_artists_failed: bool,
     pub home_recent_tried: bool,
@@ -293,7 +294,7 @@ impl State {
             .or_else(|| settings.client_id.clone())
             .unwrap_or_default();
         Self {
-            page: Page::Liked,
+            page: Page::Home,
             display_name: None,
             product: String::new(),
             user_id: String::new(),
@@ -413,6 +414,7 @@ impl State {
             search_pending_offset: 0,
             search_failed_append: false,
             home_recent_failed: false,
+            home_error: None,
             home_top_failed: false,
             home_artists_failed: false,
             home_recent_tried: false,
@@ -586,6 +588,7 @@ impl State {
         self.busy = false;
         // Land on a populated page (whichever is showing) with live playback state.
         match self.page {
+            Page::Home => self.ensure_home(),
             Page::Playlists => self.ensure_playlists(),
             Page::Albums => self.ensure_albums(),
             Page::Artists => self.ensure_artists(),
@@ -804,6 +807,7 @@ impl State {
         self.home_top_tried = false;
         self.home_artists_tried = false;
         self.home_recent_failed = false;
+        self.home_error = None;
         self.home_top_failed = false;
         self.home_artists_failed = false;
         self.home_seq += 1;

@@ -9,6 +9,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 impl State {
+    /// Sign out and immediately restart the OAuth flow: used to grant newly
+    /// required scopes (e.g. when an older token lacks Home/Artists scopes).
+    pub fn reconnect_spotify(&mut self, tx: &mut Tx) {
+        self.sign_out();
+        self.start_login(tx);
+    }
+
     pub fn start_login(&mut self, tx: &mut Tx) {
         if self.busy {
             return;

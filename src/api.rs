@@ -191,7 +191,12 @@ impl Client {
                         Some(std::time::Instant::now() + Duration::from_secs(wait));
                     return Err(RATE_LIMIT_MSG.to_string());
                 }
-                Err(ureq::Error::Status(code, _)) => return Err(friendly_status(code, path)),
+                Err(ureq::Error::Status(code, resp)) => {
+                    let detail = resp.into_string().unwrap_or_default();
+                    let preview: String = detail.chars().take(300).collect();
+                    eprintln!("Spotify API {code} {method} {path}: {preview}");
+                    return Err(friendly_status(code, &detail));
+                }
                 Err(_) => {
                     return Err(
                         "Couldn't reach Spotify. Check your connection and try again.".to_string(),
@@ -500,10 +505,28 @@ fn album_raw(album: &AlbumSummary) -> RawAlbum {
 const RATE_LIMIT_MSG: &str =
     "Spotify's request limit is reached \u{2014} cached data stays available; try again later.";
 
-fn friendly_status(code: u16, _path: &str) -> String {
+fn spotify_error_message(detail: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(detail)
+        .ok()?
+        .get("error")?
+        .get("message")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn friendly_status(code: u16, detail: &str) -> String {
     match code {
         401 => "Session expired \u{2014} sign in again.".to_string(),
-        403 => "Spotify refused that request \u{2014} check your Premium plan, app allowlist, or permissions.".to_string(),
+        403 => match spotify_error_message(detail) {
+            Some(message) if message.to_ascii_lowercase().contains("scope") => {
+                "Spotify login is missing a permission \u{2014} sign out and sign in again to grant access.".to_string()
+            }
+            Some(message) if message.to_ascii_lowercase().contains("premium") => {
+                "Spotify Premium is required for this request.".to_string()
+            }
+            Some(message) => format!("Spotify refused that request: {message}"),
+            None => "Spotify refused that request \u{2014} check your Premium plan, app allowlist, or permissions.".to_string(),
+        },
         404 => "That item may have been removed or is no longer available.".to_string(),
         429 => RATE_LIMIT_MSG.to_string(),
         _ => "Spotify returned an error. Try again in a moment.".to_string(),
