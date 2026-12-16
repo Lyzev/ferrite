@@ -594,6 +594,9 @@ impl State {
             Page::Artists => self.ensure_artists(),
             _ => self.ensure_liked(),
         }
+        if !self.settings.pinned_playlists.is_empty() {
+            self.ensure_playlists();
+        }
         self.refresh_player();
         #[cfg(target_os = "linux")]
         self.start_mpris();
@@ -613,6 +616,7 @@ impl State {
             self.settings.pinned_playlists.insert(0, id.to_string());
         }
         store::save_settings(&self.settings);
+        self.warm_pinned_playlist_art();
         self.version += 1;
     }
 

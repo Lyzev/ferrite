@@ -76,6 +76,20 @@ fn recompute_liked_total(s: &mut State) {
 }
 
 impl State {
+    /// Warm small art for pinned playlist shortcuts shown in the sidebar.
+    pub(crate) fn warm_pinned_playlist_art(&mut self) {
+        let Some(handle) = self.handle() else {
+            return;
+        };
+        for id in &self.settings.pinned_playlists {
+            if let Some(p) = self.playlists.iter().find(|p| &p.id == id)
+                && let Some(url) = crate::model::pick_image(&p.images, 96)
+            {
+                self.art.request(&url, 24.0, &handle);
+            }
+        }
+    }
+
     pub(crate) fn ensure_liked(&mut self) {
         if self.liked_cache_done || self.liked_cache_loading || self.liked_loading {
             return;
@@ -263,10 +277,12 @@ impl State {
                 &mut 0,
                 &mut Vec::new(),
             ) {
+                self.warm_pinned_playlist_art();
                 self.version += 1;
                 return;
             }
             if !self.playlists.is_empty() {
+                self.warm_pinned_playlist_art();
                 self.version += 1;
             }
             self.fetch_playlists(0);
@@ -294,6 +310,7 @@ impl State {
                             s.playlists.clear();
                         }
                         s.playlists.extend(page.items);
+                        s.warm_pinned_playlist_art();
                         s.version += 1;
                         save_cache("playlists", page.total, &s.playlists, 0, &[]);
                     }
