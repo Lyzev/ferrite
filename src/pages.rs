@@ -502,6 +502,27 @@ fn show_more_button(
         .on_press(on_press)
 }
 
+fn reconnect_button(t: &Theme) -> El {
+    el().key("home-reconnect")
+        .role("button")
+        .label("Reconnect Spotify")
+        .focusable(true)
+        .h(34.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.accent)
+        .self_start()
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.accent)
+        .child(
+            text("Reconnect Spotify")
+                .font(ty::ROW_TITLE)
+                .color(t.accent_ink),
+        )
+        .on_press(|s: &mut State, tx: &mut rune::Tx| s.reconnect_spotify(tx))
+}
+
 pub fn home_page(s: &State, t: &Theme) -> El {
     let all_empty =
         s.home_recent.is_empty() && s.home_top_tracks.is_empty() && s.home_top_artists.is_empty();
@@ -519,23 +540,27 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                     .color(t.text_secondary),
             );
         } else if s.home_recent_failed || s.home_top_failed || s.home_artists_failed {
+            let detail = s.home_error.clone().unwrap_or_else(|| {
+                "Spotify didn't answer. Check your connection and try again.".to_string()
+            });
             body = body
-                .child(widgets::empty_block(
-                    "Couldn't load Home",
-                    "Spotify didn't answer. Check your connection and try again.",
-                    t,
-                ))
-                .child(show_more_button(
-                    "Retry",
-                    "home-retry",
-                    t,
-                    |s: &mut State| {
-                        s.home_recent_tried = false;
-                        s.home_top_tried = false;
-                        s.home_artists_tried = false;
-                        s.ensure_home();
-                    },
-                ));
+                .child(widgets::empty_block("Couldn't load Home", &detail, t))
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(show_more_button(
+                            "Retry",
+                            "home-retry",
+                            t,
+                            |s: &mut State| {
+                                s.home_recent_tried = false;
+                                s.home_top_tried = false;
+                                s.home_artists_tried = false;
+                                s.ensure_home();
+                            },
+                        ))
+                        .child(reconnect_button(t)),
+                );
         } else {
             body = body.child(widgets::empty_state(
                 "Nothing here yet",

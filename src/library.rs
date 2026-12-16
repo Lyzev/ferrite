@@ -650,6 +650,7 @@ impl State {
             return;
         };
         self.home_loading = true;
+        self.home_error = None;
         self.home_seq += 1;
         let home_seq = self.home_seq;
         let _ = rune::task::spawn("ferrite-home", move || {
@@ -740,6 +741,7 @@ impl State {
                     && s.home_top_artists.is_empty()
                     && let Some(e) = first_err
                 {
+                    s.home_error = Some(e.clone());
                     s.status = Some(e);
                 }
                 s.version += 1;
