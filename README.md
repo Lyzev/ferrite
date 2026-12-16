@@ -28,10 +28,10 @@ art are cached on disk and prefetched so browsing stays immediate.
 - Queue popover, queue editing, playlist creation, playlist pinning (pinned items appear in
   the sidebar), like/unlike, and track context menus.
 - Synced lyrics panel with clickable time-seeking lines, active-line highlighting and
-  auto-scroll, a drag-resizable side panel, and a full-window lyrics mode (Esc exits). Optional
-  blurred cover backdrop, cover art, active-line glow, and karaoke-style animated active lyrics
-  are in Settings → Lyrics. Lyrics come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh
-  fallbacks; cached locally.
+  auto-scroll, a drag-resizable side panel, and a full-window lyrics mode (Esc exits; the top
+  bar auto-hides until pointer activity). Optional blurred cover backdrop, cover art,
+  active-line glow, and karaoke-style animated active lyrics are in Settings → Lyrics. Lyrics
+  come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
 - A private local cache of library data and art to stay within Spotify's personal-tier API
   quotas. No telemetry, analytics, or tracking; lyrics lookups go only to the sources listed

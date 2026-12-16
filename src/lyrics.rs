@@ -68,11 +68,16 @@ pub struct LyricsState {
 /// delivery jitter and absorbed; larger drops are real seeks/loops.
 const LYRIC_CLOCK_BACK_TOLERANCE_MS: u64 = 1000;
 
+/// Full-window lyrics top bar: auto-hide after this much pointer inactivity.
+const LYRIC_CHROME_HIDE_DELAY: Duration = Duration::from_secs(3);
+const LYRIC_CHROME_HIDDEN_OFFSET: [f32; 2] = [0.0, -80.0];
+
 impl State {
     pub fn toggle_lyrics(&mut self) {
         self.lyrics.open = !self.lyrics.open;
         if !self.lyrics.open {
             self.lyrics.full = false;
+            self.reset_lyrics_chrome();
         } else {
             self.ensure_lyrics_art();
             if self.lyrics.status == LyricsStatus::Error {
@@ -98,12 +103,70 @@ impl State {
     pub fn close_lyrics(&mut self) {
         self.lyrics.open = false;
         self.lyrics.full = false;
+        self.reset_lyrics_chrome();
         self.version += 1;
     }
 
-    pub fn toggle_lyrics_full(&mut self) {
-        self.lyrics.full = !self.lyrics.full;
+    fn reset_lyrics_chrome(&mut self) {
+        self.lyrics_chrome_deadline = None;
+        self.lyrics_chrome_live.set(1.0);
+        self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+    }
+
+    pub fn leave_lyrics_full(&mut self) {
+        self.lyrics.full = false;
+        self.reset_lyrics_chrome();
         self.version += 1;
+    }
+
+    pub fn toggle_lyrics_full(&mut self, tx: &mut rune::Tx) {
+        if self.lyrics.full {
+            self.leave_lyrics_full();
+            return;
+        }
+        self.lyrics.full = true;
+        self.lyrics_chrome_live.set(1.0);
+        self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+        self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
+        tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
+        self.version += 1;
+    }
+
+    /// Any pointer movement over full-window lyrics brings the top bar back
+    /// (or keeps it visible) and restarts the inactivity timer.
+    pub(crate) fn lyrics_pointer_activity(&mut self, tx: &mut rune::Tx) {
+        if !self.lyrics.full {
+            return;
+        }
+        let schedule = self.lyrics_chrome_deadline.is_none();
+        if self.lyrics_chrome_live.get() < 1.0 {
+            self.lyrics_chrome_live.set(1.0);
+            self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+        }
+        self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
+        tx.live_only();
+        if schedule {
+            tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
+        }
+    }
+
+    fn poll_lyrics_chrome(&mut self, clock: f64, tx: &mut rune::Tx) {
+        if !self.lyrics.full {
+            self.lyrics_chrome_deadline = None;
+            return;
+        }
+        let Some(deadline) = self.lyrics_chrome_deadline else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            self.lyrics_chrome_deadline = None;
+            self.lyrics_chrome_live.set(0.0);
+            self.lyrics_chrome_offset_live
+                .set(LYRIC_CHROME_HIDDEN_OFFSET);
+        } else {
+            tx.wake_at(clock + (deadline - now).as_secs_f64().max(0.05));
+        }
     }
 
     pub fn retry_lyrics(&mut self) {
@@ -238,6 +301,7 @@ impl State {
                 animate: false,
             };
         }
+        self.poll_lyrics_chrome(clock, tx);
         let mut changed = false;
         let mut animate = false;
         if let Some(until) = self.lyrics.cooldown_until {
@@ -377,18 +441,21 @@ fn cover_art(pixels: Option<&rune::Pixels>, size: f32, radius: f32, t: &Theme) -
 }
 
 fn backdrop_layer(pixels: &rune::Pixels, t: &Theme, full: bool) -> El {
-    let sigma = if full { 42.0 } else { 28.0 };
+    let sigma = if full { 46.0 } else { 30.0 };
+    // Keep the blurred cover visible as a tinted wash while holding enough
+    // contrast for secondary lyric text and controls even over bright artwork.
+    let image_opacity = if full { 0.55 } else { 0.5 };
     let scrim: [(f32, rune::Color); 3] = if full {
         [
-            (0.0, t.bg.alpha(0.20)),
-            (0.55, t.bg.alpha(0.34)),
-            (1.0, t.bg.alpha(0.66)),
+            (0.0, t.bg.alpha(0.84)),
+            (0.55, t.bg.alpha(0.78)),
+            (1.0, t.bg.alpha(0.90)),
         ]
     } else {
         [
-            (0.0, t.bg.alpha(0.22)),
-            (0.55, t.bg.alpha(0.38)),
-            (1.0, t.bg.alpha(0.72)),
+            (0.0, t.bg.alpha(0.82)),
+            (0.55, t.bg.alpha(0.76)),
+            (1.0, t.bg.alpha(0.90)),
         ]
     };
     col()
@@ -398,13 +465,22 @@ fn backdrop_layer(pixels: &rune::Pixels, t: &Theme, full: bool) -> El {
             el().key("lyrics-backdrop-img")
                 .pin(Some(-56.0), Some(-56.0), Some(-56.0), Some(-56.0))
                 .pixels_fit(pixels, rune::SurfaceFit::Fill)
-                .blur(sigma),
+                .blur(sigma)
+                .opacity(image_opacity),
         )
         .child(
             el().key("lyrics-backdrop-scrim")
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .linear_gradient(std::f32::consts::PI, scrim),
         )
+}
+
+fn lyrics_source(s: &State) -> &str {
+    if s.lyrics.source.is_empty() {
+        "LRCLIB"
+    } else {
+        s.lyrics.source.as_str()
+    }
 }
 
 fn side_cover_hero(s: &State, pixels: Option<&rune::Pixels>, t: &Theme) -> El {
@@ -803,36 +879,28 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             } else {
                 list
             };
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(
-                    col()
-                        .key("lyrics-scroll")
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(content)
-                        .scroll_bar_styled(crate::theme::scroll_style(t)),
-                )
-                .child(
+            let mut body = col().w_full().grow(1.0).min_h(0.0).child(
+                col()
+                    .key("lyrics-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(content)
+                    .scroll_bar_styled(crate::theme::scroll_style(t)),
+            );
+            if !full {
+                body = body.child(
                     row().w_full().justify_center().px(16.0).py(10.0).child(
-                        text(format!(
-                            "Lyrics via {}",
-                            if s.lyrics.source.is_empty() {
-                                "LRCLIB"
-                            } else {
-                                s.lyrics.source.as_str()
-                            }
-                        ))
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_faint),
+                        text(format!("Lyrics via {}", lyrics_source(s)))
+                            .font(ty::ROW_SECONDARY)
+                            .color(t.text_faint),
                     ),
-                )
+                );
+            }
+            body
         }
     }
 }
@@ -840,64 +908,88 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
 pub fn panel(s: &State, t: &Theme) -> El {
     let full = s.lyrics.full;
     let art = s.playback.track().and_then(|tr| art_pixels(s, tr));
-    let title: El = if full {
-        let mut left = row()
-            .grow(1.0)
-            .min_w(0.0)
-            .gap(12.0)
-            .center_y()
-            .child(text("Lyrics").font(ty::SECTION).color(t.text));
+    let full_toggle = widgets::icon_btn_state(
+        if full {
+            &icons::COLLAPSE
+        } else {
+            &icons::EXPAND
+        },
+        if full {
+            "Exit full-window lyrics"
+        } else {
+            "Full-window lyrics"
+        },
+        32.0,
+        t,
+        full,
+        false,
+    )
+    .key("lyrics-full-toggle")
+    .on_press(|s: &mut State, tx: &mut rune::Tx| s.toggle_lyrics_full(tx));
+    let close_btn = widgets::icon_btn_state(&icons::X, "Hide lyrics", 32.0, t, false, false)
+        .key("lyrics-close")
+        .on_press(|s: &mut State| s.close_lyrics());
+    let header_inner = if full {
+        let mut left = col().grow(1.0).min_w(0.0).gap(1.0);
         if let Some(tr) = s.playback.track() {
             left = left.child(
                 text(format!("{} \u{00b7} {}", tr.title, tr.artist))
-                    .font(ty::BODY)
-                    .color(t.text_secondary)
+                    .w_full()
+                    .font(ty::ROW_TITLE)
+                    .color(t.text)
                     .single_line()
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
+                    .truncate(),
             );
         }
-        left
-    } else {
-        text("Lyrics").font(ty::SECTION).color(t.text).grow(1.0)
-    };
-    let header = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .px(if full { 24.0 } else { 16.0 })
-        .pt(if full { 16.0 } else { 14.0 })
-        .pb(12.0)
-        .child(title)
-        .child(
-            widgets::icon_btn_state(
-                if full {
-                    &icons::COLLAPSE
-                } else {
-                    &icons::EXPAND
-                },
-                if full {
-                    "Exit full-window lyrics"
-                } else {
-                    "Full-window lyrics"
-                },
-                32.0,
-                t,
-                full,
-                false,
-            )
-            .key("lyrics-full-toggle")
-            .on_press(|s: &mut State| s.toggle_lyrics_full()),
-        )
-        .child(
-            widgets::icon_btn_state(&icons::X, "Hide lyrics", 32.0, t, false, false)
-                .key("lyrics-close")
-                .on_press(|s: &mut State| s.close_lyrics()),
+        left = left.child(
+            text(format!("Lyrics via {}", lyrics_source(s)))
+                .w_full()
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary)
+                .single_line()
+                .truncate(),
         );
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .px(24.0)
+            .pt(12.0)
+            .pb(10.0)
+            .child(left)
+            .child(full_toggle)
+            .child(close_btn)
+    } else {
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .px(16.0)
+            .pt(14.0)
+            .pb(12.0)
+            .child(text("Lyrics").font(ty::SECTION).color(t.text).grow(1.0))
+            .child(full_toggle)
+            .child(close_btn)
+    };
+    let header = if full {
+        col()
+            .key("lyrics-chrome")
+            .pin(Some(0.0), Some(0.0), Some(0.0), None)
+            .w_full()
+            .fill(t.bg.alpha(0.93))
+            .live_opacity(s.lyrics_chrome_live.smooth(Spring::new(0.24, 0.0)))
+            .live_offset(s.lyrics_chrome_offset_live.smooth(Spring::new(0.30, -0.05)))
+            .child(header_inner)
+            .child(el().w_full().h(1.0).fill(t.border))
+    } else {
+        header_inner
+    };
     let mut panel = col().key("lyrics-panel").h_full();
     panel = if full {
-        panel.w_full().fill(t.bg)
+        panel
+            .w_full()
+            .fill(t.bg)
+            .on_pointer_move_local(|s: &mut State, _p, tx| s.lyrics_pointer_activity(tx))
     } else {
         panel
             .w(s.settings
@@ -914,9 +1006,6 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .clip_rounded(0.0)
             .child(backdrop_layer(pixels, t, full));
     }
-    panel = panel
-        .child(header)
-        .child(el().w_full().h(1.0).fill(t.border));
     if full {
         let mut stage = row().w_full().grow(1.0).min_h(0.0);
         if s.settings.lyrics_show_cover {
@@ -930,14 +1019,17 @@ pub fn panel(s: &State, t: &Theme) -> El {
                 .min_h(0.0)
                 .child(panel_body(s, t, true)),
         );
-        panel.child(stage)
+        panel.child(stage).child(header)
     } else {
         let mut content = col().w_full().grow(1.0).min_h(0.0);
         if s.settings.lyrics_show_cover {
             content = content.child(side_cover_hero(s, art, t));
         }
         content = content.child(panel_body(s, t, false));
-        panel.child(content)
+        panel
+            .child(header)
+            .child(el().w_full().h(1.0).fill(t.border))
+            .child(content)
     }
 }
 
