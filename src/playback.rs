@@ -117,6 +117,9 @@ pub struct PlaybackState {
     /// Shuffle/repeat loaded from a saved session, applied to the snapshot
     /// built when the paused restore lands, then consumed.
     pub(crate) restore_controls: Option<(bool, RepeatMode)>,
+    /// Fractional percent carried between precise (trackpad) wheel events so
+    /// slow scrolls still step the rounded volume display.
+    pub(crate) volume_wheel_remainder: f32,
 }
 
 /// Context identity with collection-URI canonicalization: Spotify spells Liked
@@ -140,6 +143,37 @@ pub(crate) const PENDING_TIMEOUT_MSG: &str =
 /// toggle_mute (truncation vs rounding disagreed below 1%).
 pub(crate) fn volume_pct(v: f32) -> u32 {
     (v * 100.0).round().clamp(0.0, 100.0) as u32
+}
+
+fn next_wheel_volume(current_pct: u32, remainder: f32, delta_percent: f32) -> (u32, f32) {
+    let total = current_pct as f32 + remainder + delta_percent;
+    let clamped = total.clamp(0.0, 100.0);
+    let next = clamped.round() as u32;
+    let next_remainder = if clamped <= 0.0 || clamped >= 100.0 {
+        0.0
+    } else {
+        clamped - next as f32
+    };
+    (next, next_remainder)
+}
+
+/// Percent change for a vertical wheel/trackpad event over the volume control:
+/// five percent per notched wheel step, smoother for precise trackpad deltas.
+/// Rune's positive vertical delta moves content down (wheel up), which raises volume.
+pub(crate) fn wheel_volume_delta(ev: &rune::WheelEvent) -> Option<f32> {
+    let ticks = ev.ticks.filter(|t| t.is_finite()).unwrap_or(0.0);
+    if ev.dy.abs() < f32::EPSILON && ticks.abs() < f32::EPSILON {
+        return None;
+    }
+    if ticks.abs() < f32::EPSILON && ev.dx.abs() > ev.dy.abs() {
+        return None;
+    }
+    let delta = if ticks.abs() > f32::EPSILON {
+        ticks * 5.0
+    } else {
+        ev.dy / 24.0
+    };
+    (delta.abs() > f32::EPSILON).then_some(delta)
 }
 
 impl PlaybackState {
@@ -1037,6 +1071,12 @@ impl State {
     }
 
     pub fn set_volume_percent(&mut self, percent: u32) {
+        self.playback.volume_wheel_remainder = 0.0;
+        self.apply_volume_percent(percent);
+    }
+
+    fn apply_volume_percent(&mut self, percent: u32) {
+        let percent = percent.min(100);
         self.playback.volume = percent as f32 / 100.0;
         self.settings.volume = self.playback.volume;
         store::save_settings(&self.settings.clone());
@@ -1052,6 +1092,20 @@ impl State {
         });
         #[cfg(target_os = "linux")]
         self.publish_mpris();
+    }
+
+    /// Adjust volume by a fractional percent delta from the mouse wheel.
+    pub fn adjust_volume_wheel(&mut self, delta_percent: f32) {
+        if !delta_percent.is_finite() || delta_percent.abs() < f32::EPSILON {
+            return;
+        }
+        let current = volume_pct(self.playback.volume);
+        let (next, remainder) =
+            next_wheel_volume(current, self.playback.volume_wheel_remainder, delta_percent);
+        self.playback.volume_wheel_remainder = remainder;
+        if next != current {
+            self.apply_volume_percent(next);
+        }
     }
 
     pub fn set_shuffle_direct(&mut self, on: bool) {
@@ -1228,4 +1282,38 @@ impl State {
     }
 
     // -- local player events -------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{next_wheel_volume, wheel_volume_delta};
+
+    #[test]
+    fn wheel_delta_is_five_percent_per_notch_and_scales_trackpads() {
+        let notch_up = rune::WheelEvent::new(0.0, 120.0)
+            .ticks(Some(1.0))
+            .notch(true);
+        let notch_down = rune::WheelEvent::new(0.0, -120.0)
+            .ticks(Some(-1.0))
+            .notch(true);
+        assert_eq!(wheel_volume_delta(&notch_up), Some(5.0));
+        assert_eq!(wheel_volume_delta(&notch_down), Some(-5.0));
+
+        let trackpad_up = rune::WheelEvent::new(0.0, 12.0).precise(true);
+        assert_eq!(wheel_volume_delta(&trackpad_up), Some(0.5));
+        assert_eq!(wheel_volume_delta(&rune::WheelEvent::new(24.0, 0.0)), None);
+        assert_eq!(wheel_volume_delta(&rune::WheelEvent::new(0.0, 0.0)), None);
+    }
+
+    #[test]
+    fn wheel_volume_accumulates_and_clamps() {
+        let (pct, rem) = next_wheel_volume(50, 0.0, 0.4);
+        assert_eq!(pct, 50);
+        assert!((rem - 0.4).abs() < 1e-5);
+        let (pct, rem) = next_wheel_volume(pct, rem, 0.4);
+        assert_eq!(pct, 51);
+        assert!((rem + 0.2).abs() < 1e-5);
+        assert_eq!(next_wheel_volume(99, 0.8, 5.0), (100, 0.0));
+        assert_eq!(next_wheel_volume(1, -0.8, -5.0), (0, 0.0));
+    }
 }
