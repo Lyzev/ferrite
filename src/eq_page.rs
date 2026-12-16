@@ -100,24 +100,20 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         let name = custom.name.clone();
         let is_active = active_name.as_deref() == Some(custom.name.as_str());
         let confirming = s.eq_delete_confirm.as_deref() == Some(custom.name.as_str());
-        let mut chip_row = row()
-            .gap(4.0)
-            .center_y()
-            .child(preset_chip(
-                custom.name.clone(),
-                is_active,
-                bypassed && is_active,
-                false,
-                t,
-                move |s: &mut State| {
-                    s.apply_eq_values(gains, preamp);
-                },
-            ));
+        let mut chip_row = row().gap(4.0).center_y().child(preset_chip(
+            custom.name.clone(),
+            is_active,
+            bypassed && is_active,
+            false,
+            t,
+            move |s: &mut State| {
+                s.apply_eq_values(gains, preamp);
+            },
+        ));
         if confirming {
             let name2 = name.clone();
             chip_row = chip_row.child(
-                el()
-                    .key(format!("del-preset-{name}"))
+                el().key(format!("del-preset-{name}"))
                     .role("button")
                     .label(format!("Confirm delete {name} preset"))
                     .focusable(true)
@@ -135,9 +131,15 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         } else {
             let name2 = name.clone();
             chip_row = chip_row.child(
-                widgets::icon_btn(&icons::X, &format!("Delete {} preset", custom.name), 32.0, t, false)
-                    .key(format!("del-preset-{name}"))
-                    .on_press(move |s: &mut State| s.eq_delete_confirm = Some(name2.clone())),
+                widgets::icon_btn(
+                    &icons::X,
+                    &format!("Delete {} preset", custom.name),
+                    32.0,
+                    t,
+                    false,
+                )
+                .key(format!("del-preset-{name}"))
+                .on_press(move |s: &mut State| s.eq_delete_confirm = Some(name2.clone())),
             );
         }
         presets = presets.child(chip_row);
@@ -188,7 +190,11 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
     let save_row = row()
         .gap(10.0)
         .center_y()
-        .child(text("Save current as").font(ty::ROW_SECONDARY).color(t.text_secondary))
+        .child(
+            text("Save current as")
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary),
+        )
         .child(name_field)
         .child(save_btn);
     let save_row = if overwrite_hint {
@@ -212,8 +218,16 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         let frac = ((value + 12.0) / 24.0).clamp(0.0, 1.0);
         let knob_cx = 7.0 + frac * (width - 14.0);
         let centre = width / 2.0;
-        let fill_color = if slider_disabled { t.text_faint } else { t.accent };
-        let knob_fill = if slider_disabled { t.raised } else { rune::Color::WHITE };
+        let fill_color = if slider_disabled {
+            t.text_faint
+        } else {
+            t.accent
+        };
+        let knob_fill = if slider_disabled {
+            t.raised
+        } else {
+            rune::Color::WHITE
+        };
         let knob = el()
             .size(14.0, 14.0)
             .radius(7.0)
@@ -227,21 +241,30 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             // displace the zero knob +7px.
             fill_row = fill_row
                 .child(el().w(centre.min(knob_cx - 7.0)))
-                .child(el().w((knob_cx - 7.0 - centre).max(0.0)).h(4.0).radius(2.0).fill(fill_color))
+                .child(
+                    el().w((knob_cx - 7.0 - centre).max(0.0))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(fill_color),
+                )
                 .child(knob);
         } else {
             fill_row = fill_row
                 .child(el().w((knob_cx - 7.0).max(0.0)))
                 .child(knob)
-                .child(el().w((centre - knob_cx - 7.0).max(0.0)).h(4.0).radius(2.0).fill(fill_color));
+                .child(
+                    el().w((centre - knob_cx - 7.0).max(0.0))
+                        .h(4.0)
+                        .radius(2.0)
+                        .fill(fill_color),
+                );
         }
         let visual = el()
             .w(width)
             .h(20.0)
             .grid_columns(&[rune::GridTrack::fixed(width)])
             .child(
-                el()
-                    .grid_place(0, 1, 0, 1)
+                el().grid_place(0, 1, 0, 1)
                     .h(4.0)
                     .mt(8.0)
                     .radius(2.0)
@@ -318,7 +341,12 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
     };
 
     let mut bands = col().gap(2.0);
-    bands = bands.child(band_row("Preamp".to_string(), "eq-preamp", eq.preamp_db, None));
+    bands = bands.child(band_row(
+        "Preamp".to_string(),
+        "eq-preamp",
+        eq.preamp_db,
+        None,
+    ));
     bands = bands.child(el().h(1.0).fill(t.border).my(6.0));
     for (i, freq) in BAND_FREQS.iter().enumerate() {
         let key = match i {
@@ -392,45 +420,48 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             );
     }
 
-    let mut switch_row = row()
-        .gap(12.0)
-        .center_y()
-        .child(
-            rune_kit::Switch::new(!bypassed)
-                .flat()
-                .label("EQ enabled")
-                .on_toggle(|s: &mut State| {
-                    {
-                        let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
-                        params.bypass = !params.bypass;
-                    }
-                    s.persist_eq();
-                })
-                .build(&k),
-        );
+    let mut switch_row = row().gap(12.0).center_y().child(
+        rune_kit::Switch::new(!bypassed)
+            .flat()
+            .label("EQ enabled")
+            .on_toggle(|s: &mut State| {
+                {
+                    let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
+                    params.bypass = !params.bypass;
+                }
+                s.persist_eq();
+            })
+            .build(&k),
+    );
     if bypassed {
         switch_row = switch_row.child(
-            el()
-                .key("eq-state-pill")
+            el().key("eq-state-pill")
                 .h(24.0)
                 .px(10.0)
                 .radius(12.0)
                 .fill(t.raised)
                 .border(1.0, t.border)
                 .center()
-                .child(text("Bypassed").font(ty::ROW_SECONDARY).color(t.text_secondary)),
+                .child(
+                    text("Bypassed")
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary),
+                ),
         );
     } else if active_name.is_none() {
         switch_row = switch_row.child(
-            el()
-                .key("eq-state-pill")
+            el().key("eq-state-pill")
                 .h(24.0)
                 .px(10.0)
                 .radius(12.0)
                 .fill(t.raised)
                 .border(1.0, t.border)
                 .center()
-                .child(text("Custom (modified)").font(ty::ROW_SECONDARY).color(t.text_secondary)),
+                .child(
+                    text("Custom (modified)")
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary),
+                ),
         );
     }
 
@@ -447,37 +478,37 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         .clip_rounded(10.0)
         .border(1.0, t.border);
     if !bypassed {
-        curve_el = curve_el
-            .cursor(rune::Cursor::Pointer)
-            .on_drag(|s: &mut State, drag: &mut rune::Drag, _tx| {
-            match drag.phase {
-                rune::Phase::Down => {
-                    let i = nearest_curve_band(drag.x);
-                    s.eq_drag_band = Some(i);
-                    s.eq_drag_orig = Some(s.settings.eq.gains[i]);
-                    set_curve_gain(s, i, gain_at_curve_y(drag.y));
-                }
-                rune::Phase::Move => {
-                    if let Some(i) = s.eq_drag_band {
+        curve_el = curve_el.cursor(rune::Cursor::Pointer).on_drag(
+            |s: &mut State, drag: &mut rune::Drag, _tx| {
+                match drag.phase {
+                    rune::Phase::Down => {
+                        let i = nearest_curve_band(drag.x);
+                        s.eq_drag_band = Some(i);
+                        s.eq_drag_orig = Some(s.settings.eq.gains[i]);
                         set_curve_gain(s, i, gain_at_curve_y(drag.y));
                     }
-                }
-                rune::Phase::Up => {
-                    if drag.cancelled() {
-                        if let (Some(i), Some(orig)) = (s.eq_drag_band, s.eq_drag_orig) {
-                            set_curve_gain(s, i, orig);
+                    rune::Phase::Move => {
+                        if let Some(i) = s.eq_drag_band {
+                            set_curve_gain(s, i, gain_at_curve_y(drag.y));
                         }
-                        // A concurrent mid-drag save may have persisted the
-                        // dragged value; rewrite disk to the restored state.
-                        s.persist_eq();
-                    } else {
-                        s.persist_eq();
                     }
-                    s.eq_drag_band = None;
-                    s.eq_drag_orig = None;
+                    rune::Phase::Up => {
+                        if drag.cancelled() {
+                            if let (Some(i), Some(orig)) = (s.eq_drag_band, s.eq_drag_orig) {
+                                set_curve_gain(s, i, orig);
+                            }
+                            // A concurrent mid-drag save may have persisted the
+                            // dragged value; rewrite disk to the restored state.
+                            s.persist_eq();
+                        } else {
+                            s.persist_eq();
+                        }
+                        s.eq_drag_band = None;
+                        s.eq_drag_orig = None;
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 
     content = content
@@ -502,7 +533,9 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(content)
 }
 
@@ -557,7 +590,11 @@ fn curve_circle(cx: f32, cy: f32, r: f32) -> Path {
         let a = i as f32 * std::f32::consts::TAU / 16.0;
         let (sin, cos) = a.sin_cos();
         let p = [cx + cos * r, cy + sin * r];
-        path = if i == 0 { path.move_to(p) } else { path.line_to(p) };
+        path = if i == 0 {
+            path.move_to(p)
+        } else {
+            path.line_to(p)
+        };
     }
     path.close()
 }
@@ -565,7 +602,10 @@ fn curve_circle(cx: f32, cy: f32, r: f32) -> Path {
 fn eq_curve_shape(gains: [f32; 10], dragged: Option<usize>, bypassed: bool, t: &Theme) -> Shape {
     let ink = if bypassed { t.text_faint } else { t.accent };
     let fill_ink = rune::Color { a: 0.14, ..ink };
-    let grid = rune::Color { a: 0.45, ..t.border };
+    let grid = rune::Color {
+        a: 0.45,
+        ..t.border
+    };
     let pts: Vec<[f32; 2]> = (0..10).map(|i| [curve_x(i), curve_y(gains[i])]).collect();
     let mut shape = Shape::new();
     for g in [-12.0, -6.0, 0.0, 6.0, 12.0] {
@@ -646,7 +686,11 @@ where
     if disabled {
         chip = chip.disabled(true);
     } else {
-        chip = chip.focusable(true).cursor(rune::Cursor::Pointer).hover(fill).on_press(on_press);
+        chip = chip
+            .focusable(true)
+            .cursor(rune::Cursor::Pointer)
+            .hover(fill)
+            .on_press(on_press);
     }
     chip
 }
@@ -655,7 +699,12 @@ fn active_preset_name(s: &State) -> Option<String> {
     let eq = s.settings.eq;
     // Name is reported even while bypassed so the underlying chip can stay lit
     // (dimmed); the "Bypassed" pill next to the switch carries the bypass state.
-    let same_curve = |gains: [f32; 10]| eq.gains.iter().zip(gains).all(|(a, b)| (a - b).abs() < 0.01);
+    let same_curve = |gains: [f32; 10]| {
+        eq.gains
+            .iter()
+            .zip(gains)
+            .all(|(a, b)| (a - b).abs() < 0.01)
+    };
     for (name, gains, preamp) in BUILTIN_PRESETS {
         if same_curve(gains) && (eq.preamp_db - preamp).abs() < 0.01 {
             return Some(name.to_string());

@@ -3,7 +3,7 @@ use crate::model::*;
 use serde::Deserialize;
 
 impl Client {
-    // -- player (remote devices; local engine arrives in M3) ----------------------
+    // -- remote device transport (Web API) ---------------------------------------
 
     pub fn player(&self) -> Result<Option<PlayerSnapshot>, String> {
         match self.request("GET", "/me/player", None) {
@@ -11,9 +11,9 @@ impl Client {
                 if resp.status() == 204 {
                     return Ok(None);
                 }
-                let raw: RawPlayer = resp
-                    .into_json()
-                    .map_err(|_| "Couldn't read the player state. Try again in a moment.".to_string())?;
+                let raw: RawPlayer = resp.into_json().map_err(|_| {
+                    "Couldn't read the player state. Try again in a moment.".to_string()
+                })?;
                 Ok(Some(raw.into_snapshot()))
             }
             Err(e) if e == "NO_DEVICE" => Ok(None),
@@ -57,7 +57,7 @@ impl Client {
 
     pub fn seek(&self, device: Option<&str>, position_ms: u64) -> Result<(), String> {
         let dev = device
-            .map(|d| format!("device_id={d}&"))
+            .map(|d| format!("device_id={}&", crate::auth::form_encode(d)))
             .unwrap_or_default();
         self.send(
             "PUT",
@@ -68,7 +68,7 @@ impl Client {
 
     pub fn set_volume(&self, device: Option<&str>, percent: u32) -> Result<(), String> {
         let dev = device
-            .map(|d| format!("&device_id={d}"))
+            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
             .unwrap_or_default();
         self.send(
             "PUT",
@@ -79,7 +79,7 @@ impl Client {
 
     pub fn set_shuffle(&self, device: Option<&str>, on: bool) -> Result<(), String> {
         let dev = device
-            .map(|d| format!("&device_id={d}"))
+            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
             .unwrap_or_default();
         self.send("PUT", &format!("/me/player/shuffle?state={on}{dev}"), None)
     }
@@ -91,7 +91,7 @@ impl Client {
             RepeatMode::Track => "track",
         };
         let dev = device
-            .map(|d| format!("&device_id={d}"))
+            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
             .unwrap_or_default();
         self.send(
             "PUT",
@@ -145,13 +145,24 @@ impl Client {
 impl Client {
     pub fn play_uris(&self, device: Option<&str>, uris: &[String]) -> Result<(), String> {
         let body = serde_json::json!({ "uris": uris }).to_string();
-        self.send("PUT", &Self::with_device("/me/player/play", device), Some(body))
+        self.send(
+            "PUT",
+            &Self::with_device("/me/player/play", device),
+            Some(body),
+        )
     }
 
     pub fn queue_add(&self, device: Option<&str>, uri: &str) -> Result<(), String> {
         let dev = device
-            .map(|d| format!("&device_id={d}"))
+            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
             .unwrap_or_default();
-        self.send("POST", &format!("/me/player/queue?uri={uri}{dev}"), None)
+        self.send(
+            "POST",
+            &format!(
+                "/me/player/queue?uri={}{dev}",
+                crate::auth::form_encode(uri)
+            ),
+            None,
+        )
     }
 }

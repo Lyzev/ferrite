@@ -18,7 +18,12 @@ fn prefetch_tag(kind: u8) -> &'static str {
 }
 
 fn detail_cache_name(kind: &str, id: &str) -> String {
-    format!("detail-{kind}-{id}")
+    // IDs come from server data; hash them so filenames are always safe on
+    // every filesystem and can't traverse directories.
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(id.as_bytes());
+    let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
+    format!("detail-{kind}-{hex}")
 }
 
 fn load_detail_cache(kind: &str, id: &str) -> Option<crate::state::DetailCacheEntry> {
@@ -213,10 +218,9 @@ impl State {
     /// arrived while it slept.
     fn arm_prefetch_timer(&self, delay: Duration, epoch: u64) {
         let Some(handle) = self.handle() else {
-            self.prefetch
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .timer_scheduled = false;
+            let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
+            pre.timer_scheduled = false;
+            pre.pending = None;
             return;
         };
         let spawned = rune::task::spawn_after("ferrite-prefetch-timer", delay, move || {
@@ -226,6 +230,7 @@ impl State {
             let mut pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
             if pre.epoch == epoch {
                 pre.timer_scheduled = false;
+                pre.pending = None;
             }
         }
     }
@@ -261,10 +266,7 @@ impl State {
     }
 
     fn mark_detail_done(&self, kind: u8, id: &str) {
-        self.prefetch
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .done[kind as usize]
+        self.prefetch.lock().unwrap_or_else(|e| e.into_inner()).done[kind as usize]
             .insert(id.to_string());
     }
 
@@ -275,7 +277,10 @@ impl State {
             (Page::Playlists, 0) => {
                 let lo = start.min(self.playlists.len());
                 let hi = end.min(self.playlists.len());
-                self.playlists[lo..hi].iter().map(|p| p.id.clone()).collect()
+                self.playlists[lo..hi]
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .collect()
             }
             (Page::Albums, 1) => {
                 let lo = start.min(self.albums.len());
@@ -454,9 +459,7 @@ impl State {
         if let Some(entry) = load_detail_cache("playlist", &id) {
             let cached = entry.detail;
             let uris: Vec<String> = match &cached {
-                Detail::Playlist { tracks, .. } => {
-                    tracks.iter().map(|t| t.uri.clone()).collect()
-                }
+                Detail::Playlist { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
                 _ => Vec::new(),
             };
             self.detail_gen += 1;
@@ -529,9 +532,7 @@ impl State {
         if let Some(entry) = load_detail_cache("album", &id) {
             let cached = entry.detail;
             let uris: Vec<String> = match &cached {
-                Detail::Album { tracks, .. } => {
-                    tracks.iter().map(|t| t.uri.clone()).collect()
-                }
+                Detail::Album { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
                 _ => Vec::new(),
             };
             self.detail_gen += 1;
@@ -576,13 +577,12 @@ impl State {
                         if let (Some(url), Some(handle)) = (header_url, s.handle()) {
                             s.art.request(&url, 168.0, &handle);
                         }
-                        let uris: Vec<String> =
-                            match &s.detail {
-                                Some(Detail::Album { tracks, .. }) => {
-                                    tracks.iter().map(|t| t.uri.clone()).collect()
-                                }
-                                _ => Vec::new(),
-                            };
+                        let uris: Vec<String> = match &s.detail {
+                            Some(Detail::Album { tracks, .. }) => {
+                                tracks.iter().map(|t| t.uri.clone()).collect()
+                            }
+                            _ => Vec::new(),
+                        };
                         s.request_like_states(uris);
                     }
                     Err(e) => {

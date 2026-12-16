@@ -95,23 +95,23 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.focus("search", true);
             true
         }
-        Key::Text(t) if t == "n" && !tx.key_repeat() => {
+        Key::Text(t) if t.eq_ignore_ascii_case("n") && !tx.key_repeat() => {
             s.next_track();
             true
         }
-        Key::Text(t) if t == "p" && !tx.key_repeat() => {
+        Key::Text(t) if t.eq_ignore_ascii_case("p") && !tx.key_repeat() => {
             s.prev_track();
             true
         }
-        Key::Text(t) if t == "s" && !tx.key_repeat() => {
+        Key::Text(t) if t.eq_ignore_ascii_case("s") && !tx.key_repeat() => {
             s.toggle_shuffle();
             true
         }
-        Key::Text(t) if t == "r" && !tx.key_repeat() => {
+        Key::Text(t) if t.eq_ignore_ascii_case("r") && !tx.key_repeat() => {
             s.cycle_repeat();
             true
         }
-        Key::Text(t) if t == "l" && !tx.key_repeat() => match if row_active {
+        Key::Text(t) if t.eq_ignore_ascii_case("l") && !tx.key_repeat() => match if row_active {
             s.focused_row.as_ref().map(|f| f.uri.clone())
         } else {
             s.playback.track().map(|track| track.uri.clone())

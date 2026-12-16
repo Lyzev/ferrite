@@ -2,8 +2,8 @@
 //! the metadata fetch that fills in a fresh snapshot's track).
 
 use crate::model::{Device, PlayerSnapshot, TrackRow};
-use crate::player::PlayerEvt;
 use crate::playback::Target;
+use crate::player::PlayerEvt;
 use crate::state::State;
 use std::time::{Duration, Instant};
 
@@ -18,9 +18,11 @@ impl State {
                 evt,
                 PlayerEvt::TrackStarted(..)
                     | PlayerEvt::Paused(..)
-                    | PlayerEvt::Stopped(_)
+                    | PlayerEvt::Stopped(..)
                     | PlayerEvt::Position(_)
                     | PlayerEvt::Seeked(_)
+                    | PlayerEvt::Volume(_)
+                    | PlayerEvt::QueueChanged(_)
                     | PlayerEvt::Failed(..)
             )
         {
@@ -29,59 +31,8 @@ impl State {
         match evt {
             PlayerEvt::TrackStarted(uri, seq) => {
                 if seq != self.playback.load_seq {
-                    // Superseded load's event: while the newest load is still
-                    // in flight, don't overwrite the snapshot at all -- its
-                    // track/context would poison the newest load's identity.
-                    if self.playback.load_in_flight {
-                        // fall through to publish only
-                    } else {
-                    // Superseded load's event: update track identity only --
-                    // never settle, stamp, or clear the newest load's state.
-                    let id = uri.trim_start_matches("spotify:track:").to_string();
-                    let current_id = self.playback.track().map(|t| t.id.clone());
-                    if current_id.as_deref() != Some(id.as_str()) {
-                        self.playback.snapshot = Some(PlayerSnapshot {
-                            track: Some(TrackRow {
-                                id: id.clone(),
-                                uri: uri.clone(),
-                                title: String::new(),
-                                artist: String::new(),
-                                album_title: String::new(),
-                                album_id: String::new(),
-                                artist_id: String::new(),
-                                duration_ms: 0,
-                                images: Vec::new(),
-                                played_at_label: String::new(),
-                            }),
-                            context_uri: self.playback.context_uri.clone(),
-                            is_playing: true,
-                            progress_ms: 0,
-                            duration_ms: 0,
-                            shuffle: self.playback.snapshot.as_ref().map(|s| s.shuffle).unwrap_or(false),
-                            repeat: self.playback.snapshot.as_ref().map(|s| s.repeat).unwrap_or_default(),
-                            device: self.playback.snapshot.as_ref().and_then(|s| s.device.clone()),
-                        });
-                        self.playback.anchor_ms = 0;
-                        self.playback.anchor_at = Some(Instant::now());
-                        self.playback.display_ms = 0;
-                        self.fetch_track_metadata(id);
-                    } else if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = true;
-                    }
-                    if self.playback.play_pending == Some(true) && self.is_local_target() {
-                        self.playback.play_pending = None;
-                        self.playback.play_pending_since = None;
-                        if self.playback.timed_out_desired == Some(true) {
-                            self.playback.timed_out_desired = None;
-                            if self.status.as_deref()
-                                == Some(crate::playback::PENDING_TIMEOUT_MSG)
-                            {
-                                self.status = None;
-                            }
-                        }
-                    }
-                    }
-                } else {
+                    return;
+                }
                 let wanted_opt = self.playback.pending_wanted_context.clone();
                 let wanted_context = wanted_opt.clone().flatten();
                 if self.playback.timed_out_desired == Some(true) {
@@ -116,7 +67,9 @@ impl State {
                             images: Vec::new(),
                             played_at_label: String::new(),
                         }),
-                        context_uri: wanted_context.clone().or_else(|| self.playback.context_uri.clone()),
+                        context_uri: wanted_context
+                            .clone()
+                            .or_else(|| self.playback.context_uri.clone()),
                         is_playing: self.playback.play_pending != Some(false),
                         progress_ms: 0,
                         duration_ms: 0,
@@ -149,9 +102,11 @@ impl State {
                         snap.context_uri = wanted_context.clone();
                     }
                 }
-                }
             }
-            PlayerEvt::Paused(position_ms, track_uri) => {
+            PlayerEvt::Paused(position_ms, track_uri, seq) => {
+                if seq != self.playback.load_seq {
+                    return;
+                }
                 let load_pending = self.playback.load_in_flight;
                 let current_uri = self.playback.track().map(|t| t.uri.clone());
                 let is_new_track = track_uri
@@ -238,7 +193,10 @@ impl State {
                     self.playback.display_ms = position_ms as u64;
                 }
             }
-            PlayerEvt::Stopped(_track_uri) => {
+            PlayerEvt::Stopped(_track_uri, seq) => {
+                if seq != self.playback.load_seq {
+                    return;
+                }
                 if self.playback.load_in_flight && self.playback.play_pending == Some(true) {
                     // Load still in flight: preserve rollback pair, wanted
                     // stamp, and deadline; only the snapshot pauses.
@@ -265,10 +223,11 @@ impl State {
                 self.playback.volume = volume as f32 / u16::MAX as f32;
             }
             PlayerEvt::Failed(message, seq) => {
-                if self.playback.load_in_flight && seq != self.playback.load_seq {
-                    // Stale failure from a superseded load: publish only, never
-                    // settle/roll back the newest load or show its error.
-                } else {
+                // Stale failure from a superseded load: never settle/roll back
+                // the current load or show its error.
+                if seq != self.playback.load_seq {
+                    return;
+                }
                 self.settle_load(true);
                 if let Some(snap) = &mut self.playback.snapshot {
                     snap.context_uri = self.playback.context_uri.clone();
@@ -281,6 +240,22 @@ impl State {
                 if let Some(snap) = &mut self.playback.snapshot {
                     snap.is_playing = false;
                 }
+            }
+            PlayerEvt::BuildFailed(message) => {
+                // The local player thread has exited; clear its handle so the
+                // next play attempt rebuilds it. Don't disturb remote playback.
+                self.player_tx = None;
+                self.playback.player_built = false;
+                if self.is_local_target() {
+                    self.playback.play_pending = None;
+                    self.playback.play_pending_since = None;
+                    self.playback.timed_out_desired = None;
+                    self.playback.seek_preview = None;
+                    self.settle_load(true);
+                    self.status = Some(message);
+                    if let Some(snap) = &mut self.playback.snapshot {
+                        snap.is_playing = false;
+                    }
                 }
             }
             PlayerEvt::QueueChanged(uris) => {
@@ -296,6 +271,12 @@ impl State {
                 }
             }
             PlayerEvt::Ready => {
+                self.playback.player_built = true;
+                // Give a still-pending play command its full deadline from now
+                // (the build/oauth wait was outside the command timeout).
+                if self.playback.play_pending.is_some() {
+                    self.playback.play_pending_since = Some(Instant::now());
+                }
                 self.playback.timed_out_desired = None;
                 if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
                     self.status = None;

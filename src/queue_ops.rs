@@ -3,9 +3,9 @@
 
 use crate::model::TrackRow;
 use crate::player::{PlayerCfg, PlayerCmd};
+use crate::state::State;
 use crate::store;
 use std::time::Duration;
-use crate::state::State;
 use std::time::Instant;
 
 impl State {
@@ -68,7 +68,9 @@ impl State {
             self.playback.load_in_flight = true;
             self.playback.context_uri = None;
             let device = self.remote_device().map(str::to_string);
-            self.remote_cmd("ferrite-queue-play", true, move |api| api.play_uris(device.as_deref(), &uris));
+            self.remote_cmd("ferrite-queue-play", true, move |api| {
+                api.play_uris(device.as_deref(), &uris)
+            });
         }
         self.popover = None;
     }
@@ -159,9 +161,14 @@ impl State {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-add-to-playlist", move || {
             let result = api.add_to_playlist(&playlist_id, std::slice::from_ref(&uri));
-            handle.update(move |s, _| match result {
+            handle.update(move |s, _| {
+                if s.session != session {
+                    return;
+                }
+                match result {
                 Ok(()) => {
                     s.status = Some(format!("Added to {playlist_name}"));
                     s.status_set_at = Some(Instant::now());
@@ -171,6 +178,7 @@ impl State {
                     }
                 }
                 Err(e) => s.status = Some(e),
+                }
             });
         });
     }
@@ -179,9 +187,14 @@ impl State {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-remove-from-playlist", move || {
             let result = api.remove_from_playlist(&playlist_id, std::slice::from_ref(&uri));
-            handle.update(move |s, _| match result {
+            handle.update(move |s, _| {
+                if s.session != session {
+                    return;
+                }
+                match result {
                 Ok(()) => {
                     let viewing = matches!(&s.detail, Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id);
                     if viewing {
@@ -189,6 +202,7 @@ impl State {
                     }
                 }
                 Err(e) => s.status = Some(e),
+                }
             });
         });
     }

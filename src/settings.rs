@@ -35,8 +35,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
     if dirty {
         save_row = save_row
             .child(
-                el()
-                    .key("settings-save")
+                el().key("settings-save")
                     .role("button")
                     .label("Save changes")
                     .focusable(true)
@@ -49,7 +48,11 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                     .child(text("Save changes").font(ty::ROW_TITLE).color(t.accent_ink))
                     .on_press(|s: &mut State| s.save_settings_from_inputs()),
             )
-            .child(text("or press Enter in a field").font(ty::ROW_SECONDARY).color(t.text_faint));
+            .child(
+                text("or press Enter in a field")
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_faint),
+            );
     }
 
     let switch_row = |label: &'static str, value: bool, on_toggle: fn(&mut State)| {
@@ -114,8 +117,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
 
     let bitrate_btn = |kbps: u32, label: &'static str| {
         let selected = s.settings.bitrate == kbps;
-        el()
-            .key(format!("bitrate-{kbps}"))
+        el().key(format!("bitrate-{kbps}"))
             .role("radio")
             .label(label)
             .checked(selected)
@@ -128,11 +130,11 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             .center()
             .cursor(rune::Cursor::Pointer)
             .hover(if selected { t.accent } else { t.hover })
-            .child(
-                text(label)
-                    .font(ty::ROW_TITLE)
-                    .color(if selected { t.accent_ink } else { t.text }),
-            )
+            .child(text(label).font(ty::ROW_TITLE).color(if selected {
+                t.accent_ink
+            } else {
+                t.text
+            }))
             .on_press(move |s: &mut State| {
                 if s.settings.bitrate == kbps {
                     return;
@@ -145,8 +147,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
     let pregain_db = s.settings.normalisation_pregain_db.clamp(-12.0, 12.0);
     let norm_btn = |kind: &'static str, label: &'static str| {
         let selected = s.settings.normalisation_type == kind;
-        el()
-            .key(format!("norm-type-{kind}"))
+        el().key(format!("norm-type-{kind}"))
             .role("radio")
             .label(label)
             .checked(selected)
@@ -159,11 +160,11 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             .center()
             .cursor(rune::Cursor::Pointer)
             .hover(if selected { t.accent } else { t.hover })
-            .child(
-                text(label)
-                    .font(ty::ROW_TITLE)
-                    .color(if selected { t.accent_ink } else { t.text }),
-            )
+            .child(text(label).font(ty::ROW_TITLE).color(if selected {
+                t.accent_ink
+            } else {
+                t.text
+            }))
             .on_press(move |s: &mut State| {
                 if s.settings.normalisation_type == kind {
                     return;
@@ -337,11 +338,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
         sign_out_btn = sign_out_btn
             .fill(t.danger)
             .cursor(rune::Cursor::Pointer)
-            .child(
-                text("Confirm sign out?")
-                    .font(ty::ROW_TITLE)
-                    .color(t.bar),
-            )
+            .child(text("Confirm sign out?").font(ty::ROW_TITLE).color(t.bar))
             .on_press(|s: &mut State, tx: &mut rune::Tx| {
                 s.sign_out();
                 tx.focus("client-id", true);
@@ -382,8 +379,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
         .child(sign_out_btn);
     if s.confirm_sign_out {
         account_row = account_row.child(
-            el()
-                .key("sign-out-cancel")
+            el().key("sign-out-cancel")
                 .role("button")
                 .label("Keep signed in")
                 .focusable(true)
@@ -422,7 +418,13 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 .w_full()
                 .gap(16.0)
                 .child(text(key).font(ty::ROW_TITLE).color(t.text).w(120.0))
-                .child(text(desc).font(ty::BODY).color(t.text_secondary).grow(1.0).wrap()),
+                .child(
+                    text(desc)
+                        .font(ty::BODY)
+                        .color(t.text_secondary)
+                        .grow(1.0)
+                        .wrap(),
+                ),
         );
     }
     let keyboard = col()
@@ -432,6 +434,42 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
         .fill(t.raised)
         .border(1.0, t.border)
         .child(keys_col);
+
+    let about = col()
+        .gap(8.0)
+        .padding(16.0)
+        .radius(10.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .child(
+            text(format!(
+                "Ferrite {} \u{00b7} AGPL-3.0 License",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .font(ty::BODY)
+            .color(t.text),
+        )
+        .child(
+            text("Native Spotify client built with Rust, Rune, and librespot. Not affiliated with or endorsed by Spotify.")
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary)
+                .wrap(),
+        )
+        .child(
+            el()
+                .key("about-source")
+                .role("button")
+                .label("Source code on GitHub")
+                .focusable(true)
+                .h(32.0)
+                .center_y()
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.hover)
+                .child(text("github.com/Lyzev/ferrite").font(ty::ROW_TITLE).color(t.accent))
+                .on_press(|_: &mut State, tx: &mut rune::Tx| {
+                    let _ = tx.open_url("https://github.com/Lyzev/ferrite");
+                }),
+        );
 
     col()
         .key("settings-scroll")
@@ -454,7 +492,9 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 .child(crate::widgets::section_title("Audio", t))
                 .child(audio)
                 .child(crate::widgets::section_title("Keyboard", t))
-                .child(keyboard),
+                .child(keyboard)
+                .child(crate::widgets::section_title("About", t))
+                .child(about),
         )
 }
 

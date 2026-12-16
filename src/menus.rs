@@ -150,7 +150,10 @@ pub(crate) fn track_context_menu(
     .access_key('L')
     .disabled(liked.is_none());
     if liked == Some(true) {
-        like_item = like_item.danger(true).checked(true).icon(&icons::HEART_FILLED);
+        like_item = like_item
+            .danger(true)
+            .checked(true)
+            .icon(&icons::HEART_FILLED);
     } else {
         like_item = like_item.icon(&icons::HEART);
     }

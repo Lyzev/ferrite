@@ -162,8 +162,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
         .gap(20.0)
         .center_y()
         .child(
-            el()
-                .size(88.0, 88.0)
+            el().size(88.0, 88.0)
                 .radius(8.0)
                 .fill(t.accent)
                 .center()
@@ -210,15 +209,14 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
         .gap(16.0)
         .child(row().child(header).child(el().w(8.0)));
     if !query.is_empty()
-        && !filtered_count == 0
+        && filtered_count != 0
         && s.liked_server_offset < s.liked_raw_total
         && !s.liked_loading
         && !s.liked_load_all
         && !s.liked.is_empty()
     {
         body = body.child(
-            el()
-                .key("liked-load-rest-nonempty")
+            el().key("liked-load-rest-nonempty")
                 .role("button")
                 .label("Load remaining liked songs")
                 .focusable(true)
@@ -248,7 +246,8 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
             "Tap the heart on any track to save it here.",
             t,
         ));
-    } else if !query.is_empty() && filtered_count == 0 && s.liked_server_offset < s.liked_raw_total {
+    } else if !query.is_empty() && filtered_count == 0 && s.liked_server_offset < s.liked_raw_total
+    {
         if s.liked_load_all || s.liked_loading {
             body = body.child(
                 text("No matches in loaded songs \u{00b7} loading rest\u{2026}")
@@ -268,8 +267,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                     t,
                 ))
                 .child(
-                    el()
-                        .key("liked-load-rest")
+                    el().key("liked-load-rest")
                         .role("button")
                         .label("Load remaining liked songs")
                         .focusable(true)
@@ -300,8 +298,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                 t,
             ))
             .child(
-                el()
-                    .key("liked-filter-reset")
+                el().key("liked-filter-reset")
                     .role("button")
                     .label("Clear filter")
                     .focusable(true)
@@ -482,9 +479,13 @@ pub fn artists_page(s: &State, t: &Theme) -> El {
     }
 }
 
-fn show_more_button(label: &str, key: &'static str, t: &Theme, on_press: impl Fn(&mut State) + 'static) -> El {
-    el()
-        .key(key)
+fn show_more_button(
+    label: &str,
+    key: &'static str,
+    t: &Theme,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
         .role("button")
         .label(label)
         .focusable(true)
@@ -502,7 +503,8 @@ fn show_more_button(label: &str, key: &'static str, t: &Theme, on_press: impl Fn
 }
 
 pub fn home_page(s: &State, t: &Theme) -> El {
-    let all_empty = s.home_recent.is_empty() && s.home_top_tracks.is_empty() && s.home_top_artists.is_empty();
+    let all_empty =
+        s.home_recent.is_empty() && s.home_top_tracks.is_empty() && s.home_top_artists.is_empty();
     if all_empty {
         let mut body = col()
             .w_full()
@@ -511,7 +513,11 @@ pub fn home_page(s: &State, t: &Theme) -> El {
             .gap(16.0)
             .child(header("Home", String::new(), t));
         if s.home_loading {
-            body = body.child(text("Loading\u{2026}").font(ty::BODY).color(t.text_secondary));
+            body = body.child(
+                text("Loading\u{2026}")
+                    .font(ty::BODY)
+                    .color(t.text_secondary),
+            );
         } else if s.home_recent_failed || s.home_top_failed || s.home_artists_failed {
             body = body
                 .child(widgets::empty_block(
@@ -519,12 +525,17 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                     "Spotify didn't answer. Check your connection and try again.",
                     t,
                 ))
-                .child(show_more_button("Retry", "home-retry", t, |s: &mut State| {
-                    s.home_recent_tried = false;
-                    s.home_top_tried = false;
-                    s.home_artists_tried = false;
-                    s.ensure_home();
-                }));
+                .child(show_more_button(
+                    "Retry",
+                    "home-retry",
+                    t,
+                    |s: &mut State| {
+                        s.home_recent_tried = false;
+                        s.home_top_tried = false;
+                        s.home_artists_tried = false;
+                        s.ensure_home();
+                    },
+                ));
         } else {
             body = body.child(widgets::empty_state(
                 "Nothing here yet",
@@ -544,26 +555,54 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         });
     // Recently played (times on the rows), capped at 5 until expanded.
     if s.home_recent.is_empty() {
-        sections = sections
-            .child(text("Recently played").font(ty::SECTION).color(t.text));
+        sections = sections.child(text("Recently played").font(ty::SECTION).color(t.text));
         if s.home_recent_failed {
             sections = sections
-                .child(text("Couldn't load your recent plays.").font(ty::BODY).color(t.danger))
-                .child(show_more_button("Retry", "home-recent-retry", t, |s: &mut State| {
-                    s.home_recent_tried = false;
-                    s.ensure_home();
-                }));
+                .child(
+                    text("Couldn't load your recent plays.")
+                        .font(ty::BODY)
+                        .color(t.danger),
+                )
+                .child(show_more_button(
+                    "Retry",
+                    "home-recent-retry",
+                    t,
+                    |s: &mut State| {
+                        s.home_recent_tried = false;
+                        s.ensure_home();
+                    },
+                ));
         } else {
-            sections = sections.child(text("No recent plays yet \u{2014} play something and it lands here.").font(ty::ROW_SECONDARY).color(t.text_secondary));
+            sections = sections.child(
+                text("No recent plays yet \u{2014} play something and it lands here.")
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary),
+            );
         }
     } else {
-        let shown = if s.home_recent_expanded { s.home_recent.len() } else { s.home_recent.len().min(5) };
+        let shown = if s.home_recent_expanded {
+            s.home_recent.len()
+        } else {
+            s.home_recent.len().min(5)
+        };
         sections = sections
             .child(text("Recently played").font(ty::SECTION).color(t.text))
-            .child(tracklist::simple_rows(s, &s.home_recent[..shown].iter().collect::<Vec<_>>(), "", t, true, false, "home-recent"));
+            .child(tracklist::simple_rows(
+                s,
+                &s.home_recent[..shown].iter().collect::<Vec<_>>(),
+                "",
+                t,
+                true,
+                false,
+                "home-recent",
+            ));
         if s.home_recent.len() > 5 {
             sections = sections.child(show_more_button(
-                if s.home_recent_expanded { "Show less" } else { "Show all" },
+                if s.home_recent_expanded {
+                    "Show less"
+                } else {
+                    "Show all"
+                },
                 "home-recent-toggle",
                 t,
                 |s: &mut State| s.home_recent_expanded = !s.home_recent_expanded,
@@ -572,20 +611,36 @@ pub fn home_page(s: &State, t: &Theme) -> El {
     }
     // Top artists next (compact, first 6) — they're the section users act on.
     if s.home_top_artists.is_empty() {
-        sections = sections
-            .child(text("Your top artists").font(ty::SECTION).color(t.text));
+        sections = sections.child(text("Your top artists").font(ty::SECTION).color(t.text));
         if s.home_artists_failed {
             sections = sections
-                .child(text("Couldn't load your top artists.").font(ty::BODY).color(t.danger))
-                .child(show_more_button("Retry", "home-artists-retry", t, |s: &mut State| {
-                    s.home_artists_tried = false;
-                    s.ensure_home();
-                }));
+                .child(
+                    text("Couldn't load your top artists.")
+                        .font(ty::BODY)
+                        .color(t.danger),
+                )
+                .child(show_more_button(
+                    "Retry",
+                    "home-artists-retry",
+                    t,
+                    |s: &mut State| {
+                        s.home_artists_tried = false;
+                        s.ensure_home();
+                    },
+                ));
         } else {
-            sections = sections.child(text("No top artists yet.").font(ty::ROW_SECONDARY).color(t.text_secondary));
+            sections = sections.child(
+                text("No top artists yet.")
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary),
+            );
         }
     } else {
-        let shown = if s.home_artists_expanded { s.home_top_artists.len() } else { s.home_top_artists.len().min(6) };
+        let shown = if s.home_artists_expanded {
+            s.home_top_artists.len()
+        } else {
+            s.home_top_artists.len().min(6)
+        };
         let mut artists = col()
             .w_full()
             .gap(2.0)
@@ -600,7 +655,11 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         sections = sections.child(artists);
         if s.home_top_artists.len() > 6 {
             sections = sections.child(show_more_button(
-                if s.home_artists_expanded { "Show less" } else { "Show all" },
+                if s.home_artists_expanded {
+                    "Show less"
+                } else {
+                    "Show all"
+                },
                 "home-artists-toggle",
                 t,
                 |s: &mut State| s.home_artists_expanded = !s.home_artists_expanded,
@@ -609,31 +668,63 @@ pub fn home_page(s: &State, t: &Theme) -> El {
     }
     // Top tracks last, labelled with their range.
     if s.home_top_tracks.is_empty() {
-        sections = sections
-            .child(text("Your top tracks").font(ty::SECTION).color(t.text));
+        sections = sections.child(text("Your top tracks").font(ty::SECTION).color(t.text));
         if s.home_top_failed {
             sections = sections
-                .child(text("Couldn't load your top tracks.").font(ty::BODY).color(t.danger))
-                .child(show_more_button("Retry", "home-top-retry", t, |s: &mut State| {
-                    s.home_top_tried = false;
-                    s.ensure_home();
-                }));
+                .child(
+                    text("Couldn't load your top tracks.")
+                        .font(ty::BODY)
+                        .color(t.danger),
+                )
+                .child(show_more_button(
+                    "Retry",
+                    "home-top-retry",
+                    t,
+                    |s: &mut State| {
+                        s.home_top_tried = false;
+                        s.ensure_home();
+                    },
+                ));
         } else {
-            sections = sections.child(text("No top tracks yet.").font(ty::ROW_SECONDARY).color(t.text_secondary));
+            sections = sections.child(
+                text("No top tracks yet.")
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary),
+            );
         }
     } else {
-        let shown = if s.home_top_expanded { s.home_top_tracks.len() } else { s.home_top_tracks.len().min(5) };
+        let shown = if s.home_top_expanded {
+            s.home_top_tracks.len()
+        } else {
+            s.home_top_tracks.len().min(5)
+        };
         sections = sections
             .child(
                 col()
                     .gap(2.0)
                     .child(text("Your top tracks").font(ty::SECTION).color(t.text))
-                    .child(text("Most played \u{00b7} last 6 months").font(ty::ROW_SECONDARY).color(t.text_secondary)),
+                    .child(
+                        text("Most played \u{00b7} last 6 months")
+                            .font(ty::ROW_SECONDARY)
+                            .color(t.text_secondary),
+                    ),
             )
-            .child(tracklist::simple_rows(s, &s.home_top_tracks[..shown].iter().collect::<Vec<_>>(), "", t, true, true, "home-top"));
+            .child(tracklist::simple_rows(
+                s,
+                &s.home_top_tracks[..shown].iter().collect::<Vec<_>>(),
+                "",
+                t,
+                true,
+                true,
+                "home-top",
+            ));
         if s.home_top_tracks.len() > 5 {
             sections = sections.child(show_more_button(
-                if s.home_top_expanded { "Show less" } else { "Show all" },
+                if s.home_top_expanded {
+                    "Show less"
+                } else {
+                    "Show all"
+                },
                 "home-top-toggle",
                 t,
                 |s: &mut State| s.home_top_expanded = !s.home_top_expanded,

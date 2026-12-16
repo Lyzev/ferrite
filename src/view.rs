@@ -14,6 +14,7 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     // (layer popovers are otherwise last in Tab order); mouse opens keep
     // focus where it was. Applies to Account/Devices/Queue alike.
     cx.focus_into_popovers();
+    cx.press_on_return();
     let t = theme::theme(s.dark(cx.system_dark()));
     let mut layer: Vec<El> = Vec::new();
     let body = if s.display_name.is_none() {
@@ -42,15 +43,21 @@ fn login_screen(s: &State, t: &Theme) -> El {
         .padding(12.0)
         .radius(8.0)
         .fill(t.raised)
-        .border(1.0, if s.status.is_some() { t.danger } else { t.border })
+        .border(
+            1.0,
+            if s.status.is_some() {
+                t.danger
+            } else {
+                t.border
+            },
+        )
         .on_edit(|s: &mut State| &mut s.client_id_input)
         .on_submit(|s: &mut State, tx: &mut Tx| s.start_login(tx));
     if s.busy {
         field = field.disabled(true);
     }
     let connect = if s.busy {
-        el()
-            .key("connect")
+        el().key("connect")
             .role("button")
             .label("Waiting for browser")
             .checked(false)
@@ -64,7 +71,13 @@ fn login_screen(s: &State, t: &Theme) -> El {
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(rune_kit::Loader::new().size(16.0).essential(true).color(t.text_secondary).build(&k))
+                    .child(
+                        rune_kit::Loader::new()
+                            .size(16.0)
+                            .essential(true)
+                            .color(t.text_secondary)
+                            .build(&k),
+                    )
                     .child(
                         text(if s.login_cancelling {
                             "Cancelling…"
@@ -76,8 +89,7 @@ fn login_screen(s: &State, t: &Theme) -> El {
                     ),
             )
     } else {
-        el()
-            .key("connect")
+        el().key("connect")
             .role("button")
             .label("Connect Spotify")
             .focusable(true)
@@ -167,7 +179,8 @@ fn login_screen(s: &State, t: &Theme) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.hover)
                 .on_press(|s: &mut State| {
-                    s.login_cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    s.login_cancel
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     s.login_cancelling = true;
                     s.login_url = None;
                 });
@@ -212,10 +225,22 @@ fn login_screen(s: &State, t: &Theme) -> El {
         .w_full()
         .h_full()
         .fill(t.bg)
-        .gap(10.0)
-        .center()
-        .child(card)
-        .child(text("Ferrite 0.1.0").font(ty::ROW_SECONDARY).color(t.text_faint))
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .padding(24.0)
+                .gap(10.0)
+                .center()
+                .child(card)
+                .child(
+                    text(format!("Ferrite {}", env!("CARGO_PKG_VERSION")))
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_faint),
+                ),
+        )
 }
 
 fn page_label(page: Page) -> &'static str {
@@ -290,10 +315,10 @@ fn back_label(s: &State) -> String {
                 // Landed while away: name the live detail, not the stale kind.
                 Some(live) => format!("Back to {}", detail_title(live)),
                 None => match s.detail_pending {
-                Some((0, _)) => "Back to playlist".to_string(),
-                Some((1, _)) => "Back to album".to_string(),
-                Some((2, _)) => "Back to artist".to_string(),
-                _ => "Back".to_string(),
+                    Some((0, _)) => "Back to playlist".to_string(),
+                    Some((1, _)) => "Back to album".to_string(),
+                    Some((2, _)) => "Back to artist".to_string(),
+                    _ => "Back".to_string(),
                 },
             },
         };
@@ -314,12 +339,14 @@ fn back_label(s: &State) -> String {
 fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let active = active_nav_page(s);
     let nav = |page: Page, ic, label: &'static str, hint: Option<&'static str>| {
-        widgets::nav_row(ic, label, active == page, t, hint).on_press(move |s: &mut State, tx: &mut Tx| {
-            s.open_page(page);
-            if page == Page::Search {
-                tx.focus("search", true);
-            }
-        })
+        widgets::nav_row(ic, label, active == page, t, hint).on_press(
+            move |s: &mut State, tx: &mut Tx| {
+                s.open_page(page);
+                if page == Page::Search {
+                    tx.focus("search", true);
+                }
+            },
+        )
     };
     let name = s.display_name.clone().unwrap_or_default();
     let initial: String = name
@@ -368,8 +395,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .hover(t.hover)
         .focus_ring(2.0, 2.0, t.accent)
         .child(
-            el()
-                .size(32.0, 32.0)
+            el().size(32.0, 32.0)
                 .radius(16.0)
                 .fill(t.raised)
                 .center()
@@ -452,8 +478,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.hover)
                 .child(
-                    el()
-                        .size(28.0, 28.0)
+                    el().size(28.0, 28.0)
                         .radius(8.0)
                         .fill(t.accent)
                         .center()
@@ -471,12 +496,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .on_press(|s: &mut State| s.open_page(Page::Settings)),
         )
         .child(account_pop);
-    let mut main = col()
-        .key("main")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .fill(t.bg);
+    let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().fill(t.bg);
     if let Some(status) = &s.status {
         let good = status.starts_with("Added to ");
         let short: String = if status.chars().count() > 240 {
@@ -496,7 +516,12 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .center_y()
                 .fill(t.bar)
                 .border(1.0, t.border)
-                .child(el().w(3.0).h(28.0).radius(1.5).fill(if good { t.accent } else { t.danger }))
+                .child(
+                    el().w(3.0)
+                        .h(28.0)
+                        .radius(1.5)
+                        .fill(if good { t.accent } else { t.danger }),
+                )
                 .child(
                     text(short)
                         .font(ty::BODY)
@@ -581,12 +606,8 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         }
         let mut dialog_body = col().gap(10.0).child(name_field);
         if let Some(err) = &s.create_playlist_error {
-            dialog_body = dialog_body.child(
-                text(err.clone())
-                    .font(ty::BODY)
-                    .color(t.danger)
-                    .wrap(),
-            );
+            dialog_body =
+                dialog_body.child(text(err.clone()).font(ty::BODY).color(t.danger).wrap());
         }
         let name_empty = s.new_playlist_name.text.trim().is_empty();
         let mut cancel = el()
@@ -603,7 +624,12 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         if s.creating_playlist {
             cancel = cancel.disabled(true);
         } else {
-            cancel = cancel.focusable(true).press_on_return().cursor(rune::Cursor::Pointer).hover(t.hover).on_press(|s: &mut State| s.close_create_playlist());
+            cancel = cancel
+                .focusable(true)
+                .press_on_return()
+                .cursor(rune::Cursor::Pointer)
+                .hover(t.hover)
+                .on_press(|s: &mut State| s.close_create_playlist());
         }
         let mut create = el()
             .key("confirm-playlist")
@@ -614,10 +640,11 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .radius(8.0)
             .center();
         create = if s.creating_playlist {
-            create
-                .disabled(true)
-                .fill(t.raised)
-                .child(text("Creating…").font(ty::ROW_TITLE).color(t.text_secondary))
+            create.disabled(true).fill(t.raised).child(
+                text("Creating…")
+                    .font(ty::ROW_TITLE)
+                    .color(t.text_secondary),
+            )
         } else if name_empty {
             create
                 .disabled(true)
@@ -632,11 +659,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .child(text("Create").font(ty::ROW_TITLE).color(t.accent_ink))
                 .on_press(|s: &mut State| s.create_playlist())
         };
-        let actions = row()
-            .gap(8.0)
-            .justify_end()
-            .child(cancel)
-            .child(create);
+        let actions = row().gap(8.0).justify_end().child(cancel).child(create);
         rune_kit::Dialog::new("create-playlist", "New playlist")
             .description("A private playlist, added to your library.")
             .width(400.0)

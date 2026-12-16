@@ -1,2 +1,6 @@
 /target
+/tmp
 *.log
+*.bak
+*.swp
+.DS_Store

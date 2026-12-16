@@ -33,6 +33,8 @@ pub struct PlaybackState {
     /// Desired play state awaiting confirmation from the player (button spinner).
     pub play_pending: Option<bool>,
     pub play_pending_since: Option<Instant>,
+    /// The local player thread finished building (OAuth/audio init done).
+    pub player_built: bool,
     /// Context (playlist/album/artist/collection URI) currently loaded, if known.
     pub context_uri: Option<String>,
     /// Volume before muting, restored on unmute.
@@ -170,7 +172,8 @@ impl State {
         };
         let (tx, rx) = crate::player::channel();
         let Some(handle) = self.handle() else { return };
-        crate::player::spawn(rx, handle, self.eq_params.clone(), cfg);
+        self.playback.player_built = false;
+        crate::player::spawn(rx, handle, self.eq_params.clone(), cfg, self.session);
         self.player_tx = Some(tx);
         self.audio_dirty = false;
         self.restart_at = None;
@@ -186,8 +189,14 @@ impl State {
     /// while playing) and, when not locally targeted, poll remote device state.
     pub fn poll_playback(&mut self, clock: f64) -> bool {
         let mut changed = false;
+        // While the local player is still building (first-run browser OAuth,
+        // audio init), the 10s command deadline must not fire: approving the
+        // login takes as long as it takes.
+        let waiting_for_build =
+            self.is_local_target() && self.player_tx.is_some() && !self.playback.player_built;
         if let Some(since) = self.playback.play_pending_since
             && since.elapsed() > Duration::from_secs(10)
+            && !waiting_for_build
         {
             self.playback.timed_out_desired = self.playback.play_pending;
             self.playback.play_pending = None;
@@ -236,10 +245,11 @@ impl State {
         self.playback.loading = true;
         self.playback.seq += 1;
         let seq = self.playback.seq;
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-player-state", move || {
             let result = api.player();
             handle.update_if(move |s, _| {
-                if s.playback.seq != seq {
+                if s.session != session || s.playback.seq != seq {
                     return false;
                 }
                 s.playback.loading = false;
@@ -304,11 +314,20 @@ impl State {
             return;
         };
         let load_seq = self.playback.cmd_seq;
+        let session = self.session;
         let _ = rune::task::spawn(name, move || {
             let result = work(api);
             handle.update(move |s, _| match result {
-                Ok(()) => s.refresh_player(),
+                Ok(()) => {
+                    if s.session != session {
+                        return;
+                    }
+                    s.refresh_player();
+                }
                 Err(e) => {
+                    if s.session != session {
+                        return;
+                    }
                     // Only settle when this command is still the newest load;
                     // a stale error must not roll back a newer load.
                     if clear_pending && s.playback.cmd_seq == load_seq {
@@ -452,8 +471,7 @@ impl State {
         // destroy the context the loader's late confirmation will stamp.
         // (Load sites overwrite wanted right after superseding, so preserving
         // here only affects transport presses; thread FIFO keeps Load first.)
-        let keep_wanted =
-            self.playback.load_in_flight && self.playback.timed_out_desired.is_some();
+        let keep_wanted = self.playback.load_in_flight && self.playback.timed_out_desired.is_some();
         self.playback.timed_out_desired = None;
         if !keep_wanted {
             self.playback.pending_wanted_context = None;
@@ -514,7 +532,9 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-play", true, move |api| api.resume(device.as_deref()));
+        self.remote_cmd("ferrite-play", true, move |api| {
+            api.resume(device.as_deref())
+        });
     }
 
     pub fn pause(&mut self) {
@@ -533,7 +553,9 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-pause", true, move |api| api.pause(device.as_deref()));
+        self.remote_cmd("ferrite-pause", true, move |api| {
+            api.pause(device.as_deref())
+        });
     }
 
     pub fn play_track_in_context(&mut self, context_uri: &str, uri: &str) {
@@ -582,7 +604,9 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-next", false, move |api| api.next(device.as_deref()));
+        self.remote_cmd("ferrite-next", false, move |api| {
+            api.next(device.as_deref())
+        });
     }
 
     pub fn prev_track(&mut self) {
@@ -595,7 +619,9 @@ impl State {
             return;
         }
         let device = self.remote_device().map(str::to_string);
-        self.remote_cmd("ferrite-prev", false, move |api| api.previous(device.as_deref()));
+        self.remote_cmd("ferrite-prev", false, move |api| {
+            api.previous(device.as_deref())
+        });
     }
 
     pub fn seek_ms(&mut self, position_ms: u64) {
@@ -704,7 +730,9 @@ impl State {
         }
         self.target = Target::Remote(device_id.clone());
         self.local_cmd(PlayerCmd::Pause);
-        self.remote_cmd("ferrite-transfer", false, move |api| api.transfer(&device_id));
+        self.remote_cmd("ferrite-transfer", false, move |api| {
+            api.transfer(&device_id)
+        });
     }
 
     /// "Play on this computer" from the device picker (before Ferrite's device exists).

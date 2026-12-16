@@ -3,72 +3,166 @@
 </p>
 
 <p align="center">
-  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 1395x realtime EQ throughput, 0.15s cold start, 0.36ms p95 frame CPU, 25.1MB AppImage (Ryzen 7 3700X, Dec 2026)">
+  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 1395x realtime EQ throughput, 0.15s cold start, 0.36ms p95 frame CPU, 51.2MB release binary (Ryzen 7 3700X, Dec 2026)">
 </p>
 
 # Ferrite
 
-A native Spotify client in Rust on [Rune](https://github.com/anomalyco/rune) — browse your
-library, search, and play music on this machine or control your other devices, with a
-built-in 10-band equalizer (presets + custom). Windows and Linux.
+A native Spotify client in Rust on [Rune](https://github.com/anomalyco/rune) for Linux and
+Windows (Windows builds are compile-tested in CI; runtime testing is still pending — treat
+Windows as experimental). Browse your library, search, and play music on this machine or
+control your other devices, with a built-in 10-band equalizer.
 
-**Status: 0.1.0 built, live-verified, and packaged** (Linux AppImage/tarball; Windows zip via CI). Ferrite is its own Spotify Connect device: local
-playback (librespot, in-process) with a 10-band EQ (built-in + custom presets), plus
-library/search browsing with disk-cached art and library lists. Play a track and it plays
-*here*. See [PLAN.md](PLAN.md) for the full design, milestones, and spike results.
+Ferrite is its own Spotify Connect device: local playback runs in-process via librespot, with
+a 10-band graphic EQ (presets + custom curve editor + saved presets), loudness normalization,
+gapless playback, and MPRIS media controls on Linux. Library lists, detail pages, and album
+art are cached on disk and prefetched so browsing stays immediate.
 
-Local playback sign-in is separate from the Web API login above: the first time you play
-a track, Ferrite opens your browser once for Spotify's consent (streaming scope) and caches
-the credentials on disk — never prompts again. (Two logins total, both cached: Web API
-refresh token in your OS keyring, playback credentials in `<cache_dir>/ferrite/librespot`.)
+## Features
 
-Keyboard: `Space` play/pause · `/` or `Ctrl+F` search · `N`/`P` next/previous · `S` shuffle ·
-`R` repeat · `L` like current · media keys work everywhere (on Linux, Ferrite also publishes
-an MPRIS player — GNOME/KDE media widgets and `playerctl` control it).
+- Local playback as a Spotify Connect device (librespot) and remote control of other Connect
+  devices from the Devices menu.
+- Liked Songs, Playlists, Albums, Artists, Home, and Search, with a filter on Liked Songs.
+- 10-band EQ (31 Hz–16 kHz) with presets, custom presets, preamp, bypass, and a draggable
+  curve editor; loudness normalization (Auto/Track/Album) with pregain offset.
+- Queue popover, queue editing, playlist creation, like/unlike, and track context menus.
+- Keyboard shortcuts and media keys; MPRIS player on Linux.
+- A private local cache of library data and art to stay within Spotify's personal-tier API
+  quotas. No telemetry, analytics, or third-party services.
 
-Desktop integration (Linux): copy `dev.ferrite.Ferrite.desktop` to
-`~/.local/share/applications/` and `assets/ferrite.svg` to
-`~/.local/share/icons/hicolor/scalable/apps/dev.ferrite.Ferrite.svg`, with the binary on
-your `PATH` as `ferrite`. (The `rune bundle` AppImage/tarball does this for you.)
+## Requirements
 
-Note: Spotify's Personal tier has small per-endpoint daily quotas (the library endpoints we
-use exhausted during one afternoon of testing; they reset on Spotify's timer, roughly daily).
-Ferrite caches your profile, library lists, art, and like-states on disk to stay well inside
-them — if a page ever shows a rate-limit line, it's that quota, and the cached copy takes
-over on the next launch.
+- A Spotify account with **Premium** (required for local playback).
+- Your own Spotify developer app for Web API sign-in. Ferrite uses Authorization Code + PKCE
+  and keeps its own tokens; there is no client secret involved.
+- Linux: a desktop with Wayland or X11 and `libasound.so.2` (ALSA runtime library) for audio.
 
-## Run
+## Install
+
+### AppImage (Linux x86_64)
 
 ```sh
-cargo run
+chmod +x ferrite-linux-x86_64.AppImage
+./ferrite-linux-x86_64.AppImage
 ```
 
-Linux build-time deps: Rune needs `libxkbcommon` + `wayland-client` at runtime (present on
-most distros). Building the local-playback engine (M3+) additionally needs ALSA headers
-(`alsa-lib-devel` / `libasound2-dev`) on the *building* machine. Windows: MSVC toolchain.
+The AppImage bundles Ferrite only; ensure your system has `libasound.so.2` installed
+(`alsa-lib` on Fedora/Arch, `libasound2` on Debian/Ubuntu).
+
+### Tarball (Linux x86_64)
+
+The release tarball uses FHS paths (`usr/bin`, `usr/share/applications`,
+`usr/share/icons/hicolor/scalable/apps`). Extract and install per-user:
+
+```sh
+tar xzf ferrite-linux-x86_64.tar.gz
+mkdir -p ~/.local/bin ~/.local/share/applications ~/.local/share/icons/hicolor/scalable/apps
+cp ferrite-linux-x86_64/usr/bin/ferrite ~/.local/bin/
+cp ferrite-linux-x86_64/usr/share/applications/dev.ferrite.Ferrite.desktop ~/.local/share/applications/
+cp ferrite-linux-x86_64/usr/share/icons/hicolor/scalable/apps/dev.ferrite.Ferrite.svg ~/.local/share/icons/hicolor/scalable/apps/
+update-desktop-database ~/.local/share/applications 2>/dev/null || true
+gtk-update-icon-cache -f -t ~/.local/share/icons/hicolor 2>/dev/null || true
+```
+
+Make sure `~/.local/bin` is on your `PATH` (the desktop entry runs `ferrite`). On Fedora
+Silverblue, placing the binary in `~/.local/bin` avoids layering packages.
+
+### Windows (experimental)
+
+Download `ferrite-windows-x86_64.zip`, extract it, and run `ferrite.exe`. The executable is
+linked against the static MSVC runtime, so no separate Visual C++ redistributable is needed.
+Windows runtime flows (Credential Manager, WASAPI audio, media keys) are not yet verified;
+please report issues if you try it.
 
 ## Connect Spotify (one-time, ≈5 minutes)
 
-Ferrite signs in through your own Spotify developer app (Personal tier, Premium required,
-max 5 authorized users — you by default):
+Ferrite signs in through your own Spotify developer app:
 
-1. <https://developer.spotify.com/dashboard> → **Create app** → name it `Ferrite`.
-2. App **Settings** → **Redirect URIs** → add `http://127.0.0.1:8888/callback` → Save.
-3. Copy the **Client ID** and paste it into Ferrite's login screen (or set
-   `FERRITE_SPOTIFY_CLIENT_ID`). It stays on your device; there is no client secret.
+1. Open <https://developer.spotify.com/dashboard> → **Create app** (for example, name it
+   `Ferrite`).
+2. In the app's **Settings** → **Redirect URIs**, add `http://127.0.0.1:8888/callback` → Save.
+3. Copy the **Client ID** and paste it on Ferrite's login screen, or set
+   `FERRITE_SPOTIFY_CLIENT_ID` in Ferrite's environment. The Client ID is a public identifier,
+   not a secret.
 
-Then **Connect Spotify** → approve in your browser → you're in. The refresh token is stored
-in your OS credential store (Keychain/Credential Manager/Secret Service), never in a file
-in plaintext settings.
+Click **Connect Spotify** and approve in your browser. The refresh token is stored in your OS
+credential store (Secret Service/keyring on Linux, Credential Manager on Windows). If no
+credential store is available (common on minimal Linux desktops), Ferrite falls back to
+`<config_dir>/ferrite/token.json` with owner-only permissions (`0600`) and creates the config
+directory as `0700`.
 
-## Develop
+**Local playback uses a second authorization.** The first time you play a track, Ferrite opens
+your browser once for Spotify's playback/streaming consent (using librespot's official client
+ID) and caches those credentials under `<cache_dir>/ferrite/librespot`. After that, playback
+starts without another prompt. Two logins total, both cached.
+
+Signing out from the account menu or Settings removes the Web API token, playback credentials,
+and account caches from this device.
+
+## Keyboard shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Space` | Play / pause |
+| `/` or `Ctrl+F` | Focus Search |
+| `N` / `P` | Next / previous track |
+| `S` | Toggle shuffle |
+| `R` | Cycle repeat |
+| `L` | Like / unlike the current track (or the focused row) |
+| Media keys | Play/pause, next, previous, stop |
+
+Shortcuts are ignored while typing in a text field. On Linux, Ferrite publishes an MPRIS
+player so GNOME/KDE media widgets and `playerctl` can control it.
+
+## Data and cache
+
+- Settings: `<config_dir>/ferrite/settings.json`
+- Credential-store fallback: `<config_dir>/ferrite/token.json` (mode `0600`)
+- Cache: `<cache_dir>/ferrite/` — library lists, cached detail pages, album art, librespot
+  credentials, and a bounded librespot audio cache (256 MB).
+- `<config_dir>` is `~/.config` and `<cache_dir>` is `~/.cache` on Linux; `%APPDATA%` and
+  `%LOCALAPPDATA%` on Windows.
+
+Spotify's personal tier has small per-endpoint daily quotas. Ferrite caches lists, details, and
+art to reduce requests; known data stays visible while a refresh is in progress, and a
+rate-limit message explains when a quota is reached.
+
+## Build from source
+
+Prerequisites (Rust stable; on Windows, MSVC toolchain + Windows SDK):
+
+- Fedora: `sudo dnf install alsa-lib-devel libxkbcommon-devel wayland-devel pkgconf-pkg-config`
+- Debian/Ubuntu: `sudo apt-get install libasound2-dev libxkbcommon-dev libwayland-dev pkg-config`
+- Arch: `sudo pacman -S alsa-lib libxkbcommon wayland pkgconf`
+- Runtime on Linux: `libasound.so.2` (`alsa-lib` / `libasound2`)
 
 ```sh
-cargo test                                        # pure-logic unit tests (PKCE vector, encoding)
-cargo run -- --snap out.png --scene library       # headless render, no display needed
-cargo run -- --snap out.png --scene settings      # scenes: logged-out | library | settings
+cargo build --release
+cargo test
+cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
-Layout: one binary crate, small files by concern (`main`, `state`, `view`, `api`, `auth`,
-`store`, `theme`, `icons`, `widgets`; `player`/`eq`/`img`/`tracklist`/`mpris` arrive with
-their milestones). Details and rationale: [PLAN.md](PLAN.md).
+`cargo build --release` produces `target/release/ferrite`. Release bundles (AppImage, tarball,
+Windows zip) are built by the `Release` workflow on version tags (`v*`) and attach a
+`SHA256SUMS` file to the GitHub release.
+
+### Development scenes
+
+Debug builds include headless fixture scenes for layout and regression checks (release builds
+do not compile them):
+
+```sh
+cargo run -- --snap out.png --scene library
+# scenes: logged-out | library | playing | paused | pending | search | devices |
+#         account-menu | home | context-menu | queue-popover | settings |
+#         create-playlist | eq | detail | detail-artist
+```
+
+Live scenes (`live-playlists`, `live-albums`, `live-artists`) require a stored token.
+
+## License
+
+[GNU Affero General Public License v3.0](LICENSE). Ferrite is an independent project and is not affiliated with or endorsed by
+Spotify. Spotify is a trademark of Spotify AB. It uses [Rune](https://github.com/anomalyco/rune)
+and [librespot](https://github.com/librespot-org/librespot) under their respective licenses.

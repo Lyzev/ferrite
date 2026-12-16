@@ -1,6 +1,5 @@
-//! Ferrite's icon set: static 24-unit stroke icons (`currentColor`, round caps — the
-//! kit glyph pattern). Transport glyphs are filled; they read at small sizes.
-//! Extend per milestone; emoji/unicode glyphs never.
+//! Ferrite's icon set: static 24-unit stroke icons (`currentColor`, round caps).
+//! Transport glyphs are filled so they read at small sizes; no emoji/unicode glyphs.
 
 use rune::Icon;
 
@@ -20,14 +19,13 @@ pub const MUSIC: Icon = line(
     "music",
     r#"<path d="M9 18V5l12-2v13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="18" r="3" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="16" r="3" stroke="currentColor" stroke-width="1.8"/>"#,
 );
-pub const HEART_FILLED: Icon = line("heart-filled", r#"<path fill="currentColor" stroke="none" d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>"#);
+pub const HEART_FILLED: Icon = line(
+    "heart-filled",
+    r#"<path fill="currentColor" stroke="none" d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z"/>"#,
+);
 pub const HEART: Icon = line(
     "heart",
     r#"<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-);
-pub const LIST: Icon = line(
-    "list",
-    r#"<path d="M8 6h13M8 12h13M8 18h13" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M3.5 6h.01M3.5 12h.01M3.5 18h.01" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>"#,
 );
 pub const DISC: Icon = line(
     "disc",
@@ -124,14 +122,6 @@ pub const QUEUE: Icon = line(
 pub const PLUS: Icon = line(
     "plus",
     r#"<path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
-);
-pub const DOTS: Icon = line(
-    "dots",
-    r#"<circle cx="5" cy="12" r="1" stroke="currentColor" stroke-width="1.4"/><circle cx="12" cy="12" r="1" stroke="currentColor" stroke-width="1.4"/><circle cx="19" cy="12" r="1" stroke="currentColor" stroke-width="1.4"/>"#,
-);
-pub const CHECK: Icon = line(
-    "check",
-    r#"<path d="M20 6 9 17l-5-5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub const X: Icon = line(
     "x",

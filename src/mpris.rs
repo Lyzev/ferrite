@@ -53,16 +53,46 @@ impl MprisSnapshot {
 
     fn fingerprint(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{:.3}|{}",
+            "{}|{}|{}|{}|{}|{:.3}|{}|{}|{}|{}",
             self.track_id,
             self.playing,
             self.shuffle,
             self.repeat,
             self.duration_ms,
             self.volume,
-            self.title
+            self.title,
+            self.artist,
+            self.album,
+            self.art_url
         )
     }
+}
+
+fn metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
+    let mut m: HashMap<String, OwnedValue> = HashMap::new();
+    let mut put = |k: &str, v: Value<'_>| {
+        if let Ok(owned) = OwnedValue::try_from(v) {
+            m.insert(k.to_string(), owned);
+        }
+    };
+    if !snap.track_id.is_empty() {
+        let path = format!("/com/ferrite/track/{}", snap.track_id);
+        if let Ok(path) = ObjectPath::try_from(path.as_str()) {
+            put("mpris:trackid", Value::ObjectPath(path));
+        }
+        put("mpris:length", Value::I64(snap.duration_ms as i64 * 1000));
+        put("xesam:title", Value::from(snap.title.clone()));
+        put("xesam:artist", Value::from(vec![snap.artist.clone()]));
+        put("xesam:album", Value::from(snap.album.clone()));
+        put(
+            "xesam:url",
+            Value::from(format!("spotify:track:{}", snap.track_id)),
+        );
+        if !snap.art_url.is_empty() {
+            put("xesam:artUrl", Value::from(snap.art_url.clone()));
+        }
+    }
+    m
 }
 
 pub type SharedSnapshot = Arc<Mutex<MprisSnapshot>>;
@@ -157,8 +187,9 @@ impl PlayerIface {
         self.update(|s, _| s.prev_track());
     }
     fn seek(&self, offset: i64) {
-        let pos = self.snapshot().position_ms() as i64 + offset / 1000;
-        let pos = pos.max(0) as u64;
+        let pos = (self.snapshot().position_ms() as i64)
+            .saturating_add(offset / 1000)
+            .max(0) as u64;
         self.update(move |s, _| s.seek_ms(pos));
     }
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
@@ -211,31 +242,7 @@ impl PlayerIface {
 
     #[zbus(property)]
     fn metadata(&self) -> HashMap<String, OwnedValue> {
-        let snap = self.snapshot();
-        let mut m: HashMap<String, OwnedValue> = HashMap::new();
-        let mut put = |k: &str, v: Value<'_>| {
-            if let Ok(owned) = OwnedValue::try_from(v) {
-                m.insert(k.to_string(), owned);
-            }
-        };
-        if !snap.track_id.is_empty() {
-            let path = format!("/com/ferrite/track/{}", snap.track_id);
-            if let Ok(path) = ObjectPath::try_from(path.as_str()) {
-                put("mpris:trackid", Value::ObjectPath(path));
-            }
-            put("mpris:length", Value::I64(snap.duration_ms as i64 * 1000));
-            put("xesam:title", Value::from(snap.title.clone()));
-            put("xesam:artist", Value::from(vec![snap.artist.clone()]));
-            put("xesam:album", Value::from(snap.album.clone()));
-            put(
-                "xesam:url",
-                Value::from(format!("spotify:track:{}", snap.track_id)),
-            );
-            if !snap.art_url.is_empty() {
-                put("xesam:artUrl", Value::from(snap.art_url.clone()));
-            }
-        }
-        m
+        metadata_map(&self.snapshot())
     }
 
     #[zbus(property)]
@@ -389,6 +396,10 @@ async fn serve(handle: AppHandle<State>, snap: SharedSnapshot) -> zbus::Result<(
             put("CanGoNext", Value::Bool(!cur.track_id.is_empty()));
             put("CanGoPrevious", Value::Bool(!cur.track_id.is_empty()));
             put("CanSeek", Value::Bool(!cur.track_id.is_empty()));
+            let meta = metadata_map(&cur);
+            if let Ok(owned) = OwnedValue::try_from(Value::from(meta)) {
+                changed.insert("Metadata".to_string(), owned);
+            }
             emitter
                 .emit(
                     "org.freedesktop.DBus.Properties",

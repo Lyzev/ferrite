@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
 // No `streaming`: local playback uses a separate librespot-oauth login (official client
-// ID) whose blob credentials are cached in M3 — see PLAN.md §1 (S2 verdict).
+// ID) whose blob credentials are cached in the cache directory.
 pub const SCOPES: &str = "user-read-private user-library-read user-library-modify \
     playlist-read-private playlist-read-collaborative user-read-playback-state \
     user-modify-playback-state user-read-currently-playing user-follow-read \
@@ -57,11 +57,22 @@ pub fn challenge(verifier: &str) -> String {
 
 pub fn authorize_url(client_id: &str, redirect_uri: &str, state: &str, challenge: &str) -> String {
     format!(
-        "https://accounts.spotify.com/authorize?response_type=code&client_id={client_id}\
-         &redirect_uri={}&scope={}&state={state}&code_challenge_method=S256&code_challenge={challenge}",
+        "https://accounts.spotify.com/authorize?response_type=code&client_id={}\
+         &redirect_uri={}&scope={}&state={}&code_challenge_method=S256&code_challenge={}",
+        form_encode(client_id),
         form_encode(redirect_uri),
         form_encode(SCOPES),
+        form_encode(state),
+        form_encode(challenge),
     )
+}
+
+/// Clamp server-supplied lifetimes so `Instant + Duration` can never overflow.
+fn expiry_after(expires_in: u64) -> Instant {
+    let secs = expires_in.min(60 * 60 * 24 * 365);
+    Instant::now()
+        .checked_add(Duration::from_secs(secs))
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
 }
 
 pub fn form_encode(value: &str) -> String {
@@ -81,9 +92,14 @@ fn token_request(agent: &ureq::Agent, form: &[(&str, &str)]) -> Result<TokenResp
     let resp = agent
         .post("https://accounts.spotify.com/api/token")
         .send_form(form)
-        .map_err(|e| { eprintln!("token request failed: {e}"); "Sign-in request failed \u{2014} check your connection and Client ID.".to_string() })?;
-    resp.into_json::<TokenResponse>()
-        .map_err(|e| { eprintln!("bad token response: {e}"); "The sign-in response could not be read. Try again.".to_string() })
+        .map_err(|e| {
+            eprintln!("token request failed: {e}");
+            "Sign-in request failed \u{2014} check your connection and Client ID.".to_string()
+        })?;
+    resp.into_json::<TokenResponse>().map_err(|e| {
+        eprintln!("bad token response: {e}");
+        "The sign-in response could not be read. Try again.".to_string()
+    })
 }
 
 pub fn exchange_code(
@@ -107,7 +123,7 @@ pub fn exchange_code(
         access: resp.access_token,
         refresh: resp.refresh_token.unwrap_or_default(),
         client_id: client_id.to_string(),
-        expires_at: Instant::now() + Duration::from_secs(resp.expires_in),
+        expires_at: expiry_after(resp.expires_in),
     })
 }
 
@@ -125,7 +141,7 @@ pub fn refresh(agent: &ureq::Agent, token: &mut Token) -> Result<(), String> {
     if let Some(new_refresh) = resp.refresh_token {
         token.refresh = new_refresh;
     }
-    token.expires_at = Instant::now() + Duration::from_secs(resp.expires_in);
+    token.expires_at = expiry_after(resp.expires_in);
     Ok(())
 }
 

@@ -9,7 +9,13 @@ use rune::{El, Icon, col, el, icon, row, text};
 
 /// Sidebar navigation row (32pt, one row shape for every section).
 /// Caller chains `.on_press(..)`.
-pub fn nav_row(ic: &'static Icon, label: &'static str, active: bool, t: &Theme, hint: Option<&'static str>) -> El {
+pub fn nav_row(
+    ic: &'static Icon,
+    label: &'static str,
+    active: bool,
+    t: &Theme,
+    hint: Option<&'static str>,
+) -> El {
     let mut row = row()
         .key(label)
         .role("tab")
@@ -24,37 +30,40 @@ pub fn nav_row(ic: &'static Icon, label: &'static str, active: bool, t: &Theme, 
         .gap(10.0)
         .center_y()
         .radius(8.0)
-        .fill(if active { t.selected } else { rune::Color::TRANSPARENT })
+        .fill(if active {
+            t.selected
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .focus_ring(2.0, 2.0, t.accent)
-        .child(
-            el()
-                .w(3.0)
-                .h(16.0)
-                .radius(1.5)
-                .fill(if active { t.accent } else { rune::Color::TRANSPARENT }),
-        )
+        .child(el().w(3.0).h(16.0).radius(1.5).fill(if active {
+            t.accent
+        } else {
+            rune::Color::TRANSPARENT
+        }))
         .child(icon(ic, 18.0).color(if active { t.accent } else { t.text_secondary }))
         .child(
             text(label)
-                .font(if active { ty::SIDEBAR_ACTIVE } else { ty::SIDEBAR })
+                .font(if active {
+                    ty::SIDEBAR_ACTIVE
+                } else {
+                    ty::SIDEBAR
+                })
                 .color(if active { t.text } else { t.text_secondary }),
         );
     if !active {
         row = row.hover(t.hover);
     }
     if let Some(hint) = hint {
-        row = row
-            .child(el().grow(1.0))
-            .child(
-                el()
-                    .h(20.0)
-                    .px(6.0)
-                    .radius(4.0)
-                    .fill(t.raised)
-                    .border(1.0, t.border)
-                    .center()
-                    .child(text(hint).font(ty::ROW_SECONDARY).color(t.text_secondary)),
-            );
+        row = row.child(el().grow(1.0)).child(
+            el().h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .fill(t.raised)
+                .border(1.0, t.border)
+                .center()
+                .child(text(hint).font(ty::ROW_SECONDARY).color(t.text_secondary)),
+        );
     }
     row
 }
@@ -65,7 +74,14 @@ pub fn icon_btn(ic: &'static Icon, label: &str, size: f32, t: &Theme, active: bo
 
 /// Icon button that can be truly disabled (dimmed, unfocusable, no hover) — transport
 /// and popover triggers use this so a dead control never looks alive.
-pub fn icon_btn_state(ic: &'static Icon, label: &str, size: f32, t: &Theme, active: bool, disabled: bool) -> El {
+pub fn icon_btn_state(
+    ic: &'static Icon,
+    label: &str,
+    size: f32,
+    t: &Theme,
+    active: bool,
+    disabled: bool,
+) -> El {
     let color = if disabled {
         t.text_faint
     } else if active {
@@ -96,7 +112,14 @@ pub fn icon_btn_state(ic: &'static Icon, label: &str, size: f32, t: &Theme, acti
 
 /// Shuffle/repeat toggle: icon plus a reserved badge row (dot, or "1" for repeat-one)
 /// so on/off states never shift layout and repeat-one reads differently from repeat-all.
-pub fn toggle_btn(ic: &'static Icon, label: &str, t: &Theme, active: bool, repeat_one: bool, disabled: bool) -> El {
+pub fn toggle_btn(
+    ic: &'static Icon,
+    label: &str,
+    t: &Theme,
+    active: bool,
+    repeat_one: bool,
+    disabled: bool,
+) -> El {
     let color = if disabled {
         t.text_faint
     } else if active {
@@ -161,19 +184,25 @@ pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &
         .gap(10.0)
         .center_y()
         .radius(8.0)
-        .fill(if active { t.selected } else { rune::Color::TRANSPARENT })
+        .fill(if active {
+            t.selected
+        } else {
+            rune::Color::TRANSPARENT
+        })
         .focus_ring(2.0, 2.0, t.accent)
-        .child(
-            el()
-                .w(3.0)
-                .h(16.0)
-                .radius(1.5)
-                .fill(if active { t.accent } else { rune::Color::TRANSPARENT }),
-        )
+        .child(el().w(3.0).h(16.0).radius(1.5).fill(if active {
+            t.accent
+        } else {
+            rune::Color::TRANSPARENT
+        }))
         .child(icon(ic, 18.0).color(if active { t.accent } else { t.text_secondary }))
         .child(
             text(label)
-                .font(if active { ty::SIDEBAR_ACTIVE } else { ty::SIDEBAR })
+                .font(if active {
+                    ty::SIDEBAR_ACTIVE
+                } else {
+                    ty::SIDEBAR
+                })
                 .color(if active { t.text } else { t.text_secondary }),
         );
     if !active {

@@ -6,7 +6,6 @@ use rune::{Color, color};
 use rune_kit::{Kit, PaletteSeed, Radius};
 
 #[derive(Clone, Copy)]
-#[allow(dead_code)] // `selected`/`art_placeholder`/`dark` are read from M2 (rows, art, kit glue)
 pub struct Theme {
     pub dark: bool,
     pub bg: Color,
@@ -43,7 +42,7 @@ pub fn theme(dark: bool) -> Theme {
             accent_ink: hex("#04140B"),
             text: hex("#F2F4F5"),
             text_secondary: hex("#A9B0B6"),
-            text_faint: hex("#767E86"),
+            text_faint: hex("#8A929A"),
             border: hex("#26292E"),
             danger: hex("#FF6B5E"),
             art_placeholder: hex("#1B1E22"),
@@ -61,7 +60,7 @@ pub fn theme(dark: bool) -> Theme {
             accent_ink: hex("#FFFFFF"),
             text: hex("#16181B"),
             text_secondary: hex("#5A626A"),
-            text_faint: hex("#7A828A"),
+            text_faint: hex("#5E666E"),
             border: hex("#DCE0E2"),
             danger: hex("#C73526"),
             art_placeholder: hex("#E2E5E7"),

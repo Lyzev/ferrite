@@ -28,11 +28,11 @@
 <rect x="636" y="400" width="6" height="8" rx="4" fill="#2ECC7A"/>
 <rect x="894" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
 <text x="918" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">RELEASE BINARY</text>
-<text x="918" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">54.5 MB</text>
-<text x="918" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">was 78.9 MB (−31%)</text>
+<text x="918" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">51.2 MB</text>
+<text x="918" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">was 78.9 MB (−35%)</text>
 <text x="918" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">fat LTO + panic-abort</text>
 <rect x="918" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="918" y="400" width="143" height="8" rx="4" fill="#2ECC7A"/>
+<rect x="918" y="400" width="134" height="8" rx="4" fill="#2ECC7A"/>
 <rect x="48" y="484" width="1104" height="1" fill="#2E2A26"/>
 <text x="48" y="516" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#A8A29A">AMD Ryzen 7 3700X · 62 GB RAM · Fedora Silverblue · Dec 2026 · release build</text>
 <text x="48" y="546" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" fill="#8A857E">EQ: Rock preset, 44.1 kHz stereo, 20 biquads · Frame CPU: scripted navigation, 151 frames · Peak RSS (first frame): 81 MB</text>
