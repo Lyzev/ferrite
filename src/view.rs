@@ -8,6 +8,7 @@ use crate::state::{Detail, Page, State};
 use crate::theme::{self, Theme, ty};
 use crate::widgets;
 use rune::{Cx, El, Tx, col, el, icon, row, text, text_input};
+use rune_kit::ScrollBar as _;
 
 pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     // A popover opened from the keyboard takes focus into its first row
@@ -241,6 +242,7 @@ fn login_screen(s: &State, t: &Theme) -> El {
                         .color(t.text_faint),
                 ),
         )
+        .scroll_bar_styled(theme::scroll_style(t))
 }
 
 fn page_label(page: Page) -> &'static str {

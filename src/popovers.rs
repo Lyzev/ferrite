@@ -6,6 +6,7 @@ use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::widgets;
 use rune::{Cursor, El, ScrollSpec, col, el, icon, row, text};
+use rune_kit::ScrollBar as _;
 
 pub(crate) fn device_icon(kind: &str) -> &'static rune::Icon {
     let k = kind.to_lowercase();
@@ -288,7 +289,8 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(list);
+        .child(list)
+        .scroll_bar_styled(crate::theme::scroll_style(t));
 
     let mut refresh = el()
         .key("devices-refresh")
@@ -537,7 +539,8 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(list),
+                .child(list)
+                .scroll_bar_styled(crate::theme::scroll_style(t)),
         )
         .child(row().w_full().justify_end().child(refresh))
 }

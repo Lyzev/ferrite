@@ -1,6 +1,7 @@
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use rune::{El, ScrollSpec, col, el, icon, row, text, text_input};
+use rune_kit::ScrollBar as _;
 
 pub fn settings_page(s: &State, t: &Theme) -> El {
     let k = crate::theme::kit(t);
@@ -496,6 +497,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 .child(crate::widgets::section_title("About", t))
                 .child(about),
         )
+        .scroll_bar_styled(crate::theme::scroll_style(t))
 }
 
 fn product_label(product: &str) -> String {

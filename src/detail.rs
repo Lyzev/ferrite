@@ -348,6 +348,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                         s,
                         ListKind::ArtistAlbums,
                         keys,
+                        t,
                         "artist-albums-scroll",
                         move |s: &State, i| {
                             let a = match &s.detail {
