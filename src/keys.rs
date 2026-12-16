@@ -33,6 +33,11 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.display_name.is_none() {
         return false;
     }
+    if ev.key == Key::Escape && s.lyrics.open && s.lyrics.full {
+        s.lyrics.full = false;
+        s.version += 1;
+        return true;
+    }
     if ev.is_command('f') && !tx.key_repeat() {
         s.open_page(Page::Search);
         tx.focus("search", true);

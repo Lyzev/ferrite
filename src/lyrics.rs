@@ -51,9 +51,13 @@ struct CachedLyrics {
     doc: LyricsDoc,
 }
 
+pub const PANEL_MIN_WIDTH: f32 = 240.0;
+pub const PANEL_MAX_WIDTH: f32 = 640.0;
+
 #[derive(Default)]
 pub struct LyricsState {
     pub open: bool,
+    pub full: bool,
     pub track_id: Option<String>,
     pub status: LyricsStatus,
     pub error: Option<String>,
@@ -358,7 +362,9 @@ fn load_lyrics(
 impl State {
     pub fn toggle_lyrics(&mut self) {
         self.lyrics.open = !self.lyrics.open;
-        if self.lyrics.open && self.lyrics.status == LyricsStatus::Error {
+        if !self.lyrics.open {
+            self.lyrics.full = false;
+        } else if self.lyrics.status == LyricsStatus::Error {
             // Let the user retry by opening again unless a cooldown is active.
             if self.lyrics.cooldown_until.is_none() {
                 self.lyrics.status = LyricsStatus::Idle;
@@ -369,6 +375,12 @@ impl State {
 
     pub fn close_lyrics(&mut self) {
         self.lyrics.open = false;
+        self.lyrics.full = false;
+        self.version += 1;
+    }
+
+    pub fn toggle_lyrics_full(&mut self) {
+        self.lyrics.full = !self.lyrics.full;
         self.version += 1;
     }
 
@@ -398,8 +410,10 @@ impl State {
         let album = track.album_title;
         let duration_ms = track.duration_ms;
         let open = self.lyrics.open;
+        let full = self.lyrics.full;
         self.lyrics = LyricsState {
             open,
+            full,
             track_id: Some(track_id.clone()),
             status: LyricsStatus::Loading,
             ..Default::default()
@@ -467,8 +481,10 @@ impl State {
             if self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle {
                 self.lyrics_seq += 1;
                 let open = self.lyrics.open;
+                let full = self.lyrics.full;
                 self.lyrics = LyricsState {
                     open,
+                    full,
                     ..Default::default()
                 };
                 changed = true;
@@ -545,7 +561,7 @@ fn retry_button(t: &Theme) -> El {
         .on_press(|s: &mut State| s.retry_lyrics())
 }
 
-fn panel_body(s: &State, t: &Theme) -> El {
+fn panel_body(s: &State, t: &Theme, full: bool) -> El {
     if s.playback.track().is_none() {
         return message("Nothing playing", "Play a track to see its lyrics.", t);
     }
@@ -582,23 +598,42 @@ fn panel_body(s: &State, t: &Theme) -> El {
             if s.lyrics.instrumental {
                 return message("Instrumental", "No lyrics for this track.", t);
             }
-            let mut list = col().w_full().gap(10.0).px(20.0).pt(96.0).pb(120.0);
+            let (text_font, active_font, gap, pt, pb) = if full {
+                (ty::LYRIC_FULL, ty::LYRIC_FULL_ACTIVE, 16.0, 110.0, 140.0)
+            } else {
+                (ty::LYRIC, ty::LYRIC_ACTIVE, 10.0, 96.0, 120.0)
+            };
+            let mut list = col().w_full().gap(gap).pt(pt).pb(pb);
+            if !full {
+                list = list.px(20.0);
+            } else {
+                list = list.max_w(760.0);
+            }
             for (i, line) in s.lyrics.lines.iter().enumerate() {
                 if line.text.trim().is_empty() {
-                    list = list.child(el().key(format!("lyric-line-{i}")).w_full().h(8.0));
+                    list = list.child(el().key(format!("lyric-line-{i}")).w_full().h(if full {
+                        12.0
+                    } else {
+                        8.0
+                    }));
                 } else {
                     let active = s.lyrics.synced && s.lyrics.active == Some(i);
                     list = list.child(
                         el().key(format!("lyric-line-{i}")).w_full().child(
                             text(line.text.clone())
                                 .w_full()
-                                .font(if active { ty::LYRIC_ACTIVE } else { ty::LYRIC })
+                                .font(if active { active_font } else { text_font })
                                 .color(if active { t.text } else { t.text_secondary })
                                 .wrap(),
                         ),
                     );
                 }
             }
+            let content: El = if full {
+                row().w_full().justify_center().child(list)
+            } else {
+                list
+            };
             col()
                 .w_full()
                 .grow(1.0)
@@ -612,11 +647,11 @@ fn panel_body(s: &State, t: &Theme) -> El {
                         .scroll(ScrollSpec {
                             stick_bottom: false,
                         })
-                        .child(list)
+                        .child(content)
                         .scroll_bar_styled(crate::theme::scroll_style(t)),
                 )
                 .child(
-                    row().w_full().px(16.0).py(10.0).child(
+                    row().w_full().justify_center().px(16.0).py(10.0).child(
                         text("Lyrics via LRCLIB")
                             .font(ty::ROW_SECONDARY)
                             .color(t.text_faint),
@@ -627,29 +662,111 @@ fn panel_body(s: &State, t: &Theme) -> El {
 }
 
 pub fn panel(s: &State, t: &Theme) -> El {
-    col()
-        .key("lyrics-panel")
-        .w(300.0)
-        .h_full()
-        .fill(t.bar)
-        .border(1.0, t.border)
+    let full = s.lyrics.full;
+    let title: El = if full {
+        let mut left = row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(12.0)
+            .center_y()
+            .child(text("Lyrics").font(ty::SECTION).color(t.text));
+        if let Some(tr) = s.playback.track() {
+            left = left.child(
+                text(format!("{} \u{00b7} {}", tr.title, tr.artist))
+                    .font(ty::BODY)
+                    .color(t.text_secondary)
+                    .single_line()
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            );
+        }
+        left
+    } else {
+        text("Lyrics").font(ty::SECTION).color(t.text).grow(1.0)
+    };
+    let header = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .px(if full { 24.0 } else { 16.0 })
+        .pt(if full { 16.0 } else { 14.0 })
+        .pb(12.0)
+        .child(title)
         .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .px(16.0)
-                .pt(14.0)
-                .pb(12.0)
-                .child(text("Lyrics").font(ty::SECTION).color(t.text).grow(1.0))
-                .child(
-                    widgets::icon_btn_state(&icons::X, "Hide lyrics", 32.0, t, false, false)
-                        .key("lyrics-close")
-                        .on_press(|s: &mut State| s.close_lyrics()),
-                ),
+            widgets::icon_btn_state(
+                if full {
+                    &icons::COLLAPSE
+                } else {
+                    &icons::EXPAND
+                },
+                if full {
+                    "Exit full-window lyrics"
+                } else {
+                    "Full-window lyrics"
+                },
+                32.0,
+                t,
+                full,
+                false,
+            )
+            .key("lyrics-full-toggle")
+            .on_press(|s: &mut State| s.toggle_lyrics_full()),
         )
+        .child(
+            widgets::icon_btn_state(&icons::X, "Hide lyrics", 32.0, t, false, false)
+                .key("lyrics-close")
+                .on_press(|s: &mut State| s.close_lyrics()),
+        );
+    let mut panel = col().key("lyrics-panel").h_full();
+    panel = if full {
+        panel.w_full().fill(t.bg)
+    } else {
+        panel
+            .w(s.settings
+                .lyrics_width
+                .clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH))
+            .fill(t.bar)
+            .border(1.0, t.border)
+    };
+    panel
+        .child(header)
         .child(el().w_full().h(1.0).fill(t.border))
-        .child(panel_body(s, t))
+        .child(panel_body(s, t, full))
+}
+
+/// Drag handle between the main area and the side lyrics panel.
+pub fn resize_handle(_s: &State, t: &Theme) -> El {
+    el().key("lyrics-resize")
+        .role("separator")
+        .label("Resize lyrics panel")
+        .w(6.0)
+        .h_full()
+        .cursor(rune::Cursor::ResizeEw)
+        .hover(t.hover)
+        .child(el().w(1.0).h_full().fill(t.border))
+        .on_drag(
+            |s: &mut State, drag: &mut rune::Drag, _tx| match drag.phase {
+                rune::Phase::Down => {
+                    drag.data = s.settings.lyrics_width;
+                }
+                rune::Phase::Move => {
+                    let w = (drag.data - drag.dx).clamp(PANEL_MIN_WIDTH, PANEL_MAX_WIDTH);
+                    if (w - s.settings.lyrics_width).abs() >= 0.5 {
+                        s.settings.lyrics_width = w;
+                        s.version += 1;
+                    }
+                }
+                rune::Phase::Up => {
+                    if drag.cancelled() {
+                        s.settings.lyrics_width = drag.data;
+                        s.version += 1;
+                    } else {
+                        store::save_settings(&s.settings);
+                    }
+                }
+            },
+        )
 }
 
 #[cfg(test)]

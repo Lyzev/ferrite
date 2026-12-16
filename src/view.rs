@@ -759,15 +759,22 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .footer(actions)
             .build(&k, layer);
     }
-    let mut body = row()
-        .key("body")
-        .grow(1.0)
-        .min_h(0.0)
-        .child(sidebar)
-        .child(main);
-    if s.lyrics.open {
-        body = body.child(crate::lyrics::panel(s, t));
-    }
+    let body = if s.lyrics.open && s.lyrics.full {
+        crate::lyrics::panel(s, t)
+    } else {
+        let mut body = row()
+            .key("body")
+            .grow(1.0)
+            .min_h(0.0)
+            .child(sidebar)
+            .child(main);
+        if s.lyrics.open {
+            body = body
+                .child(crate::lyrics::resize_handle(s, t))
+                .child(crate::lyrics::panel(s, t));
+        }
+        body
+    };
     col()
         .key("shell")
         .w_full()
