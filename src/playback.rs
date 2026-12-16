@@ -11,6 +11,13 @@ use crate::store;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Synthetic playback contexts for list-based surfaces (no Spotify context URI
+/// exists for these sections). Resolved against State at play time so the
+/// queue contains the section and continues past the clicked track.
+pub const CONTEXT_HOME_RECENT: &str = "ferrite:list:home-recent";
+pub const CONTEXT_HOME_TOP_TRACKS: &str = "ferrite:list:home-top-tracks";
+pub const CONTEXT_SEARCH_TRACKS: &str = "ferrite:list:search-tracks";
+
 #[derive(Clone, PartialEq, Default)]
 pub enum Target {
     #[default]
@@ -558,6 +565,47 @@ impl State {
         });
     }
 
+    fn list_context_uris(&self, context_uri: &str) -> Option<Vec<String>> {
+        let tracks = match context_uri {
+            CONTEXT_HOME_RECENT => &self.home_recent,
+            CONTEXT_HOME_TOP_TRACKS => &self.home_top_tracks,
+            CONTEXT_SEARCH_TRACKS => &self.search_results.tracks,
+            _ => return None,
+        };
+        Some(tracks.iter().map(|t| t.uri.clone()).collect())
+    }
+
+    /// Play a list-based section (Home/Search) from the clicked track: the whole
+    /// section becomes the queue so playback continues after the track ends.
+    fn play_list_context(&mut self, context_uri: &str, uris: Vec<String>, uri: &str) {
+        if !uris.iter().any(|u| u == uri) {
+            self.play_uris(vec![uri.to_string()]);
+            return;
+        }
+        if self.playback.pending_prev_context.is_none() {
+            self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
+            self.playback.pending_prev_target = Some(self.target.clone());
+        }
+        self.supersede_pending(true);
+        let prev_load_seq = self.playback.load_seq;
+        self.playback.load_seq += 1;
+        self.playback.pending_wanted_context = Some(Some(context_uri.to_string()));
+        self.playback.load_in_flight = true;
+        self.target = Target::Local;
+        self.playback.context_uri = Some(context_uri.to_string());
+        self.start_local_player();
+        if !self.local_ready() {
+            self.playback.load_seq = prev_load_seq;
+            return;
+        }
+        self.local_cmd(PlayerCmd::Load {
+            context: None,
+            tracks: Some(uris),
+            offset_uri: Some(uri.to_string()),
+            seq: self.playback.load_seq,
+        });
+    }
+
     pub fn play_track_in_context(&mut self, context_uri: &str, uri: &str) {
         let is_current = self.playback.track().map(|t| t.uri == uri).unwrap_or(false);
         let ctx_matches = context_uri.is_empty()
@@ -568,6 +616,8 @@ impl State {
                 .is_some_and(|c| same_context(c, context_uri));
         if is_current && ctx_matches {
             self.toggle_play();
+        } else if let Some(uris) = self.list_context_uris(context_uri) {
+            self.play_list_context(context_uri, uris, uri);
         } else if context_uri.is_empty() {
             self.play_uris(vec![uri.to_string()]);
         } else {
