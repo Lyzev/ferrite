@@ -674,16 +674,22 @@ fn active_line_body(
         }
         out
     };
-    // A newly active line rises into place; the old line switches to its idle
-    // text immediately (no overlapping exit), and active/inactive share font
-    // metrics so the list never reflows during the handoff.
-    let enter = Transition::offset(0.0, 6.0).springs(SpringPair::new(
-        Spring::new(0.26, 0.0),
-        Spring::new(0.18, 0.0),
-    ));
+    // A newly active line eases up into place with a soft partial fade; the
+    // old line switches to its idle text immediately (no overlapping exit),
+    // and active/inactive share font metrics so the list never reflows.
+    let enter = Transition {
+        insertion: rune::Effect {
+            opacity: 0.55,
+            offset: rune::Vec2::new(0.0, 8.0),
+            ..rune::Effect::IDENTITY
+        },
+        removal: rune::Effect::IDENTITY,
+        pop_layout: true,
+        springs: SpringPair::new(Spring::new(0.38, -0.08), Spring::NONE),
+    };
     el().key(format!("lyric-active-{line_index}"))
         .w_full()
-        .transition(Transition::asymmetric(enter, Transition::none()))
+        .transition(enter)
         .child(content)
 }
 
@@ -757,7 +763,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                         item = item.child(
                             el().key(format!("lyric-active-pill-{i}"))
                                 .matched("lyrics-active-pill")
-                                .matched_motion(Spring::new(0.28, 0.0))
+                                .matched_motion(Spring::new(0.38, -0.05))
                                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                                 .radius(6.0)
                                 .fill(t.accent.alpha(0.085))
