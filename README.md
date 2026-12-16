@@ -28,8 +28,8 @@ an MPRIS player — GNOME/KDE media widgets and `playerctl` control it).
 
 Desktop integration (Linux): copy `dev.ferrite.Ferrite.desktop` to
 `~/.local/share/applications/` and `assets/ferrite.svg` to
-`~/.local/share/icons/hicolor/scalable/apps/ferrite.svg`, with the binary on your `PATH` as
-`ferrite`.
+`~/.local/share/icons/hicolor/scalable/apps/dev.ferrite.Ferrite.svg`, with the binary on
+your `PATH` as `ferrite`. (The `rune bundle` AppImage/tarball does this for you.)
 
 Note: Spotify's Personal tier has small per-endpoint daily quotas (the library endpoints we
 use exhausted during one afternoon of testing; they reset on Spotify's timer, roughly daily).
