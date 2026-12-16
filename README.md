@@ -27,7 +27,8 @@ art are cached on disk and prefetched so browsing stays immediate.
   curve editor; loudness normalization (Auto/Track/Album) with pregain offset.
 - Queue popover, queue editing, playlist creation, playlist pinning (pinned items appear in
   the sidebar), like/unlike, and track context menus.
-- Synced lyrics panel (LRCLIB) with active-line highlighting and auto-scroll; cached locally.
+- Synced lyrics panel (LRCLIB) with active-line highlighting and auto-scroll, a drag-resizable
+  side panel, and a full-window lyrics mode (Esc exits); cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
 - A private local cache of library data and art to stay within Spotify's personal-tier API
   quotas. No telemetry, analytics, or third-party services.

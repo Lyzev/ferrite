@@ -527,7 +527,6 @@ impl State {
 
     pub fn play(&mut self) {
         if self.nothing_to_play() {
-            self.status = Some("Nothing to play — choose a track first".to_string());
             return;
         }
         // Locally, a redundant Play (already playing, or already pending-play)
@@ -637,7 +636,6 @@ impl State {
 
     pub fn toggle_play(&mut self) {
         if self.nothing_to_play() {
-            self.status = Some("Nothing to play — choose a track first".to_string());
             return;
         }
         let want = self

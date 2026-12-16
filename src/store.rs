@@ -50,6 +50,8 @@ pub struct Settings {
     /// does not expose the official client's pin state.)
     #[serde(default)]
     pub pinned_playlists: Vec<String>,
+    #[serde(default = "default_lyrics_width")]
+    pub lyrics_width: f32,
 }
 
 fn default_device_name() -> String {
@@ -72,6 +74,10 @@ fn default_normalisation_type() -> String {
     "auto".to_string()
 }
 
+fn default_lyrics_width() -> f32 {
+    300.0
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -90,6 +96,7 @@ impl Default for Settings {
             profile_name: None,
             profile_id: None,
             pinned_playlists: Vec::new(),
+            lyrics_width: default_lyrics_width(),
         }
     }
 }
@@ -169,6 +176,11 @@ pub fn load_settings() -> Settings {
     if settings.device_name.trim().is_empty() {
         settings.device_name = default_device_name();
     }
+    settings.lyrics_width = if settings.lyrics_width.is_finite() {
+        settings.lyrics_width.clamp(240.0, 640.0)
+    } else {
+        default_lyrics_width()
+    };
     settings.eq = settings.eq.sanitized();
     settings.custom_presets = settings
         .custom_presets

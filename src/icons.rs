@@ -127,6 +127,14 @@ pub const X: Icon = line(
     "x",
     r#"<path d="M18 6 6 18M6 6l12 12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 );
+pub const EXPAND: Icon = line(
+    "expand",
+    r#"<path d="M9 3H3v6M15 3h6v6M9 21H3v-6M15 21h6v-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+pub const COLLAPSE: Icon = line(
+    "collapse",
+    r#"<path d="M3 9h6V3M21 9h-6V3M3 15h6v6M21 15h-6v6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
 pub const LYRICS: Icon = line(
     "lyrics",
     r#"<path d="M4 5h16v11H9l-5 4V5Z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M8 9h8M8 12h5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
