@@ -85,5 +85,6 @@ fn main() {
                 }
             })
         })
+        .on_quit(state::on_quit)
         .run();
 }

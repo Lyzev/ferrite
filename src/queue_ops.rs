@@ -57,6 +57,7 @@ impl State {
                 self.playback.load_seq = prev_load_seq;
                 return;
             }
+            self.playback.restore_controls = None;
             self.playback.session_origin = Some(crate::playback::SessionOrigin {
                 ui_context: None,
                 tracks: Some(uris.clone()),

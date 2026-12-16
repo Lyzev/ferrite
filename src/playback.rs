@@ -114,6 +114,9 @@ pub struct PlaybackState {
     /// Scrub preview position while dragging the seek slider (wins over the
     /// polled/interpolated position so drags don't snap back mid-drag).
     pub seek_preview: Option<u64>,
+    /// Shuffle/repeat loaded from a saved session, applied to the snapshot
+    /// built when the paused restore lands, then consumed.
+    pub(crate) restore_controls: Option<(bool, RepeatMode)>,
 }
 
 /// Context identity with collection-URI canonicalization: Spotify spells Liked
@@ -293,6 +296,7 @@ impl State {
         self.pending_restore = None;
         self.playback.session_origin = None;
         self.playback.session_saved_at = None;
+        self.playback.restore_controls = None;
         store::delete_json_cache("playback-session");
     }
 
@@ -352,6 +356,14 @@ impl State {
             tracks: saved.tracks.clone(),
         });
         self.playback.session_saved_at = Some(Instant::now());
+        let saved_repeat = if saved.repeat_track {
+            RepeatMode::Track
+        } else if saved.repeat_context {
+            RepeatMode::Context
+        } else {
+            RepeatMode::Off
+        };
+        self.playback.restore_controls = Some((saved.shuffle, saved_repeat));
         let load_context = if saved.tracks.is_some() {
             None
         } else {
@@ -641,6 +653,7 @@ impl State {
                 uris.retain(|u| u != offset);
                 uris.insert(0, offset.clone());
             }
+            self.playback.restore_controls = None;
             self.playback.session_origin = Some(SessionOrigin {
                 ui_context: Some(context_uri.clone()),
                 tracks: Some(uris.clone()),
@@ -653,6 +666,7 @@ impl State {
             });
             return;
         }
+        self.playback.restore_controls = None;
         self.playback.session_origin = Some(SessionOrigin {
             ui_context: Some(context_uri.clone()),
             tracks: None,
@@ -699,6 +713,7 @@ impl State {
             self.playback.load_seq = prev_load_seq;
             return;
         }
+        self.playback.restore_controls = None;
         self.playback.session_origin = Some(SessionOrigin {
             ui_context: None,
             tracks: Some(uris.clone()),
@@ -924,6 +939,7 @@ impl State {
             self.playback.load_seq = prev_load_seq;
             return;
         }
+        self.playback.restore_controls = None;
         self.playback.session_origin = Some(SessionOrigin {
             ui_context: Some(context_uri.to_string()),
             tracks: Some(uris.clone()),
@@ -1044,6 +1060,7 @@ impl State {
         }
         if self.is_local_target() {
             self.local_cmd(PlayerCmd::Shuffle(on));
+            self.persist_local_session(true);
         } else {
             let device = self.remote_device().map(str::to_string);
             self.remote_cmd("ferrite-shuffle", false, move |api| {
@@ -1073,6 +1090,7 @@ impl State {
         }
         if self.is_local_target() {
             self.local_cmd(PlayerCmd::Repeat(mode));
+            self.persist_local_session(true);
         } else {
             let device = self.remote_device().map(str::to_string);
             self.remote_cmd("ferrite-repeat", false, move |api| {

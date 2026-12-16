@@ -41,6 +41,7 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                let restore_controls = self.playback.restore_controls.take();
                 let wanted_opt = self.playback.pending_wanted_context.clone();
                 let wanted_context = wanted_opt.clone().flatten();
                 if self.playback.timed_out_desired == Some(true) {
@@ -109,6 +110,12 @@ impl State {
                     if wanted_opt.is_some() {
                         snap.context_uri = wanted_context.clone();
                     }
+                }
+                if let Some((shuffle, repeat)) = restore_controls
+                    && let Some(snap) = &mut self.playback.snapshot
+                {
+                    snap.shuffle = shuffle;
+                    snap.repeat = repeat;
                 }
             }
             PlayerEvt::Paused(position_ms, track_uri, seq) => {
@@ -237,6 +244,7 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                self.playback.restore_controls = None;
                 self.settle_load(true);
                 if let Some(snap) = &mut self.playback.snapshot {
                     snap.context_uri = self.playback.context_uri.clone();
@@ -254,6 +262,7 @@ impl State {
                 // The local player thread has exited; clear its handle so the
                 // next play attempt rebuilds it. Don't disturb remote playback.
                 self.player_tx = None;
+                self.playback.restore_controls = None;
                 self.playback.player_built = false;
                 if self.is_local_target() {
                     self.playback.play_pending = None;
