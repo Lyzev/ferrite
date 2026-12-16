@@ -1,9 +1,5 @@
 <p align="center">
-  <img src="assets/ferrite.svg" width="128" height="128" alt="Ferrite icon">
-</p>
-
-<p align="center">
-  <img src="assets/benchmarks.svg" width="860" alt="Ferrite benchmarks: 1395x realtime EQ throughput, 0.15s cold start, 0.36ms p95 frame CPU, 51.2MB release binary (Ryzen 7 3700X, Dec 2026)">
+  <img src="assets/benchmarks.svg" width="900" alt="Ferrite — a native Spotify client in Rust for Linux and Windows: 1395× EQ throughput, 0.15 s cold start, 0.36 ms frame CPU p95, 51.2 MB release binary">
 </p>
 
 # Ferrite
@@ -17,6 +13,10 @@ Ferrite is its own Spotify Connect device: local playback runs in-process via li
 a 10-band graphic EQ (presets + custom curve editor + saved presets), loudness normalization,
 gapless playback, and MPRIS media controls on Linux. Library lists, detail pages, and album
 art are cached on disk and prefetched so browsing stays immediate.
+
+<p align="center">
+  <img src="assets/screenshot.png" width="900" alt="Ferrite main window: Home page with recently played tracks, album art, top artists, and the now-playing transport bar">
+</p>
 
 ## Features
 
@@ -155,7 +155,7 @@ do not compile them):
 ```sh
 cargo run -- --snap out.png --scene library
 # scenes: logged-out | library | playing | paused | pending | search | devices |
-#         account-menu | home | context-menu | queue-popover | settings |
+#         account-menu | home | showcase | context-menu | queue-popover | settings |
 #         create-playlist | eq | detail | detail-artist
 ```
 

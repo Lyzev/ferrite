@@ -1,10 +1,17 @@
 //! Headless development scenes for `--snap` / `--scene` (debug builds only).
 
 use crate::model::{
-    AlbumSummary, ArtistSummary, Device, PlayerSnapshot, PlaylistSummary, RepeatMode, TrackCount,
-    TrackRow,
+    AlbumSummary, ArtistSummary, Device, Img, PlayerSnapshot, PlaylistSummary, RepeatMode,
+    TrackCount, TrackRow,
 };
 use crate::state::{Detail, Page, Pop, State, TrackMenu};
+
+fn fixture_images(name: &str) -> Vec<Img> {
+    vec![Img {
+        url: format!("https://cdn.ferrite.invalid/art/{name}.jpg"),
+        width: 640,
+    }]
+}
 
 fn sign_in_fixture(s: &mut State) {
     s.display_name = Some("Fixture Listener".to_string());
@@ -13,6 +20,13 @@ fn sign_in_fixture(s: &mut State) {
 }
 
 fn fixture_track(id: &str, title: &str, artist: &str, album: &str, duration_ms: u64) -> TrackRow {
+    let art = match album {
+        "Night Drive" => "night-drive",
+        "Origami" => "origami",
+        "North" => "north",
+        "Signals" => "signals",
+        _ => "focus",
+    };
     TrackRow {
         id: id.to_string(),
         uri: format!("spotify:track:{id}"),
@@ -22,7 +36,7 @@ fn fixture_track(id: &str, title: &str, artist: &str, album: &str, duration_ms: 
         album_id: format!("album-{id}"),
         artist_id: String::new(),
         duration_ms,
-        images: Vec::new(),
+        images: fixture_images(art),
         played_at_label: String::new(),
     }
 }
@@ -57,7 +71,7 @@ fn seed_library_fixture(s: &mut State) {
         owner: crate::model::RawUser {
             display_name: "Fixture Listener".to_string(),
         },
-        images: Vec::new(),
+        images: fixture_images("focus"),
         tracks: TrackCount { total: 42 },
         items: TrackCount { total: 42 },
     }];
@@ -159,12 +173,12 @@ pub fn scenes() -> &'static [Scene] {
                 ArtistSummary {
                     id: "artist-1".to_string(),
                     name: "First Artist".to_string(),
-                    images: Vec::new(),
+                    images: fixture_images("artist1"),
                 },
                 ArtistSummary {
                     id: "artist-2".to_string(),
                     name: "Second Artist".to_string(),
-                    images: Vec::new(),
+                    images: fixture_images("artist2"),
                 },
             ];
             s.home_recent[0].played_at_label = "26m ago".to_string();
@@ -190,6 +204,57 @@ pub fn scenes() -> &'static [Scene] {
             s.page = Page::Liked;
             s.queue_tracks = s.liked.iter().skip(1).take(3).cloned().collect();
             s.popover = Some(Pop::Queue);
+        }),
+        ("showcase", |s: &mut State| {
+            sign_in_fixture(s);
+            seed_library_fixture(s);
+            s.home_recent = s.liked.clone();
+            for (row, label) in
+                s.home_recent
+                    .iter_mut()
+                    .zip(["26m ago", "2h ago", "yesterday", "2d ago", "3d ago"])
+            {
+                row.played_at_label = label.to_string();
+            }
+            s.home_top_tracks = s.liked.iter().rev().cloned().collect();
+            s.home_top_artists = vec![
+                ArtistSummary {
+                    id: "artist-1".to_string(),
+                    name: "First Artist".to_string(),
+                    images: fixture_images("artist1"),
+                },
+                ArtistSummary {
+                    id: "artist-2".to_string(),
+                    name: "Second Artist".to_string(),
+                    images: fixture_images("artist2"),
+                },
+            ];
+            s.page = Page::Home;
+            let track = fixture_track(
+                "t1",
+                "Midnight Run",
+                "The Example Band",
+                "Night Drive",
+                227_000,
+            );
+            snapshot(s, track, true, false, RepeatMode::Off, 65);
+            let mut urls: Vec<String> = s
+                .liked
+                .iter()
+                .filter_map(|t| t.art(64))
+                .chain(
+                    s.home_top_artists
+                        .iter()
+                        .filter_map(|a| crate::model::pick_image(&a.images, 96)),
+                )
+                .collect();
+            urls.sort();
+            urls.dedup();
+            if let Some(handle) = s.handle() {
+                for url in urls {
+                    s.art.request(&url, 160.0, &handle);
+                }
+            }
         }),
         ("settings", |s: &mut State| {
             sign_in_fixture(s);
@@ -244,7 +309,7 @@ pub fn scenes() -> &'static [Scene] {
                 name: "Focus Beats".to_string(),
                 description: "Sample playlist for headless layout checks.".to_string(),
                 owner: "Fixture Listener".to_string(),
-                images: Vec::new(),
+                images: fixture_images("focus"),
                 total: 42,
                 tracks: s.liked.clone(),
             });
@@ -258,13 +323,13 @@ pub fn scenes() -> &'static [Scene] {
                 artist: ArtistSummary {
                     id: "artist-1".to_string(),
                     name: "First Artist".to_string(),
-                    images: Vec::new(),
+                    images: fixture_images("artist1"),
                 },
                 albums: vec![AlbumSummary {
                     id: "alb-1".to_string(),
                     name: "Fixture Album".to_string(),
                     uri: "spotify:album:alb-1".to_string(),
-                    images: Vec::new(),
+                    images: fixture_images("north"),
                     artists: Vec::new(),
                     release_date: "2020-07-24".to_string(),
                     total_tracks: 16,

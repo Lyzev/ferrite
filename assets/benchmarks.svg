@@ -1,40 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 675" width="1200" height="675">
-<rect x="1" y="1" width="1198" height="673" rx="24" fill="#161311" stroke="#2E2A26" stroke-width="2"/>
-<circle cx="80" cy="72" r="20" fill="none" stroke="#2ECC7A" stroke-width="11"/>
-<path d="M40 72 Q56 56 72 72 T104 72" fill="none" stroke="#F4F1EA" stroke-width="7" stroke-linecap="round"/>
-<text x="136" y="70" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="42" font-weight="700" fill="#F4F1EA">Ferrite</text>
-<text x="138" y="100" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="19" fill="#A8A29A">0.1.0 — measured on this machine</text>
-<rect x="48" y="128" width="1104" height="2" fill="#2ECC7A"/>
-<rect x="48" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
-<text x="72" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">EQ THROUGHPUT</text>
-<text x="72" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">1395×</text>
-<text x="72" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">120 s of stereo audio</text>
-<text x="72" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">processed in 86 ms</text>
-<rect x="72" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="72" y="400" width="210" height="8" rx="4" fill="#2ECC7A"/>
-<rect x="330" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
-<text x="354" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">COLD START</text>
-<text x="354" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">0.15 s</text>
-<text x="354" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">spawn → first frame</text>
-<text x="354" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">rendered (headless)</text>
-<rect x="354" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="354" y="400" width="32" height="8" rx="4" fill="#2ECC7A"/>
-<rect x="612" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
-<text x="636" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">FRAME CPU (P95)</text>
-<text x="636" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">0.36 ms</text>
-<text x="636" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">during navigation</text>
-<text x="636" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">16.7 ms budget @ 60 fps</text>
-<rect x="636" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="636" y="400" width="6" height="8" rx="4" fill="#2ECC7A"/>
-<rect x="894" y="160" width="258" height="300" rx="16" fill="#1E1A17" stroke="#2E2A26"/>
-<text x="918" y="202" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="600" letter-spacing="2" fill="#8A857E">RELEASE BINARY</text>
-<text x="918" y="278" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="50" font-weight="750" fill="#F4F1EA">51.2 MB</text>
-<text x="918" y="316" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">was 78.9 MB (−35%)</text>
-<text x="918" y="344" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="17" fill="#A8A29A">fat LTO + panic-abort</text>
-<rect x="918" y="400" width="210" height="8" rx="4" fill="#2E2A26"/>
-<rect x="918" y="400" width="134" height="8" rx="4" fill="#2ECC7A"/>
-<rect x="48" y="484" width="1104" height="1" fill="#2E2A26"/>
-<text x="48" y="516" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" fill="#A8A29A">AMD Ryzen 7 3700X · 62 GB RAM · Fedora Silverblue · Dec 2026 · release build</text>
-<text x="48" y="546" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="16" fill="#8A857E">EQ: Rock preset, 44.1 kHz stereo, 20 biquads · Frame CPU: scripted navigation, 151 frames · Peak RSS (first frame): 81 MB</text>
-<path d="M48 612 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0 q24 14 48 0 q24 -14 48 0" fill="none" stroke="#2ECC7A" stroke-width="3" stroke-linecap="round" opacity="0.35"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" width="1200" height="400">
+  <rect x="1" y="1" width="1198" height="398" rx="24" fill="#101214" stroke="#26292E" stroke-width="2"/>
+  <circle cx="1088" cy="78" r="104" fill="none" stroke="#2ECC7A" stroke-width="14" opacity="0.06"/>
+  <path d="M990 78 C1008 46 1026 46 1044 78 C1062 110 1080 110 1098 78 C1116 46 1134 46 1152 78 C1170 110 1188 110 1206 78" fill="none" stroke="#F4F1EA" stroke-width="8" stroke-linecap="round" opacity="0.06"/>
+  <g font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+    <g transform="translate(64 48) scale(0.1484375)">
+      <rect width="512" height="512" rx="112" fill="#171412"/>
+      <circle cx="256" cy="256" r="110" fill="none" stroke="#2ECC7A" stroke-width="72"/>
+      <path d="M64 256 C96 184 128 184 160 256 C192 328 224 328 256 256 C288 184 320 184 352 256 C384 328 416 328 448 256" fill="none" stroke="#F4F1EA" stroke-width="40" stroke-linecap="round"/>
+    </g>
+    <text x="174" y="102" font-size="56" font-weight="750" fill="#F4F1EA">Ferrite</text>
+    <text x="176" y="136" font-size="19" fill="#A9B0B6">A native Spotify client in Rust · Linux &amp; Windows</text>
+    <rect x="1004" y="58" width="132" height="34" rx="17" fill="#17251E" stroke="#2ECC7A" stroke-width="1.5"/>
+    <text x="1070" y="81" font-size="15" font-weight="600" letter-spacing="0.5" fill="#2ECC7A" text-anchor="middle">v0.1.0 · MIT</text>
+
+    <rect x="64" y="172" width="1072" height="1.5" fill="#26292E"/>
+
+    <text x="64" y="208" font-size="14" font-weight="600" letter-spacing="2" fill="#8A929A">EQ THROUGHPUT</text>
+    <text x="64" y="266" font-size="42" font-weight="750" fill="#F4F1EA">1395×</text>
+    <text x="64" y="294" font-size="15.5" fill="#A9B0B6">120 s stereo in 86 ms</text>
+    <rect x="64" y="316" width="36" height="4" rx="2" fill="#2ECC7A"/>
+
+    <rect x="316" y="194" width="1.5" height="126" fill="#26292E"/>
+    <text x="340" y="208" font-size="14" font-weight="600" letter-spacing="2" fill="#8A929A">COLD START</text>
+    <text x="340" y="266" font-size="42" font-weight="750" fill="#F4F1EA">0.15 s</text>
+    <text x="340" y="294" font-size="15.5" fill="#A9B0B6">spawn → first frame</text>
+    <rect x="340" y="316" width="36" height="4" rx="2" fill="#2ECC7A"/>
+
+    <rect x="584" y="194" width="1.5" height="126" fill="#26292E"/>
+    <text x="608" y="208" font-size="14" font-weight="600" letter-spacing="2" fill="#8A929A">FRAME CPU (P95)</text>
+    <text x="608" y="266" font-size="42" font-weight="750" fill="#F4F1EA">0.36 ms</text>
+    <text x="608" y="294" font-size="15.5" fill="#A9B0B6">16.7 ms budget @ 60 fps</text>
+    <rect x="608" y="316" width="36" height="4" rx="2" fill="#2ECC7A"/>
+
+    <rect x="852" y="194" width="1.5" height="126" fill="#26292E"/>
+    <text x="876" y="208" font-size="14" font-weight="600" letter-spacing="2" fill="#8A929A">RELEASE BINARY</text>
+    <text x="876" y="266" font-size="42" font-weight="750" fill="#F4F1EA">51.2 MB</text>
+    <text x="876" y="294" font-size="15.5" fill="#A9B0B6">was 78.9 MB · fat LTO</text>
+    <rect x="876" y="316" width="36" height="4" rx="2" fill="#2ECC7A"/>
+
+    <rect x="64" y="344" width="1072" height="1.5" fill="#26292E"/>
+    <text x="64" y="372" font-size="14" fill="#8A929A">AMD Ryzen 7 3700X · Fedora Silverblue · Dec 2026 · release build</text>
+    <text x="1136" y="372" font-size="14" fill="#8A929A" text-anchor="end">github.com/Lyzev/ferrite</text>
+  </g>
 </svg>
