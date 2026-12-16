@@ -366,6 +366,127 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 crate::store::save_settings(&s.settings.clone());
             },
         ))
+        .child(switch_row(
+            "Always center active lyric",
+            s.settings.lyrics_center_active,
+            |s: &mut State| {
+                s.settings.lyrics_center_active = !s.settings.lyrics_center_active;
+                if s.settings.lyrics_center_active {
+                    s.lyrics.scroll_locked = false;
+                    s.lyrics.recenter_requested = true;
+                }
+                crate::store::save_settings(&s.settings.clone());
+                s.version += 1;
+            },
+        ))
+        .child(switch_row(
+            "Smooth song transitions",
+            s.settings.lyrics_track_transition,
+            |s: &mut State| {
+                s.settings.lyrics_track_transition = !s.settings.lyrics_track_transition;
+                crate::store::save_settings(&s.settings.clone());
+                s.version += 1;
+            },
+        ))
+        .child({
+            let selected_style = s.settings.lyrics_track_transition_style.as_str();
+            let style_btn = |kind: &'static str, label: &'static str| {
+                let selected = selected_style == kind;
+                el().key(format!("lyrics-transition-style-{kind}"))
+                    .role("radio")
+                    .label(label)
+                    .checked(selected)
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
+                    .h(32.0)
+                    .px(12.0)
+                    .radius(8.0)
+                    .fill(if selected { t.accent } else { t.bg })
+                    .border(1.0, if selected { t.accent } else { t.border })
+                    .center()
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(if selected { t.accent } else { t.hover })
+                    .child(text(label).font(ty::ROW_TITLE).color(if selected {
+                        t.accent_ink
+                    } else {
+                        t.text
+                    }))
+                    .on_press(move |s: &mut State| {
+                        if s.settings.lyrics_track_transition_style == kind {
+                            return;
+                        }
+                        s.settings.lyrics_track_transition_style = kind.to_string();
+                        crate::store::save_settings(&s.settings.clone());
+                        s.version += 1;
+                    })
+            };
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text("Full-window transition style")
+                        .font(ty::BODY)
+                        .color(t.text)
+                        .grow(1.0),
+                )
+                .child(
+                    row()
+                        .role("radiogroup")
+                        .focus_group()
+                        .gap(8.0)
+                        .child(style_btn("fade", "Fade"))
+                        .child(style_btn("slide", "Slide"))
+                        .child(style_btn("blur", "Blur")),
+                )
+        })
+        .child({
+            let ms = s
+                .settings
+                .lyrics_track_transition_ms
+                .clamp(150, 1500);
+            row()
+                .w_full()
+                .center_y()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text("Transition speed").font(ty::BODY).color(t.text))
+                        .child(
+                            text("Duration of full-window song changes")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    rune_kit::Slider::new("lyrics-transition-speed", ms as f32)
+                        .range(150.0..=1500.0)
+                        .step(50.0)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .label("Transition speed")
+                        .hide_label()
+                        .value_text(format!("{:.2}s", ms as f32 / 1000.0))
+                        .width(160.0)
+                        .disabled(!s.settings.lyrics_track_transition)
+                        .on_change(|s: &mut State, v, done| {
+                            s.settings.lyrics_track_transition_ms =
+                                v.round().clamp(150.0, 1500.0) as u32;
+                            if done {
+                                crate::store::save_settings(&s.settings.clone());
+                                s.version += 1;
+                            }
+                        })
+                        .build(&k),
+                )
+                .child(
+                    text(format!("{:.2}s", ms as f32 / 1000.0))
+                        .font(ty::ROW_TITLE)
+                        .color(t.text_secondary)
+                        .w(48.0),
+                )
+        })
         .child(
             row()
                 .w_full()
@@ -404,7 +525,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 ),
         )
         .child(
-            text("Visuals for the lyrics panel. Animated characters fill in with the active synced line's timing while music is playing and respect Reduce Motion.")
+            text("Visuals for the lyrics panel. Animated characters fill in with the active synced line's timing while music is playing and respect Reduce Motion. Full-window transitions also respect Reduce Motion.")
                 .font(ty::ROW_SECONDARY)
                 .color(t.text_faint)
                 .wrap(),

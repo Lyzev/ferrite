@@ -60,6 +60,19 @@ pub struct Settings {
     pub lyrics_glow_active: bool,
     #[serde(default = "default_true")]
     pub lyrics_animate_active: bool,
+    /// Always keep the active synced lyric line vertically centered instead
+    /// of only scrolling when it leaves the viewport.
+    #[serde(default)]
+    pub lyrics_center_active: bool,
+    /// Smoothly animate the full-window lyrics stage when the song changes.
+    #[serde(default = "default_true")]
+    pub lyrics_track_transition: bool,
+    /// Full-window song transition style: "fade", "slide", or "blur".
+    #[serde(default = "default_lyrics_transition_style")]
+    pub lyrics_track_transition_style: String,
+    /// Full-window song transition duration in milliseconds.
+    #[serde(default = "default_lyrics_transition_ms")]
+    pub lyrics_track_transition_ms: u32,
     /// Last top-level browsing page, restored on the next launch.
     #[serde(default = "default_last_page")]
     pub last_page: String,
@@ -99,6 +112,14 @@ fn default_last_page() -> String {
     "home".to_string()
 }
 
+fn default_lyrics_transition_style() -> String {
+    "fade".to_string()
+}
+
+fn default_lyrics_transition_ms() -> u32 {
+    450
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -122,6 +143,10 @@ impl Default for Settings {
             lyrics_show_cover: true,
             lyrics_glow_active: true,
             lyrics_animate_active: true,
+            lyrics_center_active: false,
+            lyrics_track_transition: true,
+            lyrics_track_transition_style: default_lyrics_transition_style(),
+            lyrics_track_transition_ms: default_lyrics_transition_ms(),
             last_page: default_last_page(),
             lyrics_offset_ms: 0,
             lyrics_track_offsets: std::collections::HashMap::new(),
@@ -209,6 +234,13 @@ pub fn load_settings() -> Settings {
     } else {
         default_lyrics_width()
     };
+    if !matches!(
+        settings.lyrics_track_transition_style.as_str(),
+        "fade" | "slide" | "blur"
+    ) {
+        settings.lyrics_track_transition_style = default_lyrics_transition_style();
+    }
+    settings.lyrics_track_transition_ms = settings.lyrics_track_transition_ms.clamp(150, 1500);
     settings.lyrics_offset_ms = settings.lyrics_offset_ms.clamp(-10_000, 10_000);
     settings.lyrics_track_offsets = settings
         .lyrics_track_offsets
