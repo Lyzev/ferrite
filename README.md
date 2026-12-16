@@ -27,11 +27,14 @@ art are cached on disk and prefetched so browsing stays immediate.
   curve editor; loudness normalization (Auto/Track/Album) with pregain offset.
 - Queue popover, queue editing, playlist creation, playlist pinning (pinned items appear in
   the sidebar), like/unlike, and track context menus.
-- Synced lyrics panel (LRCLIB) with active-line highlighting and auto-scroll, a drag-resizable
-  side panel, and a full-window lyrics mode (Esc exits); cached locally.
+- Synced lyrics panel with clickable lines that seek to that timestamp, active-line
+  highlighting and auto-scroll, a drag-resizable side panel, and a full-window lyrics mode
+  (Esc exits). Lyrics come from LRCLIB, with NetEase Cloud Music and Lyrics.ovh fallbacks;
+  cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux.
 - A private local cache of library data and art to stay within Spotify's personal-tier API
-  quotas. No telemetry, analytics, or third-party services.
+  quotas. No telemetry, analytics, or tracking; lyrics lookups go only to the sources listed
+  below.
 
 ## Requirements
 
@@ -126,9 +129,11 @@ player so GNOME/KDE media widgets and `playerctl` can control it.
 - `<config_dir>` is `~/.config` and `<cache_dir>` is `~/.cache` on Linux; `%APPDATA%` and
   `%LOCALAPPDATA%` on Windows.
 
-When the lyrics panel is opened, Ferrite queries the free open lyrics database
-[lrclib.net](https://lrclib.net) using the track title, artist, album, and duration (no account
-token or personal data is sent) and caches the result locally for 30 days.
+When the lyrics panel is opened, Ferrite looks up the current track by title, artist, album, and
+duration (no account token or personal data is sent): first the free open
+[lrclib.net](https://lrclib.net) database, then NetEase Cloud Music when no synced match is
+found, and finally Lyrics.ovh for plain lyrics. Results are cached locally for 30 days, and the
+panel footer shows which source supplied them.
 
 Spotify's personal tier has small per-endpoint daily quotas. Ferrite caches lists, details, and
 art to reduce requests; known data stays visible while a refresh is in progress, and a
