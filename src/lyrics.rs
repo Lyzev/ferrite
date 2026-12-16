@@ -6,24 +6,25 @@ use crate::model::TrackRow;
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::{icons, store, widgets};
-use rune::tok::TextStyle;
-use rune::{Beat, Easing, El, ScrollSpec, Sequence, col, el, icon, row, text};
+use rune::{El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
+use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
-/// Per-character wave for the active synced line: each character is delayed by
-/// a fraction of the period so a gentle rise travels along the lyric.
-const SING_WAVE: &[Beat] = &[
-    Beat::new(0.0).translate(0.0, 0.0),
-    Beat::new(0.20)
-        .translate(0.0, -2.6)
-        .easing(Easing::EASE_OUT),
-    Beat::new(0.46)
-        .translate(0.0, 0.0)
-        .easing(Easing::EASE_IN_OUT),
-    Beat::new(1.20).translate(0.0, 0.0),
-];
-const SING_WAVE_PERIOD: f64 = 1.20;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum KaraokeMode {
+    Chars,
+    Words,
+}
+
+/// Live per-letter colours for the active synced line. The view builds the
+/// bindings; the poll hook advances them from the interpolated line timing.
+pub struct KaraokeAnim {
+    pub line: usize,
+    pub unsung: rune::Color,
+    pub sung: rune::Color,
+    pub colors: Vec<rune::Live<rune::Color>>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum LyricsStatus {
@@ -50,6 +51,7 @@ pub struct LyricsState {
     pub instrumental: bool,
     pub source: String,
     pub active: Option<usize>,
+    pub karaoke: RefCell<Option<KaraokeAnim>>,
     pub(crate) cooldown_until: Option<Instant>,
 }
 
@@ -193,6 +195,27 @@ impl State {
         };
     }
 
+    fn update_karaoke(&self) {
+        let Some(active) = self.lyrics.active else {
+            return;
+        };
+        if self.lyrics.lines.get(active).is_none() {
+            return;
+        }
+        let karaoke = self.lyrics.karaoke.borrow();
+        let Some(k) = karaoke.as_ref() else {
+            return;
+        };
+        if k.line != active || k.colors.is_empty() {
+            return;
+        }
+        let progress = karaoke_progress(self, active);
+        let total = k.colors.len();
+        for (i, color) in k.colors.iter().enumerate() {
+            color.set(karaoke_unit_color(k.unsung, k.sung, progress, i, total));
+        }
+    }
+
     /// Poll hook: lazily loads lyrics for the current track (while the panel is
     /// open), tracks the active synced line, and schedules sub-second updates.
     pub(crate) fn poll_lyrics(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
@@ -254,8 +277,16 @@ impl State {
                 }
                 changed = true;
             }
+            if self.settings.lyrics_animate_active {
+                self.update_karaoke();
+            }
             if self.playback.is_playing() {
-                tx.wake_at(clock + 0.2);
+                let interval = if self.settings.lyrics_animate_active {
+                    1.0 / 30.0
+                } else {
+                    0.2
+                };
+                tx.wake_at(clock + interval);
             }
         }
         changed
@@ -400,11 +431,71 @@ fn full_cover(pixels: Option<&rune::Pixels>, t: &Theme) -> El {
         .child(cover_art(pixels, 220.0, 16.0, t))
 }
 
-/// Rune draws each character as its own shaped text node when animating, which
-/// would break joining scripts and combining marks. Restrict the per-character
-/// wave to scripts that shape independently and fall back to a whole-line wave
-/// for everything else.
-fn wave_chars_safe(text: &str) -> bool {
+/// Interpolated `[start, end]` millisecond window for a synced line: from its
+/// timestamp to the next distinct timestamp, or a character-based estimate for
+/// the final line.
+fn line_span(s: &State, index: usize) -> (u64, u64) {
+    let lines = &s.lyrics.lines;
+    let Some(line) = lines.get(index) else {
+        return (0, 1);
+    };
+    let start = u64::from(line.t_ms);
+    let next = lines[index + 1..]
+        .iter()
+        .map(|l| u64::from(l.t_ms))
+        .find(|&t| t > start);
+    let end = match next {
+        Some(t) => t,
+        None => {
+            let chars = line.text.chars().count() as u64;
+            let est = start + (chars * 200).clamp(1600, 8000);
+            let duration = s
+                .playback
+                .snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.duration_ms)
+                .unwrap_or(0);
+            if duration > start + 800 {
+                est.min(duration)
+            } else {
+                est
+            }
+        }
+    };
+    (start, end.max(start + 1))
+}
+
+fn karaoke_progress(s: &State, index: usize) -> f32 {
+    let (start, end) = line_span(s, index);
+    let pos = s.playback.current_position_ms();
+    ((pos.saturating_sub(start)) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+}
+
+fn karaoke_unit_color(
+    unsung: rune::Color,
+    sung: rune::Color,
+    progress: f32,
+    index: usize,
+    total: usize,
+) -> rune::Color {
+    if total == 0 {
+        return unsung;
+    }
+    let slot = progress * total as f32 - index as f32;
+    if slot <= 0.0 {
+        unsung
+    } else if slot >= 1.0 {
+        sung
+    } else {
+        unsung.mix(sung, slot)
+    }
+}
+
+/// Rune draws each character as its own shaped text node for per-letter
+/// karaoke fill, which would break joining scripts and combining marks.
+/// Restrict letter-level timing to scripts that shape independently; other
+/// lines fall back to one live-coloured unit per word so shaping stays intact.
+fn karaoke_chars_safe(text: &str) -> bool {
     if text.chars().count() > 140 || text.split_whitespace().any(|w| w.chars().count() > 24) {
         return false;
     }
@@ -421,14 +512,28 @@ fn wave_chars_safe(text: &str) -> bool {
     })
 }
 
+fn karaoke_mode(line: &str) -> KaraokeMode {
+    if karaoke_chars_safe(line) {
+        KaraokeMode::Chars
+    } else {
+        KaraokeMode::Words
+    }
+}
+
 fn active_line_body(
+    s: &State,
+    line_index: usize,
     line: &str,
-    font: TextStyle,
     t: &Theme,
     glow: bool,
     animate: bool,
     full: bool,
 ) -> El {
+    let font = if full {
+        ty::LYRIC_FULL_ACTIVE
+    } else {
+        ty::LYRIC_ACTIVE
+    };
     let stylize = |el: El| -> El {
         if !glow {
             return el;
@@ -447,6 +552,7 @@ fn active_line_body(
         )
     };
     if !animate {
+        *s.lyrics.karaoke.borrow_mut() = None;
         return stylize(
             text(line.to_string())
                 .w_full()
@@ -455,38 +561,63 @@ fn active_line_body(
                 .wrap(),
         );
     }
-    if wave_chars_safe(line) {
-        let mut out = row()
-            .w_full()
-            .flex_wrap()
-            .gaps(if full { 8.0 } else { 6.0 }, if full { 7.0 } else { 5.0 });
-        let mut index: usize = 0;
-        for word in line.split_whitespace() {
-            let mut word_el = row().gap(0.0);
-            for ch in word.chars() {
-                let delay = (index as f64 * 0.038) % SING_WAVE_PERIOD;
-                word_el = word_el.child(stylize(
-                    text(ch.to_string())
-                        .font(font)
-                        .color(t.text)
-                        .sequence(Sequence::new(SING_WAVE).delay(delay).fps(30.0).repeating()),
-                ));
-                index += 1;
+    let mode = karaoke_mode(line);
+    let total = match mode {
+        KaraokeMode::Chars => line.chars().filter(|c| !c.is_whitespace()).count(),
+        KaraokeMode::Words => line.split_whitespace().count(),
+    };
+    let progress = karaoke_progress(s, line_index);
+    let unsung = t.text_secondary;
+    let sung = t.accent;
+    let colors: Vec<rune::Live<rune::Color>> = (0..total)
+        .map(|i| rune::Live::new(karaoke_unit_color(unsung, sung, progress, i, total)))
+        .collect();
+    *s.lyrics.karaoke.borrow_mut() = Some(KaraokeAnim {
+        line: line_index,
+        unsung,
+        sung,
+        colors: colors.clone(),
+    });
+    let mut out = row()
+        .w_full()
+        .flex_wrap()
+        .gaps(if full { 8.0 } else { 6.0 }, if full { 7.0 } else { 5.0 });
+    match mode {
+        KaraokeMode::Chars => {
+            let mut unit = 0usize;
+            for word in line.split_whitespace() {
+                let mut word_el = row().gap(0.0);
+                for ch in word.chars() {
+                    let Some(color) = colors.get(unit) else {
+                        break;
+                    };
+                    word_el = word_el.child(stylize(
+                        text(ch.to_string())
+                            .font(font)
+                            .color(unsung)
+                            .live_text_color(color),
+                    ));
+                    unit += 1;
+                }
+                out = out.child(word_el);
             }
-            out = out.child(word_el);
-            index += 1;
         }
-        out
-    } else {
-        stylize(
-            text(line.to_string())
-                .w_full()
-                .font(font)
-                .color(t.text)
-                .wrap()
-                .sequence(Sequence::new(SING_WAVE).fps(30.0).repeating()),
-        )
+        KaraokeMode::Words => {
+            for (unit, word) in line.split_whitespace().enumerate() {
+                let Some(color) = colors.get(unit) else {
+                    break;
+                };
+                out = out.child(stylize(
+                    text(word.to_string())
+                        .font(font)
+                        .color(unsung)
+                        .wrap()
+                        .live_text_color(color),
+                ));
+            }
+        }
     }
+    out
 }
 
 fn panel_body(s: &State, t: &Theme, full: bool) -> El {
@@ -526,10 +657,10 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             if s.lyrics.instrumental {
                 return message("Instrumental", "No lyrics for this track.", t);
             }
-            let (text_font, active_font, gap, pt, pb) = if full {
-                (ty::LYRIC_FULL, ty::LYRIC_FULL_ACTIVE, 16.0, 110.0, 140.0)
+            let (text_font, gap, pt, pb) = if full {
+                (ty::LYRIC_FULL, 16.0, 110.0, 140.0)
             } else {
-                (ty::LYRIC, ty::LYRIC_ACTIVE, 10.0, 96.0, 120.0)
+                (ty::LYRIC, 10.0, 96.0, 120.0)
             };
             let mut list = col().w_full().gap(gap).pt(pt).pb(pb);
             if !full {
@@ -539,7 +670,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             }
             let clickable = s.lyrics.synced;
             let glow_active = s.settings.lyrics_glow_active;
-            let animate_active = s.settings.lyrics_animate_active && s.playback.is_playing();
+            let animate_active = s.settings.lyrics_animate_active;
             for (i, line) in s.lyrics.lines.iter().enumerate() {
                 if line.text.trim().is_empty() {
                     list = list.child(el().key(format!("lyric-line-{i}")).w_full().h(if full {
@@ -570,14 +701,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                             .on_press(move |s: &mut State| s.seek_lyric(i));
                     }
                     let body = if active {
-                        active_line_body(
-                            &line.text,
-                            active_font,
-                            t,
-                            glow_active,
-                            animate_active,
-                            full,
-                        )
+                        active_line_body(s, i, &line.text, t, glow_active, animate_active, full)
                     } else {
                         text(line.text.clone())
                             .w_full()
@@ -771,18 +895,31 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
 
 #[cfg(test)]
 mod tests {
-    use super::wave_chars_safe;
+    use super::{karaoke_chars_safe, karaoke_unit_color};
 
     #[test]
-    fn char_wave_restricts_to_simple_scripts() {
-        assert!(wave_chars_safe("Cruel Summer (Taylor's Version)"));
-        assert!(wave_chars_safe("7 M\u{e4}dchen \u{2013} HardTekk"));
-        assert!(wave_chars_safe("\u{541b}\u{306e}\u{540d}\u{306f}"));
-        assert!(!wave_chars_safe("\u{645}\u{631}\u{62d}\u{628}\u{627}"));
-        assert!(!wave_chars_safe(
+    fn karaoke_chars_restrict_to_simple_scripts() {
+        assert!(karaoke_chars_safe("Cruel Summer (Taylor's Version)"));
+        assert!(karaoke_chars_safe("7 M\u{e4}dchen \u{2013} HardTekk"));
+        assert!(karaoke_chars_safe("\u{541b}\u{306e}\u{540d}\u{306f}"));
+        assert!(!karaoke_chars_safe("\u{645}\u{631}\u{62d}\u{628}\u{627}"));
+        assert!(!karaoke_chars_safe(
             "\u{939}\u{92e}\u{938}\u{94d}\u{924}\u{947}"
         ));
-        assert!(!wave_chars_safe("e\u{0301}clair"));
-        assert!(!wave_chars_safe(&"a".repeat(141)));
+        assert!(!karaoke_chars_safe("e\u{0301}clair"));
+        assert!(!karaoke_chars_safe(&"a".repeat(141)));
+    }
+
+    #[test]
+    fn karaoke_units_fill_one_after_another() {
+        let unsung = rune::Color::BLACK;
+        let sung = rune::Color::WHITE;
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.0, 0, 4), unsung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.5, 0, 4), sung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.5, 1, 4), sung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.5, 2, 4), unsung);
+        let mid = karaoke_unit_color(unsung, sung, 0.375, 1, 4);
+        assert!(mid.r > 0.0 && mid.r < 1.0);
+        assert_eq!(karaoke_unit_color(unsung, sung, 1.0, 3, 4), sung);
     }
 }

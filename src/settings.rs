@@ -360,7 +360,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             },
         ))
         .child(
-            text("Visuals for the lyrics panel. Animated characters follow the active synced line while music is playing and respect Reduce Motion.")
+            text("Visuals for the lyrics panel. Animated characters fill in with the active synced line's timing while music is playing and respect Reduce Motion.")
                 .font(ty::ROW_SECONDARY)
                 .color(t.text_faint)
                 .wrap(),
