@@ -5,6 +5,7 @@
 use crate::api::{Client, Profile};
 use crate::img::ArtStore;
 use crate::login::env_client_id;
+use crate::lyrics::LyricsState;
 use crate::model::*;
 use crate::playback::PlaybackState;
 use crate::store::{self, Settings};
@@ -186,6 +187,7 @@ pub struct State {
     pub artists: Vec<ArtistSummary>,
     pub artists_total: u32,
     pub detail: Option<Detail>,
+    pub lyrics: LyricsState,
     pub detail_loading: bool,
     pub devices: Vec<Device>,
     pub queue_tracks: Vec<TrackRow>,
@@ -220,6 +222,7 @@ pub struct State {
     pub(crate) albums_seq: u64,
     pub(crate) artists_seq: u64,
     pub(crate) detail_seq: u64,
+    pub(crate) lyrics_seq: u64,
     pub devices_loading: bool,
     pub queue_loading: bool,
     pub creating_playlist: bool,
@@ -333,6 +336,7 @@ impl State {
             artists: Vec::new(),
             artists_total: 0,
             detail: None,
+            lyrics: LyricsState::default(),
             detail_loading: false,
             devices: Vec::new(),
             queue_tracks: Vec::new(),
@@ -367,6 +371,7 @@ impl State {
             albums_seq: 0,
             artists_seq: 0,
             detail_seq: 0,
+            lyrics_seq: 0,
             devices_loading: false,
             queue_loading: false,
             creating_playlist: false,
@@ -807,6 +812,8 @@ impl State {
         self.detail_pending = None;
         self.nav_history.clear();
         self.detail_seq += 1;
+        self.lyrics_seq += 1;
+        self.lyrics = LyricsState::default();
         self.detail_loading = false;
         self.detail_more_loading = false;
         self.detail_next_offset = 0;
@@ -1049,6 +1056,7 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.poll_playback(clock);
+    changed |= s.poll_lyrics(clock, tx);
     // Self-heal: a success timestamp whose status was overwritten/cleared
     // elsewhere must not arm the 1Hz wake forever.
     if s.status_set_at.is_some()

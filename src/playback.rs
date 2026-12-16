@@ -102,6 +102,16 @@ impl PlaybackState {
             .unwrap_or(false)
     }
 
+    /// Position interpolated from the playback anchor (for lyrics sync).
+    pub fn current_position_ms(&self) -> u64 {
+        let ms = match (self.anchor_at, self.is_playing()) {
+            (Some(at), true) => self.anchor_ms + at.elapsed().as_millis() as u64,
+            _ => self.display_ms,
+        };
+        let duration = self.snapshot.as_ref().map(|s| s.duration_ms).unwrap_or(0);
+        if duration == 0 { ms } else { ms.min(duration) }
+    }
+
     pub fn track(&self) -> Option<&TrackRow> {
         self.snapshot.as_ref().and_then(|s| s.track.as_ref())
     }

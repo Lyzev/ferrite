@@ -759,19 +759,21 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .footer(actions)
             .build(&k, layer);
     }
+    let mut body = row()
+        .key("body")
+        .grow(1.0)
+        .min_h(0.0)
+        .child(sidebar)
+        .child(main);
+    if s.lyrics.open {
+        body = body.child(crate::lyrics::panel(s, t));
+    }
     col()
         .key("shell")
         .w_full()
         .h_full()
         .fill(t.bg)
-        .child(
-            row()
-                .key("body")
-                .grow(1.0)
-                .min_h(0.0)
-                .child(sidebar)
-                .child(main),
-        )
+        .child(body)
         .child(player_bar::bar(s, t, layer))
 }
 

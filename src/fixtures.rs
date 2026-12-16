@@ -1,5 +1,6 @@
 //! Headless development scenes for `--snap` / `--scene` (debug builds only).
 
+use crate::lyrics::{LyricLine, LyricsState, LyricsStatus};
 use crate::model::{
     AlbumSummary, ArtistSummary, Device, Img, PlayerSnapshot, PlaylistSummary, RepeatMode,
     TrackCount, TrackRow,
@@ -267,6 +268,43 @@ pub fn scenes() -> &'static [Scene] {
                     s.art.request(&url, 160.0, &handle);
                 }
             }
+        }),
+        ("lyrics", |s: &mut State| {
+            sign_in_fixture(s);
+            seed_library_fixture(s);
+            s.page = Page::Liked;
+            let track = fixture_track(
+                "t1",
+                "Midnight Run",
+                "The Example Band",
+                "Night Drive",
+                227_000,
+            );
+            snapshot(s, track, true, false, RepeatMode::Off, 65);
+            s.lyrics = LyricsState {
+                open: true,
+                track_id: Some("t1".to_string()),
+                status: LyricsStatus::Ready,
+                synced: true,
+                active: Some(4),
+                lines: vec![
+                    (8_000, "City lights are drifting by"),
+                    (22_000, "Every street remembers your name"),
+                    (38_000, "Hold the night a little longer"),
+                    (54_000, "We were never meant to fade"),
+                    (70_000, "Midnight run, don't let go"),
+                    (86_000, "Chasing signals in the dark"),
+                    (104_000, "Turn the volume up until the morning"),
+                    (122_000, "Midnight run, don't let go"),
+                ]
+                .into_iter()
+                .map(|(t_ms, text)| LyricLine {
+                    t_ms,
+                    text: text.to_string(),
+                })
+                .collect(),
+                ..Default::default()
+            };
         }),
         ("settings", |s: &mut State| {
             sign_in_fixture(s);
