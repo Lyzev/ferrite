@@ -198,6 +198,20 @@ impl State {
         self.version += 1;
     }
 
+    /// Keep full-window lyrics chrome visible and restart its inactivity
+    /// timer without marking a handler live-only (for controls that rebuild).
+    pub(crate) fn hold_lyrics_chrome(&mut self) {
+        if !self.lyrics.full {
+            return;
+        }
+        if self.lyrics_chrome_live.get() < 1.0 {
+            self.lyrics_chrome_live.set(1.0);
+            self.lyrics_chrome_offset_live.set([0.0, 0.0]);
+            self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
+        }
+        self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
+    }
+
     /// Any pointer movement over full-window lyrics brings the top bar back
     /// (or keeps it visible) and restarts the inactivity timer.
     pub(crate) fn lyrics_pointer_activity(&mut self, tx: &mut rune::Tx) {
@@ -205,12 +219,7 @@ impl State {
             return;
         }
         let schedule = self.lyrics_chrome_deadline.is_none();
-        if self.lyrics_chrome_live.get() < 1.0 {
-            self.lyrics_chrome_live.set(1.0);
-            self.lyrics_chrome_offset_live.set([0.0, 0.0]);
-            self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
-        }
-        self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
+        self.hold_lyrics_chrome();
         tx.live_only();
         if schedule {
             tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
@@ -220,6 +229,17 @@ impl State {
     fn poll_lyrics_chrome(&mut self, clock: f64, tx: &mut rune::Tx) -> bool {
         if !self.lyrics.full {
             self.lyrics_chrome_deadline = None;
+            return false;
+        }
+        // Keep chrome up while an overlay/popover is open or the volume slider
+        // is being dragged, so controls never fade away under the pointer.
+        if self.popover.is_some()
+            || self.lyrics_timing_open
+            || self.playback.volume_before_drag.is_some()
+        {
+            let deadline = Instant::now() + LYRIC_CHROME_HIDE_DELAY;
+            self.lyrics_chrome_deadline = Some(deadline);
+            tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
             return false;
         }
         let Some(deadline) = self.lyrics_chrome_deadline else {
@@ -1541,8 +1561,28 @@ fn full_chrome_transport(s: &State, t: &Theme, k: &rune_kit::Kit) -> El {
         .child(seek)
 }
 
-fn full_bottom_chrome(s: &State, t: &Theme) -> El {
+fn full_bottom_chrome(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let k = crate::theme::kit(t);
+    let queue_pop = crate::player_bar::queue_popover(s, t, layer);
+    let devices_pop = crate::player_bar::devices_popover(s, t, layer);
+    let eq_btn = crate::player_bar::eq_button(s, t);
+    let volume = crate::player_bar::volume_controls(
+        s,
+        t,
+        "lyrics-volume-controls",
+        "lyrics-volume-mute",
+        "lyrics-volume",
+        120.0,
+    );
+    let extras = row()
+        .w_full()
+        .center_y()
+        .gap(4.0)
+        .child(queue_pop)
+        .child(devices_pop)
+        .child(eq_btn)
+        .child(el().grow(1.0))
+        .child(volume);
     col()
         .key("lyrics-chrome-bottom")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
@@ -1562,7 +1602,9 @@ fn full_bottom_chrome(s: &State, t: &Theme) -> El {
                     .px(24.0)
                     .pt(10.0)
                     .pb(14.0)
-                    .child(full_chrome_transport(s, t, &k)),
+                    .gap(6.0)
+                    .child(full_chrome_transport(s, t, &k))
+                    .child(extras),
             ),
         )
 }
@@ -1580,7 +1622,7 @@ fn full_song_transition(s: &State) -> (Transition, f32, bool) {
     (tr, secs, true)
 }
 
-pub fn panel(s: &State, t: &Theme) -> El {
+pub fn panel(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let full = s.lyrics.full;
     let art_track = if full {
         s.lyrics
@@ -1731,7 +1773,7 @@ pub fn panel(s: &State, t: &Theme) -> El {
             .on_pointer_move_local(|s: &mut State, _p, tx| s.lyrics_pointer_activity(tx))
             .child(song)
             .child(header)
-            .child(full_bottom_chrome(s, t))
+            .child(full_bottom_chrome(s, t, layer))
     } else {
         let mut panel = col()
             .key("lyrics-panel")

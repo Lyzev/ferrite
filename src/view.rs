@@ -765,8 +765,9 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
     if s.lyrics_timing_open {
         crate::lyrics::timing_dialog(s, t, layer);
     }
-    let body = if s.lyrics.open && s.lyrics.full {
-        crate::lyrics::panel(s, t)
+    let full_lyrics = s.lyrics.open && s.lyrics.full;
+    let body = if full_lyrics {
+        crate::lyrics::panel(s, t, layer)
     } else {
         let mut body = row()
             .key("body")
@@ -777,17 +778,14 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
         if s.lyrics.open {
             body = body
                 .child(crate::lyrics::resize_handle(s, t))
-                .child(crate::lyrics::panel(s, t));
+                .child(crate::lyrics::panel(s, t, layer));
         }
         body
     };
-    let mut shell_el = col()
-        .key("shell")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(body)
-        .child(player_bar::bar(s, t, layer));
+    let mut shell_el = col().key("shell").w_full().h_full().fill(t.bg).child(body);
+    if !full_lyrics {
+        shell_el = shell_el.child(player_bar::bar(s, t, layer));
+    }
     if s.settings.borderless && !fullscreen {
         // Frameless window: supply our own top drag strip and 8-way edge resize
         // grips since there is no native title bar or resize border.
