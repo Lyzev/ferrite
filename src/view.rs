@@ -19,10 +19,11 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     cx.press_on_return();
     let t = theme::theme(s.dark(cx.system_dark()));
     let mut layer: Vec<El> = Vec::new();
+    let fullscreen = cx.is_full_screen();
     let body = if s.display_name.is_none() {
         login_screen(s, &t)
     } else {
-        shell(s, &t, &mut layer)
+        shell(s, &t, &mut layer, fullscreen)
     };
     let body = match &s.context_menu {
         Some(cm) => crate::menus::track_context_menu(s, body, cm, &t, &mut layer),
@@ -339,7 +340,7 @@ fn back_label(s: &State) -> String {
     }
 }
 
-fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
     let active = active_nav_page(s);
     let nav = |page: Page, ic, label: &'static str, hint: Option<&'static str>| {
         widgets::nav_row(ic, label, active == page, t, hint).on_press(
@@ -660,7 +661,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(page_content(s, t)),
+            .child(page_content(s, t, fullscreen)),
     );
     if s.show_create_playlist {
         let k = theme::kit(t);
@@ -789,7 +790,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(player_bar::bar(s, t, layer))
 }
 
-fn page_content(s: &State, t: &Theme) -> El {
+fn page_content(s: &State, t: &Theme, fullscreen: bool) -> El {
     match s.page {
         Page::Home => pages::home_page(s, t),
         Page::Liked => pages::liked_page(s, t),
@@ -797,7 +798,7 @@ fn page_content(s: &State, t: &Theme) -> El {
         Page::Albums => pages::albums_page(s, t),
         Page::Artists => pages::artists_page(s, t),
         Page::Search => crate::search::search_page(s, t),
-        Page::Settings => crate::settings::settings_page(s, t),
+        Page::Settings => crate::settings::settings_page(s, t, fullscreen),
         Page::Eq => crate::eq_page::eq_page(s, t),
         Page::Detail => crate::detail::detail_page(s, t),
     }

@@ -30,6 +30,10 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         _ => {}
     }
+    if ev.key == Key::Function(11) && !tx.key_repeat() {
+        s.toggle_window_fullscreen(tx);
+        return true;
+    }
     if s.display_name.is_none() {
         return false;
     }

@@ -37,8 +37,9 @@ art are cached on disk and prefetched so browsing stays immediate.
   glow, and karaoke-style animated active lyrics are available from the panel and
   Settings → Lyrics. Timed interlude gaps render as markers. Lyrics come from LRCLIB, with
   NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
-- Keyboard shortcuts and media keys; MPRIS player on Linux. Mouse-wheel/trackpad scrolling
-  over the volume controls adjusts the volume.
+- Keyboard shortcuts and media keys; MPRIS player on Linux. F11 (or Settings → General)
+  toggles a borderless fullscreen window and remembers the choice. Mouse-wheel/trackpad
+  scrolling over the volume controls adjusts the volume.
 - Remembers the last browsing page and restores the previous local queue/track, shuffle and
   repeat state paused on launch when no other device is actively playing.
 - A private local cache of library data, details, art, and lyrics to stay within Spotify's
