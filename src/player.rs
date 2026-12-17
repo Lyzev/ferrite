@@ -91,6 +91,8 @@ pub enum PlayerEvt {
     /// thread has exited and the UI clears `player_tx` so a later play retries.
     BuildFailed(String),
     Ready,
+    /// Our Connect device was made inactive because another device took over.
+    SessionInactive,
 }
 
 pub type CmdSender = tokio::sync::mpsc::Sender<PlayerCmd>;
@@ -332,6 +334,9 @@ async fn run(
         emit(&handle, session, PlayerEvt::Ready);
 
         let mut activated = false;
+        let mut local_inactive = false;
+        let mut pending_takeover: Vec<PlayerCmd> = Vec::new();
+        let mut takeover_deadline: Option<tokio::time::Instant> = None;
         let mut awaiting_playing = false;
         let mut load_retries = 0u8;
         if last_track_uri.is_none() && !thread_load_in_flight {
@@ -422,28 +427,57 @@ async fn run(
                         }
                         cmd => cmd,
                     };
-                    match handle_cmd(
-                        &built.spirc,
-                        &handle,
-                        session,
-                        cmd,
-                        &mut activated,
-                        &mut last_load,
-                        &mut awaiting_playing,
-                        &mut load_retries,
-                        &mut last_track_uri,
-                        &mut last_position_ms,
-                        &mut was_playing,
-                        &mut last_shuffle,
-                        &mut last_repeat_ctx,
-                        &mut last_repeat_track,
-                        &mut last_queue_adds,
-                        &mut pending_queue_adds,
-                        &mut thread_load_seq,
-                        &mut thread_load_in_flight,
-                        &mut retry_deadline,
-                    )
-                    .await {
+                    let takes_over = local_inactive
+                        && matches!(
+                            &cmd,
+                            PlayerCmd::Next | PlayerCmd::Prev | PlayerCmd::Play
+                        );
+                    let flow = if takes_over {
+                        let initiate = pending_takeover.is_empty();
+                        pending_takeover.push(cmd);
+                        if initiate {
+                            takeover_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(8));
+                            if let Err(e) = built.spirc.transfer(None) {
+                                eprintln!("takeover transfer failed: {e}");
+                                pending_takeover.clear();
+                                takeover_deadline = None;
+                                emit(
+                                    &handle,
+                                    session,
+                                    PlayerEvt::Failed(
+                                        "Couldn't transfer playback to this computer.".to_string(),
+                                        thread_load_seq,
+                                    ),
+                                );
+                            }
+                        }
+                        Flow::Continue
+                    } else {
+                        handle_cmd(
+                            &built.spirc,
+                            &handle,
+                            session,
+                            cmd,
+                            &mut activated,
+                            &mut last_load,
+                            &mut awaiting_playing,
+                            &mut load_retries,
+                            &mut last_track_uri,
+                            &mut last_position_ms,
+                            &mut was_playing,
+                            &mut last_shuffle,
+                            &mut last_repeat_ctx,
+                            &mut last_repeat_track,
+                            &mut last_queue_adds,
+                            &mut pending_queue_adds,
+                            &mut thread_load_seq,
+                            &mut thread_load_in_flight,
+                            &mut retry_deadline,
+                        )
+                        .await
+                    };
+                    match flow {
                         Flow::Continue => {}
                         Flow::Restart => {
                             built.task.abort();
@@ -536,6 +570,32 @@ async fn run(
                                     last_queue_adds = kept;
                                     pending_queue_adds = still_pending;
                                 }
+                                PlayerEvent::SessionDisconnected { .. } => {
+                                    local_inactive = true;
+                                    pending_takeover.clear();
+                                    takeover_deadline = None;
+                                }
+                                PlayerEvent::SessionConnected { .. } => {
+                                    local_inactive = false;
+                                    takeover_deadline = None;
+                                    for pending in pending_takeover.drain(..) {
+                                        match pending {
+                                            PlayerCmd::Next => {
+                                                awaiting_playing = false;
+                                                let _ = built.spirc.next();
+                                            }
+                                            PlayerCmd::Prev => {
+                                                awaiting_playing = false;
+                                                let _ = built.spirc.prev();
+                                            }
+                                            PlayerCmd::Play => {
+                                                was_playing = true;
+                                                let _ = built.spirc.play();
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
                                 _ => {}
                             }
                             if let Some(player_evt) = forward_event(event, thread_load_seq) {
@@ -582,6 +642,26 @@ async fn run(
                     // Spirc task ended (disconnect): rebuild after a short backoff.
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue 'outer;
+                }
+                _ = async {
+                    if let Some(deadline) = takeover_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                }, if takeover_deadline.is_some() => {
+                    takeover_deadline = None;
+                    if !pending_takeover.is_empty() {
+                        pending_takeover.clear();
+                        emit(
+                            &handle,
+                            session,
+                            PlayerEvt::Failed(
+                                "Couldn't transfer playback to this computer.".to_string(),
+                                thread_load_seq,
+                            ),
+                        );
+                    }
                 }
                 _ = tokio::time::sleep_until(retry_deadline), if awaiting_playing => {
                     awaiting_playing = false;
@@ -926,10 +1006,7 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
             "That track is unavailable for local playback.".to_string(),
             load_seq,
         )),
-        PlayerEvent::SessionDisconnected { .. } => Some(PlayerEvt::Failed(
-            "Local playback session disconnected — it will reconnect.".to_string(),
-            load_seq,
-        )),
+        PlayerEvent::SessionDisconnected { .. } => Some(PlayerEvt::SessionInactive),
         _ => None,
     }
 }
