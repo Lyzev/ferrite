@@ -3,7 +3,7 @@ use crate::theme::{Theme, ty};
 use rune::{El, ScrollSpec, col, el, icon, row, text, text_input};
 use rune_kit::ScrollBar as _;
 
-pub fn settings_page(s: &State, t: &Theme) -> El {
+pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
     let k = crate::theme::kit(t);
     let field = |edit: &rune::TextEdit,
                  key: &'static str,
@@ -116,7 +116,33 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
         .child(switch_row("Always dark", s.settings.force_dark, |s: &mut State| {
             s.settings.force_dark = !s.settings.force_dark;
             crate::store::save_settings(&s.settings.clone());
-        }));
+        }))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text("Fullscreen").font(ty::BODY).color(t.text))
+                        .child(
+                            text("Borderless full-screen window (F11 toggles anytime)")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    rune_kit::Switch::new(fullscreen)
+                        .flat()
+                        .label("Fullscreen")
+                        .hide_label()
+                        .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                            s.set_window_fullscreen(!fullscreen, tx);
+                        })
+                        .build(&k),
+                ),
+        );
 
     let bitrate_btn = |kbps: u32, label: &'static str| {
         let selected = s.settings.bitrate == kbps;
@@ -615,8 +641,9 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
         .border(1.0, t.border)
         .child(account_row);
 
-    let shortcuts: [(&str, &str); 8] = [
+    let shortcuts: [(&str, &str); 9] = [
         ("Space", "Play / pause (or play the focused track)"),
+        ("F11", "Toggle borderless fullscreen"),
         ("/  or  Ctrl+F", "Search"),
         ("N / P", "Next / previous track"),
         ("S", "Shuffle on/off"),

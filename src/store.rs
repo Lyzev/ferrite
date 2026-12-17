@@ -19,6 +19,9 @@ pub struct Settings {
     pub device_name: String,
     #[serde(default)]
     pub force_dark: bool,
+    /// Open the window full screen (borderless on Windows/Linux) on launch.
+    #[serde(default)]
+    pub fullscreen: bool,
     /// Persistent Spotify Connect device id (stable across launches so phones remember us).
     #[serde(default)]
     pub device_id: Option<String>,
@@ -126,6 +129,7 @@ impl Default for Settings {
             client_id: None,
             device_name: default_device_name(),
             force_dark: false,
+            fullscreen: false,
             device_id: None,
             volume: default_volume(),
             bitrate: default_bitrate(),

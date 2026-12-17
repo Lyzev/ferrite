@@ -69,7 +69,9 @@ fn main() {
     {
         spec.scenes = fixtures::scenes();
     }
+    let startup = store::load_settings();
     let app = App::new(spec)
+        .full_screen(startup.fullscreen)
         .color_scheme(rune::ColorScheme::System)
         .media_keys()
         .on_key_capture(keys::handle_key_capture);

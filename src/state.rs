@@ -498,6 +498,22 @@ impl State {
         self.settings.force_dark || system_dark
     }
 
+    /// Toggle the window between windowed and borderless full screen.
+    pub fn toggle_window_fullscreen(&mut self, tx: &mut Tx) {
+        tx.toggle_full_screen();
+        self.settings.fullscreen = !self.settings.fullscreen;
+        store::save_settings(&self.settings.clone());
+    }
+
+    /// Enter or leave full screen (borderless over the display on Windows/Linux).
+    pub fn set_window_fullscreen(&mut self, fullscreen: bool, tx: &mut Tx) {
+        tx.set_full_screen(fullscreen);
+        if self.settings.fullscreen != fullscreen {
+            self.settings.fullscreen = fullscreen;
+            store::save_settings(&self.settings.clone());
+        }
+    }
+
     pub fn api(&self) -> Option<Arc<Client>> {
         self.api.clone()
     }
