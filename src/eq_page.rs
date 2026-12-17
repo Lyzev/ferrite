@@ -3,7 +3,7 @@
 //! previews write through to the shared EQ params immediately (the audio thread
 //! reads them per packet); persistence happens on release.
 
-use crate::eq::{BAND_FREQS, BUILTIN_PRESETS, CustomPreset};
+use crate::eq::{BAND_FREQS, BUILTIN_PRESETS, CustomPreset, EqSettings};
 use crate::icons;
 use crate::state::State;
 use crate::theme::{Theme, ty};
@@ -29,6 +29,27 @@ fn builtin_preset_name_exists(name: &str) -> bool {
             .any(|(builtin, _, _)| builtin.eq_ignore_ascii_case(name))
 }
 
+/// Insert or replace a custom preset by trimmed, ASCII-case-insensitive name.
+/// Returns false when the name is blank or collides with a built-in preset.
+fn save_preset_into(
+    presets: &mut Vec<CustomPreset>,
+    raw_name: &str,
+    gains: [f32; 10],
+    preamp_db: f32,
+) -> bool {
+    let name = raw_name.trim();
+    if name.is_empty() || builtin_preset_name_exists(name) {
+        return false;
+    }
+    presets.retain(|p| !p.name.eq_ignore_ascii_case(name));
+    presets.push(CustomPreset {
+        name: name.to_string(),
+        gains,
+        preamp_db,
+    });
+    true
+}
+
 thread_local! {
     static SLIDER_DRAG_ORIGIN: std::cell::RefCell<std::collections::HashMap<&'static str, f32>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
@@ -42,6 +63,12 @@ fn note_slider_drag_start(key: &'static str, current: f32) {
 
 fn take_slider_drag_origin(key: &'static str) -> Option<f32> {
     SLIDER_DRAG_ORIGIN.with(|origins| origins.borrow_mut().remove(key))
+}
+
+/// Value to restore when a slider drag is cancelled: the recorded pre-drag
+/// origin if one was noted, otherwise the caller's current fallback value.
+fn slider_cancel_value(key: &'static str, fallback: f32) -> f32 {
+    take_slider_drag_origin(key).unwrap_or(fallback)
 }
 
 impl State {
@@ -86,19 +113,15 @@ impl State {
     }
 
     fn save_custom_preset(&mut self) {
-        let name = self.eq_name_input.text.trim().to_string();
-        if name.is_empty() || builtin_preset_name_exists(&name) {
+        let params = *self.eq_params.read().unwrap_or_else(|e| e.into_inner());
+        if !save_preset_into(
+            &mut self.settings.custom_presets,
+            &self.eq_name_input.text,
+            params.gains,
+            params.preamp_db,
+        ) {
             return;
         }
-        let params = *self.eq_params.read().unwrap_or_else(|e| e.into_inner());
-        self.settings
-            .custom_presets
-            .retain(|p| !p.name.eq_ignore_ascii_case(&name));
-        self.settings.custom_presets.push(CustomPreset {
-            name,
-            gains: params.gains,
-            preamp_db: params.preamp_db,
-        });
         self.eq_name_input = rune::TextEdit::new("");
         crate::store::save_settings(&self.settings.clone());
     }
@@ -369,10 +392,11 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                     }
                 })
                 .on_cancel(move |s: &mut State| {
-                    let orig = take_slider_drag_origin(key).unwrap_or_else(|| match index {
+                    let fallback = match index {
                         Some(i) => s.settings.eq.gains[i],
                         None => s.settings.eq.preamp_db,
-                    });
+                    };
+                    let orig = slider_cancel_value(key, fallback);
                     s.restore_eq_slider(index, orig);
                 });
         }
@@ -576,7 +600,9 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                     }
                     rune::Phase::Up => {
                         if drag.cancelled() {
-                            if let (Some(i), Some(orig)) = (s.eq_drag_band, s.eq_drag_orig) {
+                            if let Some((i, orig)) =
+                                curve_cancel_restore(s.eq_drag_band, s.eq_drag_orig)
+                            {
                                 // A concurrent mid-drag save may have persisted the
                                 // dragged value; restore the exact pre-drag gain and
                                 // rewrite disk to it.
@@ -656,10 +682,22 @@ fn nearest_curve_band(x: f32) -> usize {
         .unwrap_or(0)
 }
 
+/// Curve-drag writes snap to 0.1 dB so the shared audio params and saved
+/// settings stay stable through f32 interpolation noise.
+fn quantize_curve_gain(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
+/// On cancelled curve drags, only restore when both the dragged band and its
+/// pre-drag origin were recorded; otherwise let the normal persist path run.
+fn curve_cancel_restore(drag_band: Option<usize>, drag_orig: Option<f32>) -> Option<(usize, f32)> {
+    drag_band.zip(drag_orig)
+}
+
 /// Live curve-drag write: shared params immediately (audible), settings synced
 /// for the view; persistence waits for the release (Up), like slider `done`.
 fn set_curve_gain(s: &mut State, i: usize, v: f32) {
-    let v = (v * 10.0).round() / 10.0;
+    let v = quantize_curve_gain(v);
     {
         let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
         params.gains[i] = v;
@@ -783,7 +821,10 @@ where
 }
 
 fn active_preset_name(s: &State) -> Option<String> {
-    let eq = s.settings.eq;
+    active_preset_name_for(&s.settings.eq, &s.settings.custom_presets)
+}
+
+fn active_preset_name_for(eq: &EqSettings, custom_presets: &[CustomPreset]) -> Option<String> {
     // Name is reported even while bypassed so the underlying chip can stay lit
     // (dimmed); the "Bypassed" pill next to the switch carries the bypass state.
     let same_curve = |gains: [f32; 10]| {
@@ -797,7 +838,7 @@ fn active_preset_name(s: &State) -> Option<String> {
             return Some(name.to_string());
         }
     }
-    for custom in &s.settings.custom_presets {
+    for custom in custom_presets {
         if builtin_preset_name_exists(&custom.name) {
             continue;
         }
@@ -810,15 +851,263 @@ fn active_preset_name(s: &State) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{builtin_preset_name_exists, note_slider_drag_start, take_slider_drag_origin};
+    use super::{
+        CURVE_H, CURVE_HALF_H, CURVE_MID_Y, CURVE_PAD_X, CURVE_W, active_preset_name_for,
+        builtin_preset_name_exists, curve_cancel_restore, curve_x, curve_y, gain_at_curve_y,
+        nearest_curve_band, note_slider_drag_start, quantize_curve_gain, save_preset_into,
+        slider_cancel_value, take_slider_drag_origin,
+    };
+    use crate::eq::{BUILTIN_PRESETS, CustomPreset, EqSettings};
+
+    fn preset(name: &str, gain: f32, preamp_db: f32) -> CustomPreset {
+        CustomPreset {
+            name: name.to_string(),
+            gains: [gain; 10],
+            preamp_db,
+        }
+    }
 
     #[test]
     fn builtin_preset_names_are_reserved_case_insensitively() {
         assert!(builtin_preset_name_exists("Flat"));
         assert!(builtin_preset_name_exists("flat"));
         assert!(builtin_preset_name_exists("  BASS BOOST  "));
+        assert!(builtin_preset_name_exists("\tRock\n"));
+        assert!(builtin_preset_name_exists("treble boost"));
+        assert!(builtin_preset_name_exists("VOCAL"));
         assert!(!builtin_preset_name_exists("My Flat Curve"));
+        assert!(!builtin_preset_name_exists("Flat-ish"));
         assert!(!builtin_preset_name_exists(""));
+        assert!(!builtin_preset_name_exists("   "));
+    }
+
+    #[test]
+    fn save_preset_trims_replaces_case_insensitively_and_rejects_builtins() {
+        let mut presets = vec![preset("My Curve", 1.0, -1.0), preset("Other", 0.5, 0.0)];
+        assert!(save_preset_into(
+            &mut presets,
+            "  my curve  ",
+            [2.0; 10],
+            -2.0
+        ));
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "Other");
+        assert_eq!(presets[1].name, "my curve");
+        assert_eq!(presets[1].gains, [2.0; 10]);
+        assert_eq!(presets[1].preamp_db, -2.0);
+
+        for name in [
+            "",
+            "   ",
+            "\t\n",
+            "Flat",
+            "flat",
+            "  BASS BOOST  ",
+            "Rock",
+            "treble boost",
+            "VOCAL",
+        ] {
+            assert!(
+                !save_preset_into(&mut presets, name, [3.0; 10], 3.0),
+                "expected rejection for {name:?}"
+            );
+        }
+        assert_eq!(presets.len(), 2);
+        assert_eq!(presets[0].name, "Other");
+        assert_eq!(presets[1].name, "my curve");
+        assert_eq!(presets[1].gains, [2.0; 10]);
+        assert_eq!(presets[1].preamp_db, -2.0);
+
+        // Builtin names as substrings and ASCII case variants of custom names
+        // are allowed and replace case-insensitively without duplicating.
+        assert!(save_preset_into(&mut presets, " Flat-ish ", [4.0; 10], 0.5));
+        assert!(save_preset_into(
+            &mut presets,
+            "My Flat Curve",
+            [5.0; 10],
+            0.0
+        ));
+        assert!(save_preset_into(&mut presets, "FLAT-ISH", [6.0; 10], -1.0));
+        assert_eq!(presets.len(), 4);
+        assert_eq!(
+            presets
+                .iter()
+                .filter(|p| p.name.eq_ignore_ascii_case("flat-ish"))
+                .count(),
+            1
+        );
+        assert_eq!(presets.last().unwrap().name, "FLAT-ISH");
+        assert_eq!(presets.last().unwrap().gains, [6.0; 10]);
+        assert_eq!(presets.last().unwrap().preamp_db, -1.0);
+    }
+
+    #[test]
+    fn active_preset_name_resolves_builtins_customs_tolerances_and_stale_names() {
+        let bass = &BUILTIN_PRESETS[1];
+        let eq = EqSettings {
+            preamp_db: bass.2,
+            gains: bass.1,
+            bypass: false,
+        };
+        assert_eq!(
+            active_preset_name_for(&eq, &[]).as_deref(),
+            Some("Bass Boost")
+        );
+        // Bypass state doesn't change which preset is considered active.
+        let mut bypassed = eq;
+        bypassed.bypass = true;
+        assert_eq!(
+            active_preset_name_for(&bypassed, &[]).as_deref(),
+            Some("Bass Boost")
+        );
+
+        // Curve/preamp matching tolerates tiny float error but not 0.02 dB.
+        let mut close = EqSettings {
+            preamp_db: 0.0,
+            gains: [0.0; 10],
+            bypass: false,
+        };
+        close.gains[3] = 0.009;
+        assert_eq!(active_preset_name_for(&close, &[]).as_deref(), Some("Flat"));
+        close.gains[3] = 0.02;
+        assert_eq!(active_preset_name_for(&close, &[]), None);
+        close.gains[3] = 0.0;
+        close.preamp_db = -0.009;
+        assert_eq!(active_preset_name_for(&close, &[]).as_deref(), Some("Flat"));
+        close.preamp_db = -0.02;
+        assert_eq!(active_preset_name_for(&close, &[]), None);
+
+        // Matching custom presets resolve by name, including while bypassed.
+        let custom = vec![preset("Mine", 0.5, 0.25)];
+        let eq_custom = EqSettings {
+            preamp_db: 0.25,
+            gains: [0.5; 10],
+            bypass: false,
+        };
+        assert_eq!(
+            active_preset_name_for(&eq_custom, &custom).as_deref(),
+            Some("Mine")
+        );
+        let mut custom_miss = eq_custom;
+        custom_miss.gains[9] = 0.52;
+        assert_eq!(active_preset_name_for(&custom_miss, &custom), None);
+        let mut custom_preamp_miss = eq_custom;
+        custom_preamp_miss.preamp_db = 0.27;
+        assert_eq!(active_preset_name_for(&custom_preamp_miss, &custom), None);
+
+        // Built-ins take precedence over a custom preset with the same curve.
+        let flat_eq = EqSettings {
+            preamp_db: 0.0,
+            gains: [0.0; 10],
+            bypass: false,
+        };
+        let custom_same = vec![preset("House", 0.0, 0.0)];
+        assert_eq!(
+            active_preset_name_for(&flat_eq, &custom_same).as_deref(),
+            Some("Flat")
+        );
+
+        // Stale saved custom presets whose names collide with built-ins are
+        // skipped even when their curve matches nothing else.
+        let stale = vec![preset("FLAT", 1.5, 0.5)];
+        let stale_eq = EqSettings {
+            preamp_db: 0.5,
+            gains: [1.5; 10],
+            bypass: false,
+        };
+        assert_eq!(active_preset_name_for(&stale_eq, &stale), None);
+        let stale_and_valid = vec![stale[0].clone(), preset("Valid", 1.5, 0.5)];
+        assert_eq!(
+            active_preset_name_for(&stale_eq, &stale_and_valid).as_deref(),
+            Some("Valid")
+        );
+
+        // Non-finite curves never match (and never panic).
+        let nan_eq = EqSettings {
+            preamp_db: 0.0,
+            gains: [f32::NAN; 10],
+            bypass: false,
+        };
+        let nan_custom = vec![preset("NaN", f32::NAN, 0.0)];
+        assert_eq!(active_preset_name_for(&nan_eq, &nan_custom), None);
+    }
+
+    #[test]
+    fn curve_geometry_round_trips_monotonic_and_clamps_drag() {
+        assert!((curve_x(0) - CURVE_PAD_X).abs() < 1e-4);
+        assert!((curve_x(9) - (CURVE_W - CURVE_PAD_X)).abs() < 1e-3);
+        for i in 1..10 {
+            let a = curve_x(i - 1);
+            let b = curve_x(i);
+            assert!(b > a, "curve x not increasing at {i}: {a} -> {b}");
+            assert!((CURVE_PAD_X..=CURVE_W - CURVE_PAD_X).contains(&a));
+        }
+        assert!((CURVE_PAD_X..=CURVE_W - CURVE_PAD_X).contains(&curve_x(9)));
+
+        assert_eq!(curve_y(0.0), CURVE_MID_Y);
+        assert_eq!(curve_y(12.0), CURVE_MID_Y - CURVE_HALF_H);
+        assert_eq!(curve_y(-12.0), CURVE_MID_Y + CURVE_HALF_H);
+        for g in [-12.0f32, -6.0, -0.5, 0.0, 0.5, 6.0, 12.0] {
+            let y = curve_y(g);
+            assert!((gain_at_curve_y(y) - g).abs() < 1e-4, "roundtrip {g}");
+        }
+        // Dragging above/below the curve area clamps to +/-12 dB.
+        assert_eq!(gain_at_curve_y(0.0), 12.0);
+        assert_eq!(gain_at_curve_y(-100.0), 12.0);
+        assert_eq!(gain_at_curve_y(CURVE_H), -12.0);
+        assert_eq!(gain_at_curve_y(10_000.0), -12.0);
+        assert_eq!(gain_at_curve_y(CURVE_MID_Y), 0.0);
+    }
+
+    #[test]
+    fn nearest_curve_band_picks_exact_points_and_clamps_ends() {
+        for i in 0..10 {
+            assert_eq!(nearest_curve_band(curve_x(i)), i);
+        }
+        assert_eq!(nearest_curve_band(-1_000.0), 0);
+        assert_eq!(nearest_curve_band(10_000.0), 9);
+        for i in 0..9 {
+            let left = curve_x(i);
+            let right = curve_x(i + 1);
+            let mid = (left + right) * 0.5;
+            // Sample just left/right of the midpoint so ties don't matter.
+            assert_eq!(nearest_curve_band(mid - 0.01), i);
+            assert_eq!(nearest_curve_band(mid + 0.01), i + 1);
+            // Sanity: chosen point is never farther than any other point.
+            let x = mid - 0.01;
+            let chosen = nearest_curve_band(x);
+            let best_dist = (curve_x(chosen) - x).abs();
+            for j in 0..10 {
+                assert!(best_dist <= (curve_x(j) - x).abs() + 1e-5);
+            }
+        }
+    }
+
+    #[test]
+    fn curve_gain_snaps_to_tenths_and_stays_bounded() {
+        assert_eq!(quantize_curve_gain(0.0), 0.0);
+        assert_eq!(quantize_curve_gain(2.34), 2.3);
+        assert_eq!(quantize_curve_gain(2.36), 2.4);
+        assert_eq!(quantize_curve_gain(-2.34), -2.3);
+        assert_eq!(quantize_curve_gain(-2.36), -2.4);
+        assert_eq!(quantize_curve_gain(11.96), 12.0);
+        assert_eq!(quantize_curve_gain(-11.96), -12.0);
+        // Quantizing a drag over the whole canvas (including far outside)
+        // always produces a finite in-range ten-step value.
+        for y in [
+            -1.0e9f32,
+            0.0,
+            CURVE_MID_Y - 1.0,
+            CURVE_MID_Y,
+            CURVE_MID_Y + 1.0,
+            CURVE_H,
+            1.0e9,
+        ] {
+            let g = quantize_curve_gain(gain_at_curve_y(y));
+            assert!(g.is_finite());
+            assert!((-12.0..=12.0).contains(&g));
+            assert!(((g * 10.0).round() - g * 10.0).abs() < 1e-4);
+        }
     }
 
     #[test]
@@ -829,5 +1118,40 @@ mod tests {
         note_slider_drag_start(key, 7.0);
         assert_eq!(take_slider_drag_origin(key), Some(3.5));
         assert_eq!(take_slider_drag_origin(key), None);
+    }
+
+    #[test]
+    fn slider_drag_origin_handles_zero_missing_and_independent_keys() {
+        let zero_key = "eq-test-zero-origin";
+        let other_key = "eq-test-other-origin";
+        let _ = take_slider_drag_origin(zero_key);
+        let _ = take_slider_drag_origin(other_key);
+        // No recorded origin: cancellation falls back to the current value.
+        assert_eq!(take_slider_drag_origin(zero_key), None);
+        assert_eq!(slider_cancel_value(zero_key, 4.5), 4.5);
+
+        // A legitimate 0.0 pre-drag value is retained (not mistaken for None).
+        note_slider_drag_start(zero_key, 0.0);
+        note_slider_drag_start(zero_key, 9.0);
+        note_slider_drag_start(other_key, -3.5);
+        assert_eq!(take_slider_drag_origin(zero_key), Some(0.0));
+        assert_eq!(take_slider_drag_origin(zero_key), None);
+        assert_eq!(take_slider_drag_origin(other_key), Some(-3.5));
+
+        // A fresh drag after finishing notes its new pre-drag value.
+        note_slider_drag_start(zero_key, 2.0);
+        assert_eq!(slider_cancel_value(zero_key, 99.0), 2.0);
+        assert_eq!(take_slider_drag_origin(zero_key), None);
+        // Cancelling an unrecorded key uses the fallback.
+        assert_eq!(slider_cancel_value("eq-test-never-noted", -1.25), -1.25);
+    }
+
+    #[test]
+    fn curve_cancel_restore_requires_band_and_origin() {
+        assert_eq!(curve_cancel_restore(Some(3), Some(4.5)), Some((3, 4.5)));
+        assert_eq!(curve_cancel_restore(Some(0), Some(0.0)), Some((0, 0.0)));
+        assert_eq!(curve_cancel_restore(Some(3), None), None);
+        assert_eq!(curve_cancel_restore(None, Some(4.5)), None);
+        assert_eq!(curve_cancel_restore(None, None), None);
     }
 }

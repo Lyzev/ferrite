@@ -495,6 +495,337 @@ mod tests {
         assert_eq!(missing.preamp_db, 0.0);
     }
 
+    #[test]
+    fn eq_settings_deserialization_tolerates_bad_values_and_extra_gains() {
+        let s: EqSettings = serde_json::from_str(
+            r#"{
+                "preamp_db": " +3.5 ",
+                "gains": ["-2.5", 99, -99, "NaN", "inf", "-inf", true, null, [], {}, 123, 7],
+                "bypass": true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(s.preamp_db, 3.5);
+        assert_eq!(
+            s.gains,
+            [-2.5, 12.0, -12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert!(s.bypass);
+
+        // Non-array gains reset to flat; huge finite numbers cast to inf and
+        // sanitize to 0 dB instead of poisoning audio.
+        let s: EqSettings =
+            serde_json::from_str(r#"{"preamp_db": 1e308, "gains": {"0": 3}}"#).unwrap();
+        assert_eq!(s.preamp_db, 0.0);
+        assert_eq!(s.gains, [0.0; 10]);
+        assert!(!s.bypass);
+
+        let s: EqSettings = serde_json::from_str(r#"{"preamp_db": true, "gains": null}"#).unwrap();
+        assert_eq!(s, EqSettings::default());
+
+        let s: EqSettings = serde_json::from_str(r#"{"gains":[1e308,"  ",4]}"#).unwrap();
+        assert_eq!(s.gains[0], 0.0);
+        assert_eq!(s.gains[1], 0.0);
+        assert_eq!(s.gains[2], 4.0);
+        assert_eq!(s.gains[3], 0.0);
+
+        // Entirely missing fields fall back to defaults.
+        let s: EqSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, EqSettings::default());
+    }
+
+    #[derive(serde::Deserialize)]
+    struct PresetList {
+        #[serde(default, deserialize_with = "crate::eq::de_custom_presets")]
+        presets: Vec<CustomPreset>,
+    }
+
+    #[test]
+    fn custom_preset_list_deserialization_skips_broken_entries_and_sanitizes() {
+        let list: PresetList = serde_json::from_str(
+            r#"{
+                "presets": [
+                    {"name": 123, "gains": [1, "NaN", 99], "preamp_db": "2.5"},
+                    {"name": "   ", "gains": [], "preamp_db": 0},
+                    {"name": "Valid", "gains": "bad", "preamp_db": 100},
+                    "not-an-object",
+                    null,
+                    {"gains": [1.0], "preamp_db": 1.0},
+                    {"name": null, "gains": [], "preamp_db": 0},
+                    {"name": ["x"], "gains": [1.0]}
+                ]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(list.presets.len(), 2);
+        assert_eq!(list.presets[0].name, "123");
+        assert_eq!(list.presets[0].preamp_db, 2.5);
+        assert_eq!(
+            list.presets[0].gains,
+            [1.0, 0.0, 12.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(list.presets[1].name, "Valid");
+        assert_eq!(list.presets[1].gains, [0.0; 10]);
+        assert_eq!(list.presets[1].preamp_db, 12.0);
+
+        for raw in [
+            r#"{"presets": null}"#,
+            r#"{"presets": {"name": "x"}}"#,
+            r#"{"presets": "nope"}"#,
+            r#"{}"#,
+        ] {
+            let list: PresetList = serde_json::from_str(raw).unwrap();
+            assert!(list.presets.is_empty(), "expected empty for {raw}");
+        }
+    }
+
+    #[test]
+    fn sanitizer_is_finite_bounded_and_idempotent_for_arbitrary_bits() {
+        let mut seed: u32 = 0x1234_5678;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        let mut values = vec![
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            12.0001,
+            -12.0001,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+        ];
+        for _ in 0..500 {
+            values.push(f32::from_bits(next()));
+        }
+        for v in values {
+            let s = EqSettings {
+                preamp_db: v,
+                gains: [v; 10],
+                bypass: true,
+            }
+            .sanitized();
+            assert!(s.bypass);
+            assert!(s.preamp_db.is_finite());
+            assert!((-12.0..=12.0).contains(&s.preamp_db));
+            for g in s.gains {
+                assert!(g.is_finite());
+                assert!((-12.0..=12.0).contains(&g));
+                assert_eq!(g, s.preamp_db);
+            }
+            assert_eq!(s, s.sanitized());
+            if !v.is_finite() {
+                assert_eq!(s.preamp_db, 0.0);
+            }
+
+            let p = CustomPreset {
+                name: "n".to_string(),
+                gains: [v; 10],
+                preamp_db: v,
+            }
+            .sanitized();
+            let p2 = p.clone().sanitized();
+            assert_eq!(p.name, p2.name);
+            assert_eq!(p.gains, p2.gains);
+            assert_eq!(p.preamp_db, p2.preamp_db);
+            assert!(p.preamp_db.is_finite());
+            assert!((-12.0..=12.0).contains(&p.preamp_db));
+            assert!(
+                p.gains
+                    .iter()
+                    .all(|g| g.is_finite() && (-12.0..=12.0).contains(g))
+            );
+        }
+        // Exact bounds are preserved; just outside clamps to the bound.
+        let bound = EqSettings {
+            preamp_db: 12.0,
+            gains: [-12.0; 10],
+            bypass: false,
+        }
+        .sanitized();
+        assert_eq!(bound.preamp_db, 12.0);
+        assert_eq!(bound.gains, [-12.0; 10]);
+    }
+
+    #[test]
+    fn biquad_coefficients_are_stable_and_runs_stay_finite() {
+        for &freq in &BAND_FREQS {
+            for gain in [-12.0, -6.0, -0.1, 0.0, 0.1, 6.0, 12.0] {
+                let mut b = Biquad::peaking(freq, gain);
+                assert!(b.b0.is_finite());
+                assert!(b.b2.is_finite());
+                assert!(b.a1.is_finite());
+                assert!(b.a2.is_finite());
+                // Second-order Schur stability for the denominator.
+                assert!(b.a2.abs() < 1.0, "a2 {} at {freq}Hz {gain}dB", b.a2);
+                assert!(1.0 + b.a1 + b.a2 > 0.0);
+                assert!(1.0 - b.a1 + b.a2 > 0.0);
+                // Peaking filters have unity DC gain (b1 == a1 by construction).
+                let dc = (b.b0 + b.a1 + b.b2) / (1.0 + b.a1 + b.a2);
+                assert!((dc - 1.0).abs() < 1e-9, "dc gain {dc}");
+                assert_eq!(b.state, [(0.0, 0.0); NUM_CHANNELS]);
+
+                // Impulse on channel 0 only: finite, decaying state, and
+                // channel 1 remains untouched (no channel cross-talk).
+                for n in 0..512 {
+                    let mut frame = [if n == 0 { 1.0 } else { 0.0 }, 0.0];
+                    b.run2(&mut frame);
+                    assert!(frame[0].is_finite());
+                    assert_eq!(frame[1], 0.0);
+                }
+                let tail = b.state.map(|(s1, s2)| s1.abs().max(s2.abs()));
+                assert!(tail.iter().all(|v| v.is_finite() && *v < 10.0));
+            }
+        }
+    }
+
+    #[test]
+    fn extreme_noise_through_all_bands_is_finite_and_clamped() {
+        let mut seed: u32 = 0x9e37_79b9;
+        let noise: Vec<f64> = (0..2048)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as f64 / u32::MAX as f64) * 4.0 - 2.0
+            })
+            .collect();
+        let mut alternating = [0.0f32; 10];
+        for (i, g) in alternating.iter_mut().enumerate() {
+            *g = if i % 2 == 0 { 12.0 } else { -12.0 };
+        }
+        for gains in [[12.0f32; 10], [-12.0; 10], alternating] {
+            for preamp_db in [-12.0f32, 0.0, 12.0] {
+                let out = run_through(
+                    EqSettings {
+                        preamp_db,
+                        gains,
+                        bypass: false,
+                    },
+                    &noise,
+                );
+                assert_eq!(out.len(), noise.len() * NUM_CHANNELS);
+                assert!(
+                    out.iter()
+                        .all(|s| s.is_finite() && (-1.0..=1.0).contains(s)),
+                    "non-finite/unclamped output for preamp {preamp_db}, gains {gains:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn flat_identity_and_preamp_only_paths_are_exact() {
+        // Flat settings skip processing entirely, so even out-of-range samples
+        // pass through bit-exactly (no clamp, no state).
+        let input = [2.5, -3.25, 0.0, 1.0e9, -1.0e-9];
+        let out = run_through(EqSettings::default(), &input);
+        let expected: Vec<f64> = input.iter().flat_map(|s| [*s, *s]).collect();
+        assert_eq!(out, expected);
+
+        // Preamp-only with no active bands scales and clamps exactly.
+        let factor = 10f64.powf(6.0 / 20.0);
+        let input = [0.25, -0.5, 0.9];
+        let out = run_through(
+            EqSettings {
+                preamp_db: 6.0,
+                gains: [0.0; 10],
+                ..Default::default()
+            },
+            &input,
+        );
+        for (i, v) in input.iter().enumerate() {
+            let expected = (v * factor).clamp(-1.0, 1.0);
+            assert!((out[i * 2] - expected).abs() < 1e-12);
+            assert_eq!(out[i * 2], out[i * 2 + 1]);
+        }
+        // Positive preamp clips at +/-1.
+        let clipped = run_through(
+            EqSettings {
+                preamp_db: 12.0,
+                gains: [0.0; 10],
+                ..Default::default()
+            },
+            &[0.9, -0.9],
+        );
+        assert_eq!(clipped, vec![1.0, 1.0, -1.0, -1.0]);
+    }
+
+    #[test]
+    fn shared_settings_updates_and_bypass_are_applied_per_packet() {
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let eq = shared(&EqSettings::default());
+        let mut sink = EqSink::new(
+            Box::new(CaptureSink {
+                out: captured.clone(),
+            }),
+            eq.clone(),
+        );
+        let mut converter = Converter::new(None);
+        let baseline = vec![0.5, -0.5, 0.25, -0.25];
+        let packet = || AudioPacket::Samples(baseline.clone());
+
+        // First write loads the shared settings (flat) and is exact.
+        sink.write(packet(), &mut converter).unwrap();
+        assert_eq!(*captured.lock().unwrap(), baseline);
+
+        // Live mutation to a boosting curve takes effect on the next packet.
+        captured.lock().unwrap().clear();
+        {
+            let mut w = eq.write().unwrap();
+            *w = EqSettings {
+                preamp_db: 12.0,
+                gains: [12.0; 10],
+                bypass: false,
+            };
+        }
+        sink.write(packet(), &mut converter).unwrap();
+        let processed = captured.lock().unwrap().clone();
+        assert_eq!(processed.len(), baseline.len());
+        assert!(processed.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert_ne!(processed, baseline);
+
+        // Bypass wins even when raw shared values are NaN/infinite.
+        captured.lock().unwrap().clear();
+        {
+            let mut w = eq.write().unwrap();
+            *w = EqSettings {
+                preamp_db: f32::NAN,
+                gains: [f32::INFINITY; 10],
+                bypass: true,
+            };
+        }
+        sink.write(packet(), &mut converter).unwrap();
+        assert_eq!(*captured.lock().unwrap(), baseline);
+
+        // Unbypassed NaN/inf sanitizes to flat, so the output is exact rather
+        // than NaN.
+        captured.lock().unwrap().clear();
+        eq.write().unwrap().bypass = false;
+        sink.write(packet(), &mut converter).unwrap();
+        assert_eq!(*captured.lock().unwrap(), baseline);
+
+        // Returning an active curve to flat also returns to exact identity.
+        captured.lock().unwrap().clear();
+        *eq.write().unwrap() = EqSettings {
+            preamp_db: -6.0,
+            gains: [6.0; 10],
+            bypass: false,
+        };
+        sink.write(packet(), &mut converter).unwrap();
+        assert_ne!(*captured.lock().unwrap(), baseline);
+        captured.lock().unwrap().clear();
+        *eq.write().unwrap() = EqSettings::default();
+        sink.write(packet(), &mut converter).unwrap();
+        assert_eq!(*captured.lock().unwrap(), baseline);
+    }
+
     /// Throughput benchmark (not run in CI): feeds ~120s of stereo audio through
     /// the Rock preset in 1024-frame packets and reports the realtime multiple.
     /// Run: cargo test --release bench_eq_throughput -- --ignored --nocapture

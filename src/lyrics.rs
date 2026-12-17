@@ -145,6 +145,26 @@ fn format_delay(offset_ms: i64) -> String {
     format!("{:+.1}s", offset_ms as f32 / 1000.0)
 }
 
+fn next_lyric_offset(current: i32, delta: i32) -> i32 {
+    current
+        .saturating_add(delta)
+        .clamp(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS)
+}
+
+fn apply_track_offset_delta(
+    offsets: &mut std::collections::HashMap<String, i32>,
+    id: String,
+    delta: i32,
+) {
+    let current = offsets.get(&id).copied().unwrap_or(0);
+    let next = next_lyric_offset(current, delta);
+    if next == 0 {
+        offsets.remove(&id);
+    } else {
+        offsets.insert(id, next);
+    }
+}
+
 impl State {
     pub fn toggle_lyrics(&mut self) {
         self.lyrics.open = !self.lyrics.open;
@@ -361,26 +381,10 @@ impl State {
             let Some(id) = self.track_id_for_lyrics_offset() else {
                 return;
             };
-            let current = self
-                .settings
-                .lyrics_track_offsets
-                .get(&id)
-                .copied()
-                .unwrap_or(0);
-            let next = current
-                .saturating_add(delta_ms)
-                .clamp(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS);
-            if next == 0 {
-                self.settings.lyrics_track_offsets.remove(&id);
-            } else {
-                self.settings.lyrics_track_offsets.insert(id, next);
-            }
+            apply_track_offset_delta(&mut self.settings.lyrics_track_offsets, id, delta_ms);
         } else {
-            self.settings.lyrics_offset_ms = self
-                .settings
-                .lyrics_offset_ms
-                .saturating_add(delta_ms)
-                .clamp(-LYRIC_OFFSET_LIMIT_MS, LYRIC_OFFSET_LIMIT_MS);
+            self.settings.lyrics_offset_ms =
+                next_lyric_offset(self.settings.lyrics_offset_ms, delta_ms);
         }
         store::save_settings(&self.settings.clone());
         self.sync_lyric_active_to_offset();
@@ -1072,8 +1076,7 @@ fn next_lyric_clock(current: u64, raw: u64, playing: bool) -> u64 {
 /// Interpolated `[start, end]` millisecond window for a synced line: from its
 /// timestamp to the next distinct timestamp, or a character-based estimate for
 /// the final line.
-fn line_span(s: &State, index: usize) -> (u64, u64) {
-    let lines = &s.lyrics.lines;
+fn line_span_for(lines: &[LyricLine], duration_ms: u64, index: usize) -> (u64, u64) {
     let Some(line) = lines.get(index) else {
         return (0, 1);
     };
@@ -1088,14 +1091,8 @@ fn line_span(s: &State, index: usize) -> (u64, u64) {
         Some(t) if t.saturating_sub(start) > 12_000 => est.min(t),
         Some(t) => t,
         None => {
-            let duration = s
-                .playback
-                .snapshot
-                .as_ref()
-                .map(|snapshot| snapshot.duration_ms)
-                .unwrap_or(0);
-            if duration > start + 800 {
-                est.min(duration)
+            if duration_ms > start + 800 {
+                est.min(duration_ms)
             } else {
                 est
             }
@@ -1104,10 +1101,32 @@ fn line_span(s: &State, index: usize) -> (u64, u64) {
     (start, end.max(start + 1))
 }
 
-fn karaoke_progress(s: &State, index: usize) -> f32 {
-    let (start, end) = line_span(s, index);
-    let pos = shift_lyric_time(s.lyrics.clock_ms, lyric_offset_ms(s));
+fn karaoke_progress_for(
+    lines: &[LyricLine],
+    duration_ms: u64,
+    clock_ms: u64,
+    offset_ms: i64,
+    index: usize,
+) -> f32 {
+    let (start, end) = line_span_for(lines, duration_ms, index);
+    let pos = shift_lyric_time(clock_ms, offset_ms);
     ((pos.saturating_sub(start)) as f32 / (end - start) as f32).clamp(0.0, 1.0)
+}
+
+fn karaoke_progress(s: &State, index: usize) -> f32 {
+    let duration = s
+        .playback
+        .snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.duration_ms)
+        .unwrap_or(0);
+    karaoke_progress_for(
+        &s.lyrics.lines,
+        duration,
+        s.lyrics.clock_ms,
+        lyric_offset_ms(s),
+        index,
+    )
 }
 
 fn karaoke_unit_color(
@@ -1717,12 +1736,21 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::{
-        LyricsState, LyricsStatus, carry_lyrics_layout, format_delay, karaoke_chars_safe,
-        karaoke_unit_color, known_lyrics_source, lyric_vertical_padding, next_lyric_clock,
-        per_track_offset, retry_remaining_secs, shift_lyric_time, unshift_lyric_time,
+        KaraokeMode, LYRIC_OFFSET_LIMIT_MS, LyricLine, LyricsState, LyricsStatus,
+        apply_track_offset_delta, carry_lyrics_layout, format_delay, karaoke_chars_safe,
+        karaoke_mode, karaoke_progress_for, karaoke_unit_color, known_lyrics_source, line_span_for,
+        lyric_vertical_padding, next_lyric_clock, next_lyric_offset, per_track_offset,
+        retry_remaining_secs, shift_lyric_time, unshift_lyric_time,
     };
     use std::collections::HashMap;
     use std::time::{Duration, Instant};
+
+    fn lyric_line(t_ms: u32, text: &str) -> LyricLine {
+        LyricLine {
+            t_ms,
+            text: text.to_string(),
+        }
+    }
 
     #[test]
     fn karaoke_chars_restrict_to_simple_scripts() {
@@ -1851,5 +1879,318 @@ mod tests {
         assert_eq!(per_track_offset(&offsets, Some("track-a")), 250);
         assert_eq!(per_track_offset(&offsets, Some("track-b")), 0);
         assert_eq!(per_track_offset(&offsets, None), 0);
+    }
+
+    #[test]
+    fn lyric_clock_tolerance_boundary_and_saturation() {
+        // Exactly at the backwards-jitter tolerance the clock holds.
+        assert_eq!(next_lyric_clock(5_000, 4_000, true), 5_000);
+        // One millisecond beyond it is a real backwards seek and resyncs.
+        assert_eq!(next_lyric_clock(5_000, 3_999, true), 3_999);
+        // Forward reports always move the clock.
+        assert_eq!(next_lyric_clock(5_000, 5_001, true), 5_001);
+        // Paused playback follows every report, forward or backwards.
+        assert_eq!(next_lyric_clock(5_000, 4_000, false), 4_000);
+        assert_eq!(next_lyric_clock(5_000, 9_000, false), 9_000);
+        // Saturating arithmetic near u64::MAX never wraps/panics.
+        assert_eq!(next_lyric_clock(0, u64::MAX, true), u64::MAX);
+        // A drop from u64::MAX to 0 exceeds tolerance, so it resyncs.
+        assert_eq!(next_lyric_clock(u64::MAX, 0, true), 0);
+        assert_eq!(next_lyric_clock(u64::MAX, 0, false), 0);
+        assert_eq!(next_lyric_clock(u64::MAX - 500, u64::MAX, true), u64::MAX);
+        assert_eq!(next_lyric_clock(u64::MAX, u64::MAX, true), u64::MAX);
+    }
+
+    #[test]
+    fn offset_shifts_clamp_round_trip_and_saturate() {
+        for offset in [-10_000i64, -500, -1, 0, 1, 500, 10_000] {
+            for pos in (0..=20_000u64).step_by(500) {
+                let shifted = shift_lyric_time(pos, offset);
+                if offset >= 0 {
+                    assert_eq!(shifted, pos.saturating_sub(offset as u64));
+                } else {
+                    assert_eq!(shifted, pos.saturating_add(offset.unsigned_abs()));
+                }
+                // Without saturation, shift then unshift restores position.
+                if (offset >= 0 && pos >= offset as u64)
+                    || (offset < 0 && pos <= u64::MAX - offset.unsigned_abs())
+                {
+                    assert_eq!(unshift_lyric_time(shifted, offset), pos);
+                }
+            }
+        }
+        assert_eq!(shift_lyric_time(0, 10_000), 0);
+        assert_eq!(unshift_lyric_time(0, -10_000), 0);
+        assert_eq!(shift_lyric_time(u64::MAX, -10), u64::MAX);
+        assert_eq!(unshift_lyric_time(u64::MAX, 10), u64::MAX);
+        assert_eq!(shift_lyric_time(50, i64::MIN), 50 + (1u64 << 63));
+        assert_eq!(unshift_lyric_time(0, i64::MAX), i64::MAX as u64);
+    }
+
+    #[test]
+    fn lyric_offset_delta_clamps_at_limit_and_track_entries_cleanup() {
+        assert_eq!(LYRIC_OFFSET_LIMIT_MS, 10_000);
+        assert_eq!(next_lyric_offset(0, 500), 500);
+        assert_eq!(next_lyric_offset(500, -500), 0);
+        assert_eq!(next_lyric_offset(9_800, 500), 10_000);
+        assert_eq!(next_lyric_offset(10_000, 1), 10_000);
+        assert_eq!(next_lyric_offset(-9_800, -500), -10_000);
+        assert_eq!(next_lyric_offset(-10_000, -1), -10_000);
+        assert_eq!(next_lyric_offset(0, i32::MAX), 10_000);
+        assert_eq!(next_lyric_offset(0, i32::MIN), -10_000);
+        assert_eq!(next_lyric_offset(i32::MAX, i32::MAX), 10_000);
+        assert_eq!(next_lyric_offset(i32::MIN, i32::MIN), -10_000);
+
+        let mut offsets = HashMap::new();
+        apply_track_offset_delta(&mut offsets, "a".to_string(), 500);
+        assert_eq!(offsets.get("a"), Some(&500));
+        apply_track_offset_delta(&mut offsets, "a".to_string(), -200);
+        assert_eq!(offsets.get("a"), Some(&300));
+        // Returning to zero removes the override instead of storing zero.
+        apply_track_offset_delta(&mut offsets, "a".to_string(), -300);
+        assert!(!offsets.contains_key("a"));
+        assert_eq!(per_track_offset(&offsets, Some("a")), 0);
+        // Limits apply per track and stay stored once clamped.
+        apply_track_offset_delta(&mut offsets, "b".to_string(), 99_999);
+        assert_eq!(offsets.get("b"), Some(&10_000));
+        apply_track_offset_delta(&mut offsets, "b".to_string(), 500);
+        assert_eq!(offsets.get("b"), Some(&10_000));
+        apply_track_offset_delta(&mut offsets, "c".to_string(), -99_999);
+        assert_eq!(offsets.get("c"), Some(&-10_000));
+        apply_track_offset_delta(&mut offsets, "d".to_string(), 0);
+        assert!(!offsets.contains_key("d"));
+    }
+
+    #[test]
+    fn line_span_handles_duplicates_gaps_estimates_and_duration_clamps() {
+        let lines = vec![
+            lyric_line(1_000, "a"),
+            lyric_line(1_000, "dup"),
+            lyric_line(3_000, "b"),
+            lyric_line(20_000, "long"),
+        ];
+        // Next distinct timestamp (skipping duplicate at same start).
+        assert_eq!(line_span_for(&lines, 100_000, 0), (1_000, 3_000));
+        assert_eq!(line_span_for(&lines, 100_000, 1), (1_000, 3_000));
+        // A gap over 12s uses the character estimate (1 char -> 1.6s min).
+        assert_eq!(line_span_for(&lines, 100_000, 2), (3_000, 4_600));
+        // Final line uses estimate, capped by playback duration.
+        assert_eq!(line_span_for(&lines, 100_000, 3), (20_000, 21_600));
+        assert_eq!(line_span_for(&lines, 21_000, 3), (20_000, 21_000));
+        assert_eq!(line_span_for(&lines, 20_800, 3), (20_000, 21_600));
+        assert_eq!(line_span_for(&lines, 0, 3), (20_000, 21_600));
+        // Missing line index has a safe non-zero fallback span.
+        assert_eq!(line_span_for(&lines, 100_000, 4), (0, 1));
+
+        // Gap boundary is exactly 12_000ms (inclusive next timestamp).
+        assert_eq!(
+            line_span_for(&[lyric_line(0, "x"), lyric_line(12_000, "y")], 60_000, 0),
+            (0, 12_000)
+        );
+        // One ms over uses the estimate (min 1600ms).
+        assert_eq!(
+            line_span_for(&[lyric_line(0, "x"), lyric_line(12_001, "y")], 60_000, 0),
+            (0, 1_600)
+        );
+        // Long line estimate is capped at 8s.
+        let long = "a".repeat(100);
+        assert_eq!(
+            line_span_for(&[lyric_line(0, &long)], 60_000, 0),
+            (0, 8_000)
+        );
+        // Unicode scalar count, not UTF-8 byte length.
+        assert_eq!(
+            line_span_for(&[lyric_line(0, "曲曲")], 60_000, 0),
+            (0, 1_600)
+        );
+        // Duration clamp only applies when duration exceeds start + 800ms.
+        let single = [lyric_line(10_000, "x")];
+        assert_eq!(line_span_for(&single, 10_800, 0), (10_000, 11_600));
+        assert_eq!(line_span_for(&single, 10_801, 0), (10_000, 10_801));
+        // Out-of-order earlier timestamps are skipped in the next-distinct scan.
+        let unordered = [
+            lyric_line(5_000, "a"),
+            lyric_line(4_000, "b"),
+            lyric_line(6_000, "c"),
+        ];
+        assert_eq!(line_span_for(&unordered, 60_000, 0), (5_000, 6_000));
+    }
+
+    #[test]
+    fn karaoke_progress_clamps_and_respects_offsets() {
+        let lines = [lyric_line(10_000, "ab")];
+        // "ab" -> 2 chars -> estimate 1600ms, duration allows the estimate.
+        assert_eq!(line_span_for(&lines, 20_000, 0), (10_000, 11_600));
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 0, 0, 0), 0.0);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 9_999, 0, 0), 0.0);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 10_000, 0, 0), 0.0);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 10_800, 0, 0), 0.5);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 11_600, 0, 0), 1.0);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 99_000, 0, 0), 1.0);
+        // Positive delay makes lyric time lag: progress arrives later.
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 10_800, 500, 0), 0.1875);
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 10_300, 500, 0), 0.0);
+        // Negative delay advances lyric time.
+        assert_eq!(
+            karaoke_progress_for(&lines, 20_000, 10_800, -500, 0),
+            0.8125
+        );
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 11_100, -500, 0), 1.0);
+        // Missing index uses the safe fallback span and stays finite/clamped.
+        let missing = karaoke_progress_for(&lines, 20_000, 10_800, 0, 5);
+        assert!(missing.is_finite() && (0.0..=1.0).contains(&missing));
+        assert_eq!(karaoke_progress_for(&lines, 20_000, 0, 0, 5), 0.0);
+    }
+
+    #[test]
+    fn karaoke_script_classification_covers_range_boundaries() {
+        // Safe scripts: ASCII, Latin-extended, Cyrillic, CJK, Hangul, fullwidth.
+        let max_line = [
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(15),
+        ]
+        .join(" ");
+        assert_eq!(max_line.chars().count(), 140);
+        let max_word = "x".repeat(24);
+        for safe in [
+            "",
+            "ASCII words 123",
+            "\u{00a0}\u{024f}",
+            "\u{0370}\u{04ff}",
+            "\u{2000}\u{206f}",
+            "\u{3000}\u{30ff}",
+            "\u{4e00}\u{9fff}",
+            "\u{ac00}\u{d7af}",
+            "\u{ff01}\u{ff5e}",
+            max_line.as_str(),
+            max_word.as_str(),
+        ] {
+            assert!(karaoke_chars_safe(safe), "expected chars mode for {safe:?}");
+            assert_eq!(karaoke_mode(safe), KaraokeMode::Chars);
+        }
+        // Unsafe scripts/marks/gaps or length limits fall back to word units.
+        let over_line = [
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(24),
+            "a".repeat(16),
+        ]
+        .join(" ");
+        assert_eq!(over_line.chars().count(), 141);
+        let over_word = "x".repeat(25);
+        for unsafe_line in [
+            "\u{0250}",
+            "\u{036f}",
+            "\u{0500}",
+            "\u{2070}",
+            "\u{2fff}",
+            "\u{3100}",
+            "\u{4dff}",
+            "\u{a000}",
+            "\u{abff}",
+            "\u{d7b0}",
+            "\u{ff00}",
+            "\u{ff5f}",
+            "\u{009f}",
+            "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+            "\u{939}\u{92e}\u{938}\u{94d}\u{924}\u{947}",
+            "e\u{0301}clair",
+            "😀",
+            over_line.as_str(),
+            over_word.as_str(),
+        ] {
+            assert!(
+                !karaoke_chars_safe(unsafe_line),
+                "expected words mode for {unsafe_line:?}"
+            );
+            assert_eq!(karaoke_mode(unsafe_line), KaraokeMode::Words);
+        }
+        // Per-word length limit: a 25-char word even with spaces is unsafe.
+        assert!(!karaoke_chars_safe("short 1234567890123456789012345"));
+        assert!(karaoke_chars_safe("short 123456789012345678901234"));
+        assert_eq!(
+            karaoke_mode("short 1234567890123456789012345"),
+            KaraokeMode::Words
+        );
+    }
+
+    #[test]
+    fn karaoke_unit_colors_cover_boundaries_and_degenerate_totals() {
+        let unsung = rune::Color::BLACK;
+        let sung = rune::Color::WHITE;
+        // No units -> always unsung.
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.5, 0, 0), unsung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 1.0, 3, 0), unsung);
+        // Progress <= 0 -> all unsung; progress >= 1 -> all sung.
+        for i in 0..4 {
+            assert_eq!(karaoke_unit_color(unsung, sung, 0.0, i, 4), unsung);
+            assert_eq!(karaoke_unit_color(unsung, sung, -0.5, i, 4), unsung);
+            assert_eq!(karaoke_unit_color(unsung, sung, 1.0, i, 4), sung);
+            assert_eq!(karaoke_unit_color(unsung, sung, 1.5, i, 4), sung);
+        }
+        // Exact slot boundaries: fractional 1/total fills exactly unit 0.
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.25, 0, 4), sung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.25, 1, 4), unsung);
+        // Slot at exactly 1 is fully sung; slot at 0 stays unsung.
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.75, 2, 4), sung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.75, 3, 4), unsung);
+        // Out-of-range index resolves by the same slot math without panic.
+        assert_eq!(karaoke_unit_color(unsung, sung, 0.5, 9, 4), unsung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 2.0, 9, 4), unsung);
+        assert_eq!(karaoke_unit_color(unsung, sung, 4.0, 9, 4), sung);
+        // Partial slot mixes endpoints.
+        let mid = karaoke_unit_color(unsung, sung, 0.375, 1, 4);
+        assert!(mid.r > 0.0 && mid.r < 1.0);
+        assert_eq!(mid.g, mid.r);
+        assert_eq!(mid.b, mid.r);
+        // Mixing identical colors stays exact.
+        let same = karaoke_unit_color(unsung, unsung, 0.375, 1, 4);
+        assert_eq!((same.r, same.g, same.b), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn lyric_padding_and_source_edges() {
+        // Full mode uses larger base padding and per-line height.
+        assert_eq!(lyric_vertical_padding(true, false, 0.0), (110.0, 140.0));
+        assert_eq!(lyric_vertical_padding(true, true, 0.0), (110.0, 140.0));
+        // Center padding grows linearly with viewport height and never shrinks
+        // below the base padding.
+        assert_eq!(lyric_vertical_padding(false, true, 100.0), (96.0, 120.0));
+        assert_eq!(lyric_vertical_padding(false, true, 800.0), (385.0, 385.0));
+        assert_eq!(
+            lyric_vertical_padding(true, true, 1000.0),
+            ((1000.0 - 38.0) / 2.0, (1000.0 - 38.0) / 2.0)
+        );
+        for status in [
+            LyricsStatus::Idle,
+            LyricsStatus::Loading,
+            LyricsStatus::Ready,
+            LyricsStatus::Unavailable,
+            LyricsStatus::Error,
+        ] {
+            let source = known_lyrics_source(status, "  LRCLIB  ");
+            if status == LyricsStatus::Ready {
+                assert_eq!(source, Some("LRCLIB"));
+            } else {
+                assert_eq!(source, None);
+            }
+        }
+        assert_eq!(known_lyrics_source(LyricsStatus::Ready, " \t "), None);
+        assert_eq!(retry_remaining_secs(None, Instant::now()), None);
+        let now = Instant::now();
+        assert_eq!(
+            retry_remaining_secs(Some(now + Duration::from_millis(1)), now),
+            Some(1)
+        );
+        assert_eq!(
+            retry_remaining_secs(Some(now + Duration::from_millis(1_001)), now),
+            Some(2)
+        );
     }
 }
