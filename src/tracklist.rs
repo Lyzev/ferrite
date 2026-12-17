@@ -209,12 +209,11 @@ fn track_row(
     let id = tr.id.clone();
     let uri = tr.uri.clone();
     let title = tr.title.clone();
-    let artist = if tr.played_at_label.is_empty() {
-        tr.artist.clone()
-    } else {
-        format!("{} \u{00b7} {}", tr.artist, tr.played_at_label)
-    };
+    let artist = tr.artist.clone();
+    let played_label = tr.played_at_label.clone();
+    let artist_id = tr.artist_id.clone();
     let album_title = tr.album_title.clone();
+    let album_id = tr.album_id.clone();
     let duration = fmt_duration(tr.duration_ms);
     let art = tr.art(64).and_then(|u| s.art.image(&u).cloned());
     let art_ready = art.is_some();
@@ -255,7 +254,10 @@ fn track_row(
                 t.dark,
                 title.clone(),
                 artist.clone(),
+                played_label.clone(),
+                artist_id.clone(),
                 album_title.clone(),
+                album_id.clone(),
                 duration.clone(),
                 art_url,
             ),
@@ -392,9 +394,99 @@ fn track_row(
             } else {
                 el().size(32.0, 32.0)
             };
+            let artist_link: El = if artist_id.is_empty() {
+                text(artist.clone())
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .single_line()
+                    .truncate()
+            } else {
+                let aid = artist_id.clone();
+                el().key("artist-link")
+                    .role("button")
+                    .label(format!("View artist {artist}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .radius(4.0)
+                    .px(4.0)
+                    .py(1.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .hover(t.raised)
+                    .child(
+                        text(artist.clone())
+                            .font(ty::ROW_SECONDARY)
+                            .color(t.text_secondary)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        if tx.press_clicks() > 1 || tx.key_repeat() {
+                            return;
+                        }
+                        s.open_artist(aid.clone());
+                    })
+            };
+            let mut artist_row = row().w_full().min_w(0.0).center_y().child(artist_link);
+            if !played_label.is_empty() {
+                artist_row = artist_row.child(
+                    text(format!("\u{00b7} {played_label}"))
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_faint)
+                        .single_line(),
+                );
+            }
+            let album_el: El = if !show_album {
+                el()
+            } else if album_id.is_empty() {
+                text(album_title.clone())
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary)
+                    .grow(1.0)
+                    .min_w(120.0)
+                    .single_line()
+                    .truncate()
+            } else {
+                let aid = album_id.clone();
+                el().key("album-link")
+                    .role("button")
+                    .label(format!("View album {album_title}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
+                    .cursor(rune::Cursor::Pointer)
+                    .radius(4.0)
+                    .px(4.0)
+                    .py(1.0)
+                    .grow(1.0)
+                    .min_w(120.0)
+                    .hover(t.raised)
+                    .child(
+                        text(album_title.clone())
+                            .font(ty::ROW_SECONDARY)
+                            .color(t.text_secondary)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        if tx.press_clicks() > 1 || tx.key_repeat() {
+                            return;
+                        }
+                        s.open_album(aid.clone());
+                    })
+            };
+            let row_artist_label = if played_label.is_empty() {
+                artist.clone()
+            } else {
+                format!("{artist} \u{00b7} {played_label}")
+            };
             let mut row_el = row()
                 .role("option")
-                .label(format!("{title} — {artist}{suffix}"))
+                .label(format!("{title} — {row_artist_label}{suffix}"))
                 .checked(is_selected)
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
@@ -490,25 +582,9 @@ fn track_row(
                                 .single_line()
                                 .truncate(),
                         )
-                        .child(
-                            text(artist.clone())
-                                .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary)
-                                .single_line()
-                                .truncate(),
-                        ),
+                        .child(artist_row),
                 )
-                .child(if show_album {
-                    text(album_title.clone())
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary)
-                        .grow(1.0)
-                        .min_w(120.0)
-                        .single_line()
-                        .truncate()
-                } else {
-                    el()
-                })
+                .child(album_el)
                 .child(heart)
                 .child(
                     row().w(52.0).justify_end().child(
