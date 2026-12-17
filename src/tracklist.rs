@@ -427,7 +427,8 @@ fn track_row(
                     .press_on_return()
                     .focus_ring(2.0, 2.0, t.accent)
                     .cursor(rune::Cursor::Pointer)
-                    .grow(1.0)
+                    .w_fit()
+                    .max_w_full()
                     .min_w(0.0)
                     .child(label_el)
                     .on_hover_change(move |s: &mut State, inside, _tx| {
@@ -444,7 +445,12 @@ fn track_row(
                         s.open_artist(aid.clone());
                     })
             };
-            let mut artist_row = row().w_full().min_w(0.0).center_y().child(artist_link);
+            let mut artist_row = row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .gap(4.0)
+                .child(artist_link);
             if !played_label.is_empty() {
                 artist_row = artist_row.child(
                     text(format!("\u{00b7} {played_label}"))
