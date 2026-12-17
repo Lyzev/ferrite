@@ -404,6 +404,15 @@ fn track_row(
                     .truncate()
             } else {
                 let aid = artist_id.clone();
+                let mut label_el = text(artist.clone())
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary)
+                    .single_line()
+                    .truncate();
+                if is_hovered {
+                    label_el =
+                        label_el.text_decoration(rune::TextDecoration::underline(0..artist.len()));
+                }
                 el().key("artist-link")
                     .role("button")
                     .label(format!("View artist {artist}"))
@@ -411,19 +420,9 @@ fn track_row(
                     .press_on_return()
                     .focus_ring(2.0, 2.0, t.accent)
                     .cursor(rune::Cursor::Pointer)
-                    .radius(4.0)
-                    .px(4.0)
-                    .py(1.0)
                     .grow(1.0)
                     .min_w(0.0)
-                    .hover(t.raised)
-                    .child(
-                        text(artist.clone())
-                            .font(ty::ROW_SECONDARY)
-                            .color(t.text_secondary)
-                            .single_line()
-                            .truncate(),
-                    )
+                    .child(label_el)
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         if tx.press_clicks() > 1 || tx.key_repeat() {
                             return;
@@ -452,6 +451,15 @@ fn track_row(
                     .truncate()
             } else {
                 let aid = album_id.clone();
+                let mut label_el = text(album_title.clone())
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary)
+                    .single_line()
+                    .truncate();
+                if is_hovered {
+                    label_el = label_el
+                        .text_decoration(rune::TextDecoration::underline(0..album_title.len()));
+                }
                 el().key("album-link")
                     .role("button")
                     .label(format!("View album {album_title}"))
@@ -459,19 +467,9 @@ fn track_row(
                     .press_on_return()
                     .focus_ring(2.0, 2.0, t.accent)
                     .cursor(rune::Cursor::Pointer)
-                    .radius(4.0)
-                    .px(4.0)
-                    .py(1.0)
                     .grow(1.0)
                     .min_w(120.0)
-                    .hover(t.raised)
-                    .child(
-                        text(album_title.clone())
-                            .font(ty::ROW_SECONDARY)
-                            .color(t.text_secondary)
-                            .single_line()
-                            .truncate(),
-                    )
+                    .child(label_el)
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         if tx.press_clicks() > 1 || tx.key_repeat() {
                             return;
