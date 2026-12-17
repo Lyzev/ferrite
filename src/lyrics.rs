@@ -71,6 +71,13 @@ pub struct LyricsState {
     /// Last measured height of the lyrics scroll viewport, used to pad the
     /// list so even the first and last lines can sit at its vertical centre.
     pub viewport_h: std::cell::Cell<f32>,
+    /// Track whose cover/backdrop/lyrics are currently displayed. In smooth
+    /// full-window mode this stays on the previous song while the next song's
+    /// lyrics load, then flips in one animated commit.
+    pub display_track: Option<TrackRow>,
+    /// Track currently loading in the background while the previous song's
+    /// lyrics remain visible for the transition.
+    pub loading_track: Option<TrackRow>,
 }
 
 /// Backwards player-position jumps up to this size are treated as event
@@ -369,9 +376,9 @@ impl State {
         };
         let art_url = track.art(640);
         let track_id = track.id.clone();
-        let title = track.title;
-        let artist = track.artist;
-        let album = track.album_title;
+        let title = track.title.clone();
+        let artist = track.artist.clone();
+        let album = track.album_title.clone();
         let duration_ms = track.duration_ms;
         let open = self.lyrics.open;
         let full = self.lyrics.full;
@@ -390,25 +397,47 @@ impl State {
                 instrumental: doc.instrumental,
                 source: doc.source,
                 lines: doc.lines,
+                display_track: Some(track),
                 ..Default::default()
             };
             self.version += 1;
             return;
         }
-        self.lyrics = LyricsState {
-            open,
-            full,
-            track_id: Some(track_id.clone()),
-            status: LyricsStatus::Loading,
-            ..Default::default()
-        };
+        let has_display = self.lyrics.track_id.is_some()
+            && self.lyrics.status != LyricsStatus::Idle
+            && self.lyrics.display_track.is_some();
+        let hold_previous = has_display
+            && full
+            && self.settings.lyrics_track_transition
+            && !self.reduce_motion.get();
+        if hold_previous {
+            // Keep the previous song on screen with its own cover/backdrop
+            // while the next song's lyrics are fetched; the visual key only
+            // flips when the outcome lands, so the whole full-window stage
+            // crossfades directly from one song to the next.
+            self.lyrics.loading_track = Some(track.clone());
+        } else {
+            self.lyrics = LyricsState {
+                open,
+                full,
+                track_id: Some(track_id.clone()),
+                status: LyricsStatus::Loading,
+                display_track: Some(track.clone()),
+                ..Default::default()
+            };
+        }
+        let track_id_for_landing = track_id.clone();
+        let display_track = track.clone();
         let _ = rune::task::spawn("ferrite-lyrics", move || {
             let outcome = sources::load_lyrics(&track_id, &title, &artist, &album, duration_ms);
-            handle.update_if(move |s, _| {
+            handle.update_if(move |s, tx| {
                 if s.session != session || s.lyrics_seq != seq {
                     return false;
                 }
                 s.lyrics.cooldown_until = None;
+                s.lyrics.loading_track = None;
+                s.lyrics.track_id = Some(track_id_for_landing.clone());
+                s.lyrics.display_track = Some(display_track.clone());
                 match outcome {
                     FetchOutcome::Doc(doc) => {
                         s.lyrics.status = LyricsStatus::Ready;
@@ -422,10 +451,12 @@ impl State {
                     FetchOutcome::Unavailable => {
                         s.lyrics.status = LyricsStatus::Unavailable;
                         s.lyrics.lines.clear();
+                        s.lyrics.active = None;
                         s.lyrics.error = None;
                     }
                     FetchOutcome::RateLimited(secs) => {
                         s.lyrics.status = LyricsStatus::Error;
+                        s.lyrics.active = None;
                         s.lyrics.error = Some(
                             "Lyrics service is busy \u{2014} retrying shortly\u{2026}".to_string(),
                         );
@@ -433,10 +464,14 @@ impl State {
                     }
                     FetchOutcome::Error(msg) => {
                         s.lyrics.status = LyricsStatus::Error;
+                        s.lyrics.active = None;
                         s.lyrics.error = Some(msg);
                     }
                 }
                 s.version += 1;
+                if s.lyrics.full && s.settings.lyrics_track_transition && !s.reduce_motion.get() {
+                    tx.animated();
+                }
                 true
             });
         });
@@ -525,23 +560,42 @@ impl State {
         // metadata asynchronously. Querying providers with an empty title/artist
         // would cache "unavailable" for the real track, so wait for hydration.
         if track.title.trim().is_empty() || track.artist.trim().is_empty() {
-            if self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle {
+            let hold_previous = self.lyrics.full
+                && self.settings.lyrics_track_transition
+                && !self.reduce_motion.get()
+                && self.lyrics.track_id.is_some()
+                && self.lyrics.status != LyricsStatus::Idle
+                && self.lyrics.display_track.is_some();
+            if !hold_previous
+                && (self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle)
+            {
                 self.reset_lyrics();
                 changed = true;
             }
             return LyricsPoll { changed, animate };
         }
+        let loading_this = self
+            .lyrics
+            .loading_track
+            .as_ref()
+            .is_some_and(|t| t.id == track.id);
         let track_changed = self.lyrics.track_id.as_deref() != Some(track.id.as_str());
-        if (track_changed || self.lyrics.status == LyricsStatus::Idle)
+        if !loading_this
+            && (track_changed || self.lyrics.status == LyricsStatus::Idle)
             && self.lyrics.cooldown_until.is_none()
         {
             self.start_lyrics_fetch(track);
+            let animate_stage = self.lyrics.full
+                && self.settings.lyrics_track_transition
+                && !self.reduce_motion.get()
+                && self.lyrics.loading_track.is_none();
             return LyricsPoll {
                 changed: true,
-                animate: false,
+                animate: animate_stage,
             };
         }
-        if self.lyrics.status == LyricsStatus::Ready
+        if self.lyrics.loading_track.is_none()
+            && self.lyrics.status == LyricsStatus::Ready
             && self.lyrics.synced
             && !self.lyrics.lines.is_empty()
         {
@@ -1168,7 +1222,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             } else {
                 list = list.max_w(760.0);
             }
-            let clickable = s.lyrics.synced;
+            let clickable = s.lyrics.synced && s.lyrics.loading_track.is_none();
             let glow_active = s.settings.lyrics_glow_active;
             let animate_active = s.settings.lyrics_animate_active && !s.reduce_motion.get();
             for (i, line) in s.lyrics.lines.iter().enumerate() {
@@ -1528,7 +1582,15 @@ fn full_song_transition(s: &State) -> (Transition, f32, bool) {
 
 pub fn panel(s: &State, t: &Theme) -> El {
     let full = s.lyrics.full;
-    let art = s.playback.track().and_then(|tr| art_pixels(s, tr));
+    let art_track = if full {
+        s.lyrics
+            .display_track
+            .as_ref()
+            .or_else(|| s.playback.track())
+    } else {
+        s.playback.track()
+    };
+    let art = art_track.and_then(|tr| art_pixels(s, tr));
     let full_toggle = widgets::icon_btn_state(
         if full {
             &icons::COLLAPSE
@@ -1611,15 +1673,21 @@ pub fn panel(s: &State, t: &Theme) -> El {
         header_inner
     };
     if full {
-        let track_key = s
-            .playback
-            .track()
-            .map(|tr| tr.id.as_str())
-            .or(s.lyrics.track_id.as_deref())
-            .unwrap_or("none");
+        let track_key = s.lyrics.track_id.as_deref().unwrap_or("none");
+        let status_key = match s.lyrics.status {
+            LyricsStatus::Idle => "idle",
+            LyricsStatus::Loading => "loading",
+            LyricsStatus::Ready => "ready",
+            LyricsStatus::Unavailable => "unavailable",
+            LyricsStatus::Error => "error",
+        };
         let (tr, secs, animate) = full_song_transition(s);
         let mut song = col()
-            .key(format!("lyrics-full-song-{track_key}"))
+            .key(format!(
+                "lyrics-full-song-{track_key}-{status_key}-{}-{}",
+                s.lyrics.lines.len(),
+                u8::from(s.lyrics.instrumental)
+            ))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .w_full()
             .h_full()
