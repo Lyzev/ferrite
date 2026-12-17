@@ -200,6 +200,10 @@ fn track_row(
         .hovered_id
         .as_ref()
         .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
+    let artist_hover_key = format!("{scope}|{}#{index}|artist", tr.id);
+    let album_hover_key = format!("{scope}|{}#{index}|album", tr.id);
+    let artist_hovered = s.hovered_link.as_deref() == Some(artist_hover_key.as_str());
+    let album_hovered = s.hovered_link.as_deref() == Some(album_hover_key.as_str());
     let is_focused = s
         .focused_row
         .as_ref()
@@ -258,6 +262,8 @@ fn track_row(
                 artist_id.clone(),
                 album_title.clone(),
                 album_id.clone(),
+                artist_hovered,
+                album_hovered,
                 duration.clone(),
                 art_url,
             ),
@@ -409,10 +415,11 @@ fn track_row(
                     .color(t.text_secondary)
                     .single_line()
                     .truncate();
-                if is_hovered {
+                if artist_hovered {
                     label_el =
                         label_el.text_decoration(rune::TextDecoration::underline(0..artist.len()));
                 }
+                let hover_key = artist_hover_key.clone();
                 el().key("artist-link")
                     .role("button")
                     .label(format!("View artist {artist}"))
@@ -423,6 +430,13 @@ fn track_row(
                     .grow(1.0)
                     .min_w(0.0)
                     .child(label_el)
+                    .on_hover_change(move |s: &mut State, inside, _tx| {
+                        if inside {
+                            s.hovered_link = Some(hover_key.clone());
+                        } else if s.hovered_link.as_deref() == Some(hover_key.as_str()) {
+                            s.hovered_link = None;
+                        }
+                    })
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         if tx.press_clicks() > 1 || tx.key_repeat() {
                             return;
@@ -456,10 +470,11 @@ fn track_row(
                     .color(t.text_secondary)
                     .single_line()
                     .truncate();
-                if is_hovered {
+                if album_hovered {
                     label_el = label_el
                         .text_decoration(rune::TextDecoration::underline(0..album_title.len()));
                 }
+                let hover_key = album_hover_key.clone();
                 el().key("album-link")
                     .role("button")
                     .label(format!("View album {album_title}"))
@@ -470,6 +485,13 @@ fn track_row(
                     .grow(1.0)
                     .min_w(120.0)
                     .child(label_el)
+                    .on_hover_change(move |s: &mut State, inside, _tx| {
+                        if inside {
+                            s.hovered_link = Some(hover_key.clone());
+                        } else if s.hovered_link.as_deref() == Some(hover_key.as_str()) {
+                            s.hovered_link = None;
+                        }
+                    })
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
                         if tx.press_clicks() > 1 || tx.key_repeat() {
                             return;
