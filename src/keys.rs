@@ -89,6 +89,8 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 // those own Enter/Space via element activation.
                 && !p.contains("/play-")
                 && !p.ends_with("/like")
+                && !p.ends_with("/artist-link")
+                && !p.ends_with("/album-link")
         })
     });
     if row_active
