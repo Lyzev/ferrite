@@ -40,9 +40,10 @@ pub(crate) fn context_play_button(
         .key("context-play")
         .focusable(true)
         .press_on_return()
+        .help(label.to_string())
         .focus_ring(2.0, 2.0, t.accent)
-        .size(48.0, 48.0)
-        .radius(24.0)
+        .size(56.0, 56.0)
+        .radius(28.0)
         .center();
     if disabled {
         return base
@@ -51,7 +52,7 @@ pub(crate) fn context_play_button(
             .checked(false)
             .fill(t.hover)
             .disabled(true)
-            .child(icon(&crate::icons::PLAY, 24.0).color(t.text_faint));
+            .child(icon(&crate::icons::PLAY, 26.0).color(t.text_faint.alpha(0.55)));
     }
     let is_this = s
         .playback
@@ -75,10 +76,10 @@ pub(crate) fn context_play_button(
             .focusable(true)
             .fill(t.accent)
             .cursor(rune::Cursor::Pointer)
-            .hover(t.accent)
+            .hover(t.accent_hover)
             .child(
                 rune_kit::Loader::new()
-                    .size(24.0)
+                    .size(26.0)
                     .essential(true)
                     .color(t.accent_ink)
                     .build(&k),
@@ -93,8 +94,8 @@ pub(crate) fn context_play_button(
             .focusable(true)
             .fill(t.accent)
             .cursor(rune::Cursor::Pointer)
-            .hover(t.accent)
-            .child(icon(&crate::icons::PAUSE, 24.0).color(t.accent_ink))
+            .hover(t.accent_hover)
+            .child(icon(&crate::icons::PAUSE, 26.0).color(t.accent_ink))
             .on_press(|s: &mut State| s.pause());
     }
     if is_this && has_track {
@@ -105,8 +106,8 @@ pub(crate) fn context_play_button(
             .focusable(true)
             .fill(t.accent)
             .cursor(rune::Cursor::Pointer)
-            .hover(t.accent)
-            .child(icon(&crate::icons::PLAY, 24.0).color(t.accent_ink))
+            .hover(t.accent_hover)
+            .child(icon(&crate::icons::PLAY, 26.0).color(t.accent_ink))
             .on_press(|s: &mut State| s.play());
     }
     base.role("button")
@@ -115,8 +116,8 @@ pub(crate) fn context_play_button(
         .focusable(true)
         .fill(t.accent)
         .cursor(rune::Cursor::Pointer)
-        .hover(t.accent)
-        .child(icon(&crate::icons::PLAY, 24.0).color(t.accent_ink))
+        .hover(t.accent_hover)
+        .child(icon(&crate::icons::PLAY, 26.0).color(t.accent_ink))
         .on_press(move |s: &mut State| s.play_context(ctx.clone(), None))
 }
 
@@ -170,34 +171,75 @@ fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, bo
     }
 }
 
-fn detail_filter_bar(s: &State, t: &Theme, placeholder: &'static str) -> El {
-    let has_query = !s.detail_filter_input.text.is_empty();
-    let input = rune::text_input(&s.detail_filter_input, ty::BODY)
-        .key("detail-filter")
+fn detail_filter_bar(
+    s: &State,
+    t: &Theme,
+    placeholder: &'static str,
+    summary: Option<String>,
+) -> El {
+    let mut k = crate::theme::kit(t);
+    k.c.bg_base = t.raised;
+    k.c.border_base = t.border;
+    k.c.border_focus = t.accent;
+    k.c.text_base = t.text;
+    k.c.text_faint = t.text_faint;
+    k.c.icon_muted = t.text_faint;
+    k.c.hover = t.hover;
+    let mut field = rune_kit::TextInput::new(&s.detail_filter_input)
+        .placeholder(placeholder)
         .label(placeholder)
-        .single_line()
-        .placeholder(placeholder, t.text_faint)
-        .color(t.text)
-        .w(300.0)
-        .h(38.0)
-        .padding(10.0)
+        .leading_icon(&crate::icons::SEARCH)
+        .leading_icon_size(15.0);
+    if !s.detail_filter_input.text.is_empty() {
+        field = field.clear_button().clear_button_label("Clear search");
+    }
+    let input = field
+        .height(36.0)
+        .width(Some(300.0))
+        .on_edit(|s: &mut State| &mut s.detail_filter_input)
+        .on_change(|s: &mut State, _tx: &mut rune::Tx| s.on_detail_filter_change())
+        .build(&k)
+        .key("detail-filter");
+    let mut bar = row()
+        .key("detail-toolbar")
+        .w_full()
+        .pr(12.0)
+        .center_y()
+        .gap(10.0)
+        .child(el().grow(1.0));
+    if let Some(summary) = summary {
+        bar = bar.child(
+            text(summary)
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary)
+                .single_line()
+                .truncate(),
+        );
+    }
+    bar.child(input)
+}
+
+fn filter_clear_button(t: &Theme) -> El {
+    el().key("detail-filter-clear-empty")
+        .role("button")
+        .label("Clear search")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(34.0)
+        .px(14.0)
         .radius(8.0)
         .fill(t.raised)
         .border(1.0, t.border)
-        .on_edit(|s: &mut State| &mut s.detail_filter_input)
-        .on_input_change(|s: &mut State, _tx| s.on_detail_filter_change());
-    let mut bar = row().w_full().center_y().gap(6.0).child(input);
-    if has_query {
-        bar = bar.child(
-            widgets::icon_btn(&crate::icons::X, "Clear search", 32.0, t, false)
-                .key("detail-filter-clear")
-                .on_press(|s: &mut State| {
-                    s.detail_filter_input = rune::TextEdit::new("");
-                    s.version += 1;
-                }),
-        );
-    }
-    bar
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .child(text("Clear search").font(ty::ROW_TITLE).color(t.text))
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            s.detail_filter_input = rune::TextEdit::new("");
+            s.version += 1;
+            tx.focus("detail-filter", true);
+        })
 }
 
 fn detail_filter_empty(s: &State, t: &Theme, raw_query: &str, noun: &str, total: u32) -> El {
@@ -209,14 +251,55 @@ fn detail_filter_empty(s: &State, t: &Theme, raw_query: &str, noun: &str, total:
         .font(ty::BODY)
         .color(t.text_secondary);
     }
-    widgets::empty_block(
-        "No matches",
-        &format!(
-            "Nothing in this {} matches \u{201c}{raw_query}\u{201d}.",
-            noun
-        ),
-        t,
-    )
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(widgets::empty_block(
+            "No matches",
+            &format!(
+                "Nothing in this {} matches \u{201c}{raw_query}\u{201d}.",
+                noun
+            ),
+            t,
+        ))
+        .child(filter_clear_button(t))
+}
+
+fn playlist_pin_button(s: &State, t: &Theme, id: &str) -> El {
+    let pinned = s.is_playlist_pinned(id);
+    let pin_id = id.to_string();
+    let label = if pinned {
+        "Unpin playlist"
+    } else {
+        "Pin playlist"
+    };
+    el().key("detail-pin")
+        .role("button")
+        .label(label)
+        .help(label)
+        .checked(pinned)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .size(48.0, 48.0)
+        .radius(24.0)
+        .center()
+        .fill(if pinned { t.selected } else { t.raised })
+        .border(1.0, t.border)
+        .cursor(rune::Cursor::Pointer)
+        .hover(if pinned { t.selected_hover } else { t.hover })
+        .child(
+            icon(
+                if pinned {
+                    &crate::icons::PIN_FILLED
+                } else {
+                    &crate::icons::PIN
+                },
+                20.0,
+            )
+            .color(if pinned { t.accent } else { t.text_secondary }),
+        )
+        .on_press(move |s: &mut State| s.toggle_playlist_pin(&pin_id))
 }
 
 pub fn detail_page(s: &State, t: &Theme) -> El {
@@ -226,15 +309,15 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 row()
                     .gap(20.0)
                     .child(
-                        el().size(168.0, 168.0)
-                            .radius(if s.detail_is_artist { 84.0 } else { 8.0 })
+                        el().size(184.0, 184.0)
+                            .radius(if s.detail_is_artist { 92.0 } else { 10.0 })
                             .fill(t.art_placeholder)
                             .center()
                             .child(icon(&crate::icons::MUSIC, 48.0).color(t.text_faint)),
                     )
                     .child(
                         col()
-                            .h(168.0)
+                            .h(184.0)
                             .justify_end()
                             .gap(6.0)
                             .child(text("Loading…").font(ty::BODY).color(t.text_secondary)),
@@ -276,37 +359,39 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             };
             let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
             let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
-            let count_meta = if query.is_empty() {
-                plural(*total, "track", "tracks")
+            let filter_summary = if query.is_empty() {
+                None
             } else if loading_rest {
-                format!(
+                Some(format!(
                     "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
                     tracks.len(),
                     *total
-                )
+                ))
             } else {
-                format!("{shown} of {} tracks", *total)
+                Some(format!("{shown} of {} tracks", *total))
             };
-            let meta = meta_line(&[owner.clone(), count_meta]);
-            let mut body = col()
-                .w_full()
-                .h_full()
-                .padding(24.0)
-                .gap(16.0)
-                .child(detail_header(
-                    s,
-                    t,
-                    "PLAYLIST",
-                    name,
-                    pick_image(images, DETAIL_ART_MIN_WIDTH),
-                    &meta,
-                    Some(ctx.clone()),
-                    8.0,
-                    Some(description.clone()),
-                    tracks.is_empty(),
-                ));
+            let owner_meta = if owner.trim().is_empty() {
+                String::new()
+            } else {
+                format!("By {}", owner.trim())
+            };
+            let meta = meta_line(&[owner_meta, plural(*total, "track", "tracks")]);
+            let pin = playlist_pin_button(s, t, id);
+            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+                s,
+                t,
+                "PLAYLIST",
+                name,
+                pick_image(images, DETAIL_ART_MIN_WIDTH),
+                &meta,
+                Some(ctx.clone()),
+                10.0,
+                Some(description.clone()),
+                tracks.is_empty(),
+                Some(pin),
+            ));
             if tracks.is_empty() {
-                body = body.child(loaded_empty(
+                body = body.child(el().h(16.0)).child(loaded_empty(
                     s,
                     t,
                     *total,
@@ -315,23 +400,32 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     "This playlist is empty.",
                 ));
             } else {
-                body = body.child(detail_filter_bar(s, t, "Search in playlist"));
+                body = body
+                    .child(el().h(20.0))
+                    .child(detail_filter_bar(
+                        s,
+                        t,
+                        "Search in playlist",
+                        filter_summary,
+                    ))
+                    .child(el().h(8.0))
+                    .child(tracklist::column_header(t, true))
+                    .child(el().h(1.0).fill(t.border).mx(12.0))
+                    .child(el().h(6.0));
                 if !query.is_empty() && shown == 0 {
                     body = body
-                        .child(tracklist::column_header(t, true))
+                        .child(el().h(6.0))
                         .child(detail_filter_empty(s, t, &raw_query, "playlist", *total));
                 } else {
-                    body =
-                        body.child(tracklist::column_header(t, true))
-                            .child(tracklist::tracklist(
-                                s,
-                                ListKind::DetailTracks,
-                                &snapshot,
-                                filtered.as_ref(),
-                                &ctx,
-                                t,
-                                true,
-                            ));
+                    body = body.child(tracklist::tracklist(
+                        s,
+                        ListKind::DetailTracks,
+                        &snapshot,
+                        filtered.as_ref(),
+                        &ctx,
+                        t,
+                        true,
+                    ));
                 }
             }
             body
@@ -356,37 +450,37 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             };
             let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
             let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
-            let count_meta = if query.is_empty() {
-                plural(*total, "track", "tracks")
+            let filter_summary = if query.is_empty() {
+                None
             } else if loading_rest {
-                format!(
+                Some(format!(
                     "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
                     tracks.len(),
                     *total
-                )
+                ))
             } else {
-                format!("{shown} of {} tracks", *total)
+                Some(format!("{shown} of {} tracks", *total))
             };
-            let meta = meta_line(&[album.artist(), album.year().to_string(), count_meta]);
-            let mut body = col()
-                .w_full()
-                .h_full()
-                .padding(24.0)
-                .gap(16.0)
-                .child(detail_header(
-                    s,
-                    t,
-                    "ALBUM",
-                    &album.name,
-                    pick_image(&album.images, DETAIL_ART_MIN_WIDTH),
-                    &meta,
-                    Some(ctx.clone()),
-                    8.0,
-                    None,
-                    tracks.is_empty(),
-                ));
+            let meta = meta_line(&[
+                album.artist(),
+                album.year().to_string(),
+                plural(*total, "track", "tracks"),
+            ]);
+            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+                s,
+                t,
+                "ALBUM",
+                &album.name,
+                pick_image(&album.images, DETAIL_ART_MIN_WIDTH),
+                &meta,
+                Some(ctx.clone()),
+                10.0,
+                None,
+                tracks.is_empty(),
+                None,
+            ));
             if tracks.is_empty() {
-                body = body.child(loaded_empty(
+                body = body.child(el().h(16.0)).child(loaded_empty(
                     s,
                     t,
                     *total,
@@ -395,23 +489,27 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     "This album has no tracks listed.",
                 ));
             } else {
-                body = body.child(detail_filter_bar(s, t, "Search in album"));
+                body = body
+                    .child(el().h(20.0))
+                    .child(detail_filter_bar(s, t, "Search in album", filter_summary))
+                    .child(el().h(8.0))
+                    .child(tracklist::column_header(t, false))
+                    .child(el().h(1.0).fill(t.border).mx(12.0))
+                    .child(el().h(6.0));
                 if !query.is_empty() && shown == 0 {
                     body = body
-                        .child(tracklist::column_header(t, false))
+                        .child(el().h(6.0))
                         .child(detail_filter_empty(s, t, &raw_query, "album", *total));
                 } else {
-                    body =
-                        body.child(tracklist::column_header(t, false))
-                            .child(tracklist::tracklist(
-                                s,
-                                ListKind::DetailTracks,
-                                &snapshot,
-                                filtered.as_ref(),
-                                &ctx,
-                                t,
-                                false,
-                            ));
+                    body = body.child(tracklist::tracklist(
+                        s,
+                        ListKind::DetailTracks,
+                        &snapshot,
+                        filtered.as_ref(),
+                        &ctx,
+                        t,
+                        false,
+                    ));
                 }
             }
             body
@@ -422,25 +520,21 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             total,
         } => {
             let ctx = format!("spotify:artist:{}", artist.id);
-            let mut body = col()
-                .w_full()
-                .h_full()
-                .padding(24.0)
-                .gap(16.0)
-                .child(detail_header(
-                    s,
-                    t,
-                    "ARTIST",
-                    &artist.name,
-                    pick_image(&artist.images, DETAIL_ART_MIN_WIDTH),
-                    &plural(*total, "release", "releases"),
-                    Some(ctx),
-                    84.0,
-                    None,
-                    albums.is_empty(),
-                ));
+            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+                s,
+                t,
+                "ARTIST",
+                &artist.name,
+                pick_image(&artist.images, DETAIL_ART_MIN_WIDTH),
+                &plural(*total, "release", "releases"),
+                Some(ctx),
+                84.0,
+                None,
+                albums.is_empty(),
+                None,
+            ));
             if albums.is_empty() {
-                body = body.child(loaded_empty(
+                body = body.child(el().h(16.0)).child(loaded_empty(
                     s,
                     t,
                     *total,
@@ -452,7 +546,9 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 let keys: Vec<String> = albums.iter().map(|a| a.id.clone()).collect();
                 let theme = *t;
                 body = body
+                    .child(el().h(20.0))
                     .child(widgets::section_title("Releases", t))
+                    .child(el().h(8.0))
                     .child(virtual_list(
                         s,
                         ListKind::ArtistAlbums,
@@ -509,23 +605,29 @@ fn detail_header(
     art_radius: f32,
     description: Option<String>,
     play_empty: bool,
+    secondary_action: Option<El>,
 ) -> El {
-    // Pinned to the art height and bottom-justified so a wrapping title can never
-    // shove the meta line / play button around.
+    let art = widgets::art_el(s, art_url.as_deref(), 184.0, art_radius, t)
+        .border(1.0, t.border.alpha(if t.dark { 0.8 } else { 1.0 }))
+        .shadow(
+            if t.dark { 10.0 } else { 6.0 },
+            24.0,
+            rune::Color::BLACK.alpha(if t.dark { 0.30 } else { 0.12 }),
+        );
     let mut texts = col()
-        .gap(6.0)
-        .min_h(168.0)
-        .justify_end()
+        .min_h(184.0)
         .grow(1.0)
         .min_w(0.0)
-        .child(text(overline).font(ty::LABEL_CAPS).color(t.accent))
+        .child(text(overline).font(ty::OVERLINE).color(t.accent))
+        .child(el().h(4.0))
         .child(
             text(title.to_string())
-                .font(ty::PAGE_TITLE)
+                .font(ty::HERO_TITLE)
                 .color(t.text)
                 .single_line()
                 .truncate(),
         )
+        .child(el().h(8.0))
         .child(
             text(meta.to_string())
                 .font(ty::BODY)
@@ -538,7 +640,7 @@ fn detail_header(
         // text reads as one left-aligned block under the title, not scattered columns.
         let collapsed = desc.split_whitespace().collect::<Vec<_>>().join(" ");
         if !collapsed.is_empty() {
-            texts = texts.child(
+            texts = texts.child(el().h(8.0)).child(
                 text(collapsed)
                     .font(ty::BODY)
                     .color(t.text_secondary)
@@ -549,17 +651,20 @@ fn detail_header(
     }
     if let Some(ctx) = play_ctx {
         let disabled = s.detail_loading || title.is_empty() || play_empty;
-        texts = texts.child(el().h(8.0)).child(context_play_button(
+        let mut actions = row().gap(12.0).center_y().child(context_play_button(
             s,
             t,
             ctx,
             disabled,
             &format!("Play {title}"),
         ));
+        if let Some(extra) = secondary_action {
+            actions = actions.child(extra);
+        }
+        texts = texts
+            .child(el().grow(1.0))
+            .child(el().h(16.0))
+            .child(actions);
     }
-    row()
-        .key("detail-header")
-        .gap(20.0)
-        .child(widgets::art_el(s, art_url.as_deref(), 168.0, art_radius, t))
-        .child(texts)
+    row().key("detail-header").gap(20.0).child(art).child(texts)
 }

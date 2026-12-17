@@ -42,8 +42,19 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if ev.is_command('f') && !tx.key_repeat() {
-        s.open_page(Page::Search);
-        tx.focus("search", true);
+        if s.page == Page::Detail
+            && matches!(
+                s.detail,
+                Some(crate::state::Detail::Playlist { .. } | crate::state::Detail::Album { .. })
+            )
+        {
+            tx.focus("detail-filter", true);
+        } else if s.page == Page::Liked {
+            tx.focus("liked-filter", true);
+        } else {
+            s.open_page(Page::Search);
+            tx.focus("search", true);
+        }
         return true;
     }
     if ev.key == Key::Escape
@@ -66,10 +77,19 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     {
         s.detail_filter_input = TextEdit::new("");
         s.version += 1;
+        tx.focus("detail-filter", true);
         return true;
     }
     if tx.text_focused() {
         return false;
+    }
+    if ev.key == Key::Left
+        && ev.mods.alt
+        && !tx.key_repeat()
+        && matches!(s.page, Page::Detail | Page::Eq)
+    {
+        s.back();
+        return true;
     }
     // Focus ownership: when a concrete control (button, tab, slider, heart) has
     // focus, Space/Enter/letters belong to it -- the app shortcuts only run when
@@ -91,6 +111,7 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && !p.ends_with("/like")
                 && !p.ends_with("/artist-link")
                 && !p.ends_with("/album-link")
+                && !p.rsplit('/').any(|segment| segment.starts_with("more-"))
         })
     });
     if row_active
@@ -98,8 +119,15 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && let Some(focused) = &focused_row
         && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " "))
     {
-        s.selected_id = Some((focused.scope.clone(), focused.id.clone()));
-        s.play_track_in_context(&focused.context_uri.clone(), &focused.uri.clone());
+        if s.playback
+            .track()
+            .is_some_and(|track| track.id == focused.id)
+        {
+            s.toggle_play();
+        } else {
+            s.selected_id = Some((focused.scope.clone(), focused.id.clone()));
+            s.play_track_in_context(&focused.context_uri.clone(), &focused.uri.clone());
+        }
         return true;
     }
     // Space belongs to a focused button/tab/slider; letter shortcuts and `/`

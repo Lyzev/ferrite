@@ -11,7 +11,8 @@ use rune_kit::ScrollBar as _;
 pub fn column_header(t: &Theme, show_album: bool) -> El {
     row()
         .key("column-header")
-        .h(32.0)
+        .w_full()
+        .h(30.0)
         .px(12.0)
         .gap(12.0)
         .center_y()
@@ -42,10 +43,15 @@ pub fn column_header(t: &Theme, show_album: bool) -> El {
             el()
         })
         .child(el().w(32.0))
+        .child(el().w(32.0))
         .child(
             row()
-                .w(52.0)
+                .w(44.0)
+                .h(30.0)
                 .justify_end()
+                .pr(5.0)
+                .center_y()
+                .help("Duration")
                 .child(icon(&icons::CLOCK, 14.0).color(t.text_faint)),
         )
 }
@@ -182,16 +188,8 @@ fn track_row(
     show_number: bool,
     scope: &str,
 ) -> El {
-    let is_current_track = playing_id == Some(tr.id.as_str());
-    let ctx_match = context_uri.is_empty()
-        || s.playback
-            .context_uri
-            .as_deref()
-            .is_some_and(|c| crate::playback::same_context(c, context_uri));
-    let show_current = is_current_track && ctx_match;
+    let is_current = playing_id == Some(tr.id.as_str());
     let actually_playing = s.playback.is_playing();
-    let eq_active = show_current && actually_playing;
-    let paused_current = show_current && !actually_playing;
     let is_selected = s
         .selected_id
         .as_ref()
@@ -230,7 +228,8 @@ fn track_row(
         Some(Detail::Playlist { id, .. }) => Some(id.clone()),
         _ => None,
     };
-    let show_heart = liked == Some(true) || is_hovered || is_selected || is_focused;
+    let show_heart = liked == Some(true) || is_hovered || is_selected || is_focused || is_current;
+    let heart_active = is_hovered || is_selected || is_focused || is_current;
     let scope_owned = scope.to_string();
     let art_url = tr.art(64).unwrap_or_default();
     // The version must cover EVERYTHING the closure captures -- index, strings,
@@ -242,8 +241,8 @@ fn track_row(
         (
             (
                 liked,
-                show_current,
-                eq_active,
+                is_current,
+                actually_playing,
                 is_selected,
                 is_hovered,
                 is_focused,
@@ -270,23 +269,28 @@ fn track_row(
         ),
         move || {
             let t = &theme;
-            // Index slot is the play button: transport icon when current, play glyph
-            // on hover/select/focus, plain number otherwise.
-            let cell_label = if eq_active {
-                format!("Pause {title}")
+            // Index slot is the play button: transport icon when this is the
+            // playing track (even if playback came from another context), play
+            // glyph on hover/select/focus, plain number otherwise.
+            let cell_label = if is_current {
+                if actually_playing {
+                    format!("Pause {title}")
+                } else {
+                    format!("Play {title}")
+                }
             } else {
                 format!("Play {title}")
             };
-            let cell_content: El = if eq_active {
+            let cell_content: El = if is_current && actually_playing {
                 icon(&icons::PAUSE, 16.0).color(t.accent)
-            } else if paused_current {
+            } else if is_current {
                 icon(&icons::PLAY, 16.0).color(t.accent)
             } else if is_hovered || is_selected || is_focused {
                 icon(&icons::PLAY, 16.0).color(t.text)
             } else if show_number {
                 text((index + 1).to_string())
-                    .font(ty::BODY)
-                    .color(t.text_secondary)
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(t.text_faint)
             } else {
                 // Unnumbered surfaces (search/recent): a faint play glyph at rest
                 // so the row's primary action is visible without hunting.
@@ -295,15 +299,15 @@ fn track_row(
             let play_cell = el()
                 .key(format!("play-{id}"))
                 .role("button")
-                .label(cell_label)
+                .label(cell_label.clone())
+                .help(cell_label)
                 .focusable(true)
                 .press_on_return()
                 .focus_ring(2.0, 2.0, t.accent)
-                .size(28.0, 28.0)
-                .radius(14.0)
+                .size(32.0, 32.0)
+                .radius(16.0)
                 .center()
                 .cursor(rune::Cursor::Pointer)
-                .hover(t.raised)
                 .on_press({
                     let id = id.clone();
                     let ctx = ctx.clone();
@@ -313,8 +317,12 @@ fn track_row(
                         if tx.press_clicks() > 1 || tx.key_repeat() {
                             return;
                         }
-                        s.selected_id = Some((scope.clone(), id.clone()));
-                        s.play_track_in_context(&ctx, &uri);
+                        if is_current {
+                            s.toggle_play();
+                        } else {
+                            s.selected_id = Some((scope.clone(), id.clone()));
+                            s.play_track_in_context(&ctx, &uri);
+                        }
                     }
                 })
                 .on_double_press(|_s: &mut State| {})
@@ -329,9 +337,9 @@ fn track_row(
                 Some(img) => art_el.pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
                 None => art_el.child(icon(&icons::MUSIC, 18.0).color(t.text_faint)),
             };
-            let suffix = if eq_active {
+            let suffix = if is_current && actually_playing {
                 " (playing)"
-            } else if paused_current {
+            } else if is_current {
                 " (paused)"
             } else if is_selected {
                 " (selected)"
@@ -340,8 +348,20 @@ fn track_row(
             };
             let heart: El = if show_heart {
                 let (heart_icon, heart_label, heart_color) = match liked {
-                    Some(true) => (&icons::HEART_FILLED, format!("Unlike {title}"), t.accent),
-                    Some(false) => (&icons::HEART, format!("Like {title}"), t.text_secondary),
+                    Some(true) => (
+                        &icons::HEART_FILLED,
+                        format!("Unlike {title}"),
+                        if heart_active { t.accent } else { t.heart_idle },
+                    ),
+                    Some(false) => (
+                        &icons::HEART,
+                        format!("Like {title}"),
+                        if heart_active {
+                            t.text
+                        } else {
+                            t.text_secondary
+                        },
+                    ),
                     None => (
                         &icons::HEART,
                         "Like status loading".to_string(),
@@ -351,19 +371,19 @@ fn track_row(
                 let mut btn = el()
                     .key("like")
                     .role("button")
-                    .label(heart_label)
+                    .label(heart_label.clone())
+                    .help(heart_label)
                     .checked(liked == Some(true))
                     .size(32.0, 32.0)
                     .radius(16.0)
                     .center()
-                    .child(icon(heart_icon, 17.0).color(heart_color));
+                    .child(icon(heart_icon, 16.0).color(heart_color));
                 if liked.is_some() {
                     btn = btn
                         .focusable(true)
                         .press_on_return()
                         .focus_ring(2.0, 2.0, t.accent)
                         .cursor(rune::Cursor::Pointer)
-                        .hover(t.raised)
                         .on_press({
                             let like_uri = like_uri.clone();
                             move |s: &mut State, tx: &mut rune::Tx| {
@@ -397,6 +417,71 @@ fn track_row(
                     btn = btn.disabled(true);
                 }
                 btn
+            } else {
+                el().size(32.0, 32.0)
+            };
+            let show_more = is_hovered || is_selected || is_focused || is_current;
+            let more_btn: El = if show_more {
+                let more_key = format!("more-{id}");
+                let more_label = format!("More options for {title}");
+                el().key(more_key.clone())
+                    .role("button")
+                    .label(more_label.clone())
+                    .help(more_label)
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
+                    .size(32.0, 32.0)
+                    .radius(16.0)
+                    .center()
+                    .cursor(rune::Cursor::Pointer)
+                    .child(icon(&icons::MORE, 16.0).color(t.text_secondary))
+                    .on_press({
+                        let menu_track = menu_track.clone();
+                        let menu_ctx = menu_ctx.clone();
+                        let menu_playlist = menu_playlist.clone();
+                        move |s: &mut State, tx: &mut rune::Tx| {
+                            if tx.press_clicks() > 1 || tx.key_repeat() {
+                                return;
+                            }
+                            if let Some(p) = tx.press_point() {
+                                s.ensure_playlists();
+                                s.context_menu = Some(TrackMenu {
+                                    track: menu_track.clone(),
+                                    press: rune::PointerPress {
+                                        x: p.window_x,
+                                        y: p.window_y,
+                                    },
+                                    context_uri: menu_ctx.clone(),
+                                    playlist_id: menu_playlist.clone(),
+                                    add_playlist_open: false,
+                                });
+                            } else {
+                                let menu_track = menu_track.clone();
+                                let menu_ctx = menu_ctx.clone();
+                                let menu_playlist = menu_playlist.clone();
+                                tx.read_layout(
+                                    more_key.clone(),
+                                    move |s: &mut State, rect, _tx| {
+                                        let press = rect
+                                            .map(|r| rune::PointerPress {
+                                                x: r[0] + r[2],
+                                                y: r[1] + r[3],
+                                            })
+                                            .unwrap_or(rune::PointerPress { x: 0.0, y: 0.0 });
+                                        s.ensure_playlists();
+                                        s.context_menu = Some(TrackMenu {
+                                            track: menu_track.clone(),
+                                            press,
+                                            context_uri: menu_ctx.clone(),
+                                            playlist_id: menu_playlist.clone(),
+                                            add_playlist_open: false,
+                                        });
+                                    },
+                                );
+                            }
+                        }
+                    })
             } else {
                 el().size(32.0, 32.0)
             };
@@ -464,7 +549,11 @@ fn track_row(
             } else if album_id.is_empty() {
                 text(album_title.clone())
                     .font(ty::ROW_SECONDARY)
-                    .color(t.text_secondary)
+                    .color(if is_current {
+                        t.text_secondary
+                    } else {
+                        t.text_faint
+                    })
                     .grow(1.0)
                     .min_w(120.0)
                     .single_line()
@@ -473,7 +562,11 @@ fn track_row(
                 let aid = album_id.clone();
                 let mut label_el = text(album_title.clone())
                     .font(ty::ROW_SECONDARY)
-                    .color(t.text_secondary)
+                    .color(if is_current {
+                        t.text_secondary
+                    } else {
+                        t.text_faint
+                    })
                     .single_line()
                     .truncate();
                 if album_hovered {
@@ -510,10 +603,26 @@ fn track_row(
             } else {
                 format!("{artist} \u{00b7} {played_label}")
             };
-            let mut row_el = row()
+            let row_fill = if is_current {
+                t.selected
+            } else if is_selected {
+                t.row_selected
+            } else if is_focused {
+                t.hover
+            } else {
+                rune::Color::TRANSPARENT
+            };
+            let row_hover = if is_current {
+                t.selected_hover
+            } else if is_selected {
+                t.row_selected
+            } else {
+                t.hover
+            };
+            row()
                 .role("option")
                 .label(format!("{title} — {row_artist_label}{suffix}"))
-                .checked(is_selected)
+                .checked(is_current)
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
                 .w_full()
@@ -521,27 +630,28 @@ fn track_row(
                 .px(12.0)
                 .gap(12.0)
                 .center_y()
-                .radius(6.0)
-                .fill(if show_current {
-                    t.selected
-                } else if is_selected {
-                    t.raised
-                } else if is_focused {
-                    t.hover
-                } else {
-                    rune::Color::TRANSPARENT
-                })
+                .radius(8.0)
+                .fill(row_fill)
+                .hover(row_hover)
                 .focus_ring(2.0, 2.0, t.accent)
                 .on_press({
                     let id = id.clone();
-                    let scope = scope_owned.clone();
-                    move |s: &mut State| s.selected_id = Some((scope.clone(), id.clone()))
-                })
-                .on_double_press({
                     let ctx = ctx.clone();
                     let uri = uri.clone();
-                    move |s: &mut State| s.play_track_in_context(&ctx, &uri)
+                    let scope = scope_owned.clone();
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        if tx.press_clicks() > 1 || tx.key_repeat() {
+                            return;
+                        }
+                        if is_current {
+                            s.toggle_play();
+                        } else {
+                            s.selected_id = Some((scope.clone(), id.clone()));
+                            s.play_track_in_context(&ctx, &uri);
+                        }
+                    }
                 })
+                .on_double_press(|_s: &mut State| {})
                 .on_secondary_press({
                     let menu_track = menu_track.clone();
                     let menu_ctx = menu_ctx.clone();
@@ -603,8 +713,8 @@ fn track_row(
                         .gap(1.0)
                         .child(
                             text(title.clone())
-                                .font(ty::ROW_TITLE)
-                                .color(if show_current { t.accent } else { t.text })
+                                .font(ty::TRACK_TITLE)
+                                .color(if is_current { t.accent } else { t.text })
                                 .single_line()
                                 .truncate(),
                         )
@@ -612,17 +722,18 @@ fn track_row(
                 )
                 .child(album_el)
                 .child(heart)
+                .child(more_btn)
                 .child(
-                    row().w(52.0).justify_end().child(
+                    row().w(44.0).justify_end().child(
                         text(duration.clone())
                             .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                            .color(t.text_secondary),
+                            .color(if is_current {
+                                t.text_secondary
+                            } else {
+                                t.text_faint
+                            }),
                     ),
-                );
-            if !show_current {
-                row_el = row_el.hover(t.hover);
-            }
-            row_el
+                )
         },
     )
 }

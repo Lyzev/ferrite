@@ -49,14 +49,16 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 }
                 None => String::new(),
             };
+            let heart_label = if liked == Some(true) {
+                format!("Unlike {title}")
+            } else {
+                format!("Like {title}")
+            };
             let mut heart = el()
                 .key("bar-like")
                 .role("button")
-                .label(if liked == Some(true) {
-                    "Unlike"
-                } else {
-                    "Like"
-                })
+                .label(heart_label.clone())
+                .help(heart_label)
                 .checked(liked == Some(true))
                 .size(36.0, 36.0)
                 .radius(18.0)
@@ -106,7 +108,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 heart = heart.disabled(true);
             }
             row()
-                .w(300.0)
+                .w_full()
                 .min_w(0.0)
                 .gap(12.0)
                 .center_y()
@@ -118,7 +120,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                         .gap(1.0)
                         .child(
                             text(title)
-                                .font(ty::ROW_TITLE)
+                                .font(ty::TRACK_TITLE)
                                 .color(t.text)
                                 .single_line()
                                 .truncate(),
@@ -135,20 +137,24 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .single_line()
-                                        .truncate(),
+                                        .truncate()
+                                        .shrink_by(1.0),
                                 )
                                 .child(
                                     text(device_suffix)
                                         .font(ty::ROW_SECONDARY)
                                         .color(t.text_secondary)
-                                        .single_line(),
+                                        .min_w(0.0)
+                                        .single_line()
+                                        .truncate()
+                                        .shrink_by(12.0),
                                 ),
                         ),
                 )
                 .child(heart)
         }
         None => row()
-            .w(300.0)
+            .w_full()
             .min_w(0.0)
             .gap(12.0)
             .center_y()
@@ -187,17 +193,19 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         el().key("play-pause")
             .role("button")
             .label("Play")
+            .help("Play")
             .checked(false)
             .size(42.0, 42.0)
             .radius(21.0)
             .fill(t.hover)
             .center()
             .disabled(true)
-            .child(icon(&icons::PLAY, 22.0).color(t.text_faint))
+            .child(icon(&icons::PLAY, 28.0).color(t.text_faint.alpha(0.55)))
     } else if let Some(want) = pending {
         el().key("play-pause")
             .role("button")
             .label(if want { "Loading" } else { "Pausing" })
+            .help(if want { "Loading" } else { "Pausing" })
             .checked(want)
             .focusable(true)
             .press_on_return()
@@ -207,19 +215,21 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .fill(t.accent)
             .center()
             .cursor(Cursor::Pointer)
-            .hover(t.accent)
+            .hover(t.accent_hover)
             .child(
                 Loader::new()
-                    .size(22.0)
+                    .size(26.0)
                     .essential(true)
                     .color(t.accent_ink)
                     .build(&k),
             )
             .on_press(|s: &mut State| s.toggle_play())
     } else {
+        let label = if playing { "Pause" } else { "Play" };
         el().key("play-pause")
             .role("button")
-            .label(if playing { "Pause" } else { "Play" })
+            .label(label)
+            .help(label)
             .checked(playing)
             .focusable(true)
             .press_on_return()
@@ -229,9 +239,9 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .fill(t.accent)
             .center()
             .cursor(Cursor::Pointer)
-            .hover(t.accent)
+            .hover(t.accent_hover)
             .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 22.0).color(t.accent_ink),
+                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 28.0).color(t.accent_ink),
             )
             .on_press(|s: &mut State| s.toggle_play())
     };
@@ -351,7 +361,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .build(&k),
         )
         .child(
-            row().w(52.0).justify_end().child(
+            row().w(52.0).justify_start().child(
                 text(right_clock)
                     .font(ty::TIME.features(crate::theme::TIME_FEATURES))
                     .color(time_color),
@@ -374,26 +384,30 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         widgets::icon_btn_state(&icons::LYRICS, "Lyrics", 36.0, t, s.lyrics.open, false)
             .key("lyrics-btn")
             .fill(if s.lyrics.open {
-                t.raised
+                t.selected
             } else {
                 rune::Color::TRANSPARENT
             })
             .on_press(|s: &mut State| s.toggle_lyrics());
 
     let right = row()
+        .w(344.0)
+        .min_w(0.0)
         .gap(4.0)
         .center_y()
+        .justify_end()
         .child(queue_pop)
         .child(devices_pop)
         .child(eq_btn)
         .child(lyrics_btn)
+        .child(el().w(1.0).h(18.0).fill(t.border).mx(4.0))
         .child(volume_controls(
             s,
             t,
             "volume-controls",
             "volume-mute",
             "volume",
-            96.0,
+            88.0,
         ));
 
     row()
@@ -404,8 +418,8 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .gap(16.0)
         .center_y()
         .fill(t.bar)
-        .border(1.0, t.border)
-        .child(left)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(row().w(344.0).min_w(0.0).child(left))
         .child(center)
         .child(right)
 }
@@ -416,7 +430,7 @@ pub(crate) fn queue_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let queue_btn = widgets::icon_btn_state(&icons::QUEUE, "Queue", 36.0, t, queue_open, false)
         .key("queue-btn")
         .fill(if queue_open {
-            t.raised
+            t.selected
         } else {
             rune::Color::TRANSPARENT
         })
@@ -445,7 +459,7 @@ pub(crate) fn devices_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
             .key("devices-btn")
             .fill(if devices_open {
-                t.raised
+                t.selected
             } else {
                 rune::Color::TRANSPARENT
             })
@@ -481,7 +495,7 @@ pub(crate) fn eq_button(s: &State, t: &Theme) -> El {
     )
     .key("eq-btn")
     .fill(if s.page == Page::Eq {
-        t.raised
+        t.selected
     } else {
         rune::Color::TRANSPARENT
     })
@@ -599,9 +613,10 @@ pub(crate) fn volume_controls(
                 .build(&k),
         )
         .child(
-            text(format!("{pct}%"))
-                .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                .color(t.text_secondary)
-                .w(36.0),
+            row().w(36.0).justify_end().child(
+                text(format!("{pct}%"))
+                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                    .color(t.text_secondary),
+            ),
         )
 }

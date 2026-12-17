@@ -356,8 +356,17 @@ fn shell(
     window_size: (f32, f32),
 ) -> El {
     let active = active_nav_page(s);
+    let pinned_active: Option<&str> = match (s.page, &s.detail) {
+        (Page::Detail, Some(Detail::Playlist { id, .. })) => Some(id.as_str()),
+        _ => None,
+    };
+    let pinned_contextual = pinned_active.is_some_and(|id| {
+        s.playlists.iter().any(|p| p.id == id)
+            && s.settings.pinned_playlists.iter().any(|p| p == id)
+    });
     let nav = |page: Page, ic, label: &'static str, hint: Option<&'static str>| {
-        widgets::nav_row(ic, label, active == page, t, hint).on_press(
+        let page_active = active == page && !(pinned_contextual && page == Page::Playlists);
+        widgets::nav_row(ic, label, page_active, t, hint).on_press(
             move |s: &mut State, tx: &mut Tx| {
                 s.open_page(page);
                 if page == Page::Search {
@@ -394,6 +403,7 @@ fn shell(
     let account_open = s.popover == Some(crate::state::Pop::Account);
     let account_row = row()
         .key("user-row")
+        .w_full()
         .role("button")
         .label("Account")
         .checked(account_open)
@@ -405,12 +415,16 @@ fn shell(
         .focusable(true)
         .press_on_return()
         .h(48.0)
-        .px(10.0)
-        .gap(10.0)
+        .px(8.0)
+        .gap(8.0)
         .center_y()
         .radius(8.0)
         .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
+        .hover(if account_open {
+            t.selected_hover
+        } else {
+            t.hover
+        })
         .focus_ring(2.0, 2.0, t.accent)
         .child(
             el().size(32.0, 32.0)
@@ -444,7 +458,7 @@ fn shell(
                 if account_open {
                     &icons::CHEVRON_UP
                 } else {
-                    &icons::CHEVRON_RIGHT
+                    &icons::CHEVRON_DOWN
                 },
                 16.0,
             )
@@ -483,6 +497,7 @@ fn shell(
         .child(
             row()
                 .key("logo")
+                .w_full()
                 .role("button")
                 .label("Ferrite — Home")
                 .focusable(true)
@@ -496,15 +511,11 @@ fn shell(
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.hover)
                 .child(app_icon_el(s, 28.0, t))
-                .child(text("Ferrite").font(ty::SECTION).color(t.text))
+                .child(text("Ferrite").font(ty::WORDMARK).color(t.text))
                 .on_press(|s: &mut State| s.open_page(Page::Home)),
         )
         .child(el().h(14.0))
         .child(nav_list);
-    let pinned_active: Option<&str> = match (s.page, &s.detail) {
-        (Page::Detail, Some(Detail::Playlist { id, .. })) => Some(id.as_str()),
-        _ => None,
-    };
     let mut pinned_rows = col().key("pinned-list").gap(2.0);
     let mut has_pinned = false;
     for pinned_id in &s.settings.pinned_playlists {
@@ -515,32 +526,48 @@ fn shell(
         let active = pinned_active == Some(p.id.as_str());
         let open_id = p.id.clone();
         let art = crate::model::pick_image(&p.images, 96);
+        let rail = el().w(3.0).h(16.0).radius(1.5).fill(if active {
+            t.accent
+        } else {
+            rune::Color::TRANSPARENT
+        });
         pinned_rows = pinned_rows.child(
             row()
                 .key(format!("pinned-{}", p.id))
                 .role("button")
                 .label(p.name.clone())
+                .help(p.name.clone())
                 .checked(active)
                 .focusable(true)
                 .press_on_return()
                 .focus_ring(2.0, 2.0, t.accent)
                 .w_full()
-                .h(32.0)
+                .h(36.0)
                 .px(8.0)
                 .gap(8.0)
                 .center_y()
-                .radius(6.0)
+                .radius(8.0)
                 .fill(if active {
                     t.selected
                 } else {
                     rune::Color::TRANSPARENT
                 })
                 .cursor(rune::Cursor::Pointer)
-                .hover(t.hover)
-                .child(widgets::art_el(s, art.as_deref(), 22.0, 4.0, t))
+                .hover(if active { t.selected_hover } else { t.hover })
+                .child(row().gap(5.0).center_y().child(rail).child(widgets::art_el(
+                    s,
+                    art.as_deref(),
+                    24.0,
+                    4.0,
+                    t,
+                )))
                 .child(
                     text(p.name.clone())
-                        .font(ty::SIDEBAR)
+                        .font(if active {
+                            ty::SIDEBAR_ACTIVE
+                        } else {
+                            ty::SIDEBAR
+                        })
                         .color(if active { t.text } else { t.text_secondary })
                         .single_line()
                         .truncate()
@@ -558,10 +585,13 @@ fn shell(
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(4.0)
-                .pt(8.0)
+                .pt(6.0)
+                .child(el().h(1.0).fill(t.border).mx(8.0))
                 .child(
                     row()
-                        .px(8.0)
+                        .pl(16.0)
+                        .pr(8.0)
+                        .pt(6.0)
                         .gap(6.0)
                         .center_y()
                         .child(icon(&icons::PIN, 12.0).color(t.text_faint))
@@ -584,7 +614,7 @@ fn shell(
         sidebar = sidebar.child(el().grow(1.0));
     }
     let sidebar = sidebar
-        .child(el().h(1.0).fill(t.border).mx(8.0))
+        .child(el().h(1.0).fill(t.border).mx(8.0).my(4.0))
         .child(
             widgets::nav_button_row(&icons::GEAR, "Settings", active == Page::Settings, t)
                 .on_press(|s: &mut State| s.open_page(Page::Settings)),
@@ -651,14 +681,19 @@ fn shell(
                 .focusable(true)
                 .press_on_return()
                 .self_start()
-                .h(40.0)
-                .px(16.0)
+                .w_fit()
+                .max_w_full()
+                .mt(6.0)
+                .ml(12.0)
+                .h(36.0)
+                .px(10.0)
                 .gap(6.0)
                 .center_y()
+                .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.hover)
                 .focus_ring(2.0, 2.0, t.accent)
-                .child(icon(&icons::CHEVRON_LEFT, 18.0).color(t.text_secondary))
+                .child(icon(&icons::CHEVRON_LEFT, 16.0).color(t.text_secondary))
                 .child(widgets::nav_row_text(back_label(s), t))
                 .on_press(|s: &mut State| s.back()),
         );
@@ -807,7 +842,12 @@ fn shell(
                     .h(10.0)
                     .window_drag()
                     .center()
-                    .child(el().w(40.0).h(3.0).radius(1.5).fill(t.text_secondary));
+                    .child(
+                        el().w(40.0)
+                            .h(3.0)
+                            .radius(1.5)
+                            .fill(t.text_faint.alpha(0.45)),
+                    );
                 if full_lyrics {
                     drag = drag
                         .live_opacity(s.lyrics_chrome_live.smooth(rune::Spring::new(0.24, 0.0)));
