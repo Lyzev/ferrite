@@ -991,6 +991,7 @@ impl State {
 /// Flush the local playback session synchronously before the app exits so the
 /// latest track/position/shuffle/repeat survive a close.
 pub fn on_quit(s: &mut State, _tx: &mut Tx) {
+    s.flush_volume_wheel();
     s.persist_local_session(true);
 }
 
@@ -1130,6 +1131,18 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.restart_at = None;
         s.restart_player_with_settings();
         changed = true;
+    }
+    if s.playback
+        .volume_wheel_due
+        .is_some_and(|due| Instant::now() >= due)
+    {
+        s.flush_volume_wheel();
+    }
+    if let Some(due) = s.playback.volume_wheel_due {
+        let now = Instant::now();
+        if due > now {
+            tx.wake_after(due - now);
+        }
     }
     changed |= s.poll_playback(clock);
     let lyrics_poll = s.poll_lyrics(clock, tx);

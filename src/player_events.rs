@@ -236,7 +236,11 @@ impl State {
                 }
             }
             PlayerEvt::Volume(volume) => {
-                self.playback.volume = volume as f32 / u16::MAX as f32;
+                // Don't let a late echo of an older volume overwrite the
+                // optimistic preview while wheel scrolling is still settling.
+                if self.playback.volume_wheel_due.is_none() {
+                    self.playback.volume = volume as f32 / u16::MAX as f32;
+                }
             }
             PlayerEvt::Failed(message, seq) => {
                 // Stale failure from a superseded load: never settle/roll back
