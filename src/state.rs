@@ -252,6 +252,8 @@ pub struct State {
     pub like_state: HashMap<String, bool>,
     pub selected_id: Option<(String, String)>,
     pub hovered_id: Option<(String, String)>,
+    /// Detail-list link key currently under the pointer (artist/album links).
+    pub hovered_link: Option<String>,
     pub focused_row: Option<FocusedRow>,
     pub version: u64,
     pub art: ArtStore,
@@ -418,6 +420,7 @@ impl State {
             like_state: HashMap::new(),
             selected_id: None,
             hovered_id: None,
+            hovered_link: None,
             focused_row: None,
             version: 0,
             art: ArtStore::default(),
@@ -785,6 +788,7 @@ impl State {
         self.account_confirm_sign_out = false;
         self.selected_id = None;
         self.hovered_id = None;
+        self.hovered_link = None;
         self.focused_row = None;
         if page != Page::Detail {
             self.detail_seq += 1;
@@ -1012,6 +1016,7 @@ impl State {
         self.liked_server_offset = 0;
         self.selected_id = None;
         self.hovered_id = None;
+        self.hovered_link = None;
         self.focused_row = None;
         self.show_create_playlist = false;
         self.creating_playlist = false;

@@ -750,7 +750,8 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         })
         .child(
             col()
-                .w(680.0)
+                .w_full()
+                .max_w(680.0)
                 .padding(24.0)
                 .gap(16.0)
                 .child(text("Settings").font(ty::PAGE_TITLE).color(t.text))
