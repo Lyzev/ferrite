@@ -154,20 +154,52 @@ fn art_url_allowed(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    // Reject characters a URL parser would fold into the authority/path
+    // boundary. Backslashes are treated as '/' for special schemes.
+    if rest.is_empty()
+        || rest
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+    {
+        return false;
+    }
+    // The authority ends at the first path slash. Query/fragment markers
+    // before it (or userinfo) are not valid Spotify CDN URLs: reject rather
+    // than parse past them and accidentally trust a suffix after '@'.
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.contains('?')
+        || authority.contains('#')
+        || authority.contains('[')
+        || authority.contains(']')
+    {
+        return false;
+    }
+    let host = match authority.split_once(':') {
+        Some((host, "443")) => host,
+        Some(_) => return false,
+        None => authority,
+    };
+    let host = host.to_ascii_lowercase();
     if host.is_empty()
         || host == "localhost"
         || host.ends_with(".localhost")
         || host.parse::<std::net::IpAddr>().is_ok()
     {
+        return false;
+    }
+    let valid_labels = host.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    });
+    if !valid_labels {
         return false;
     }
     ["scdn.co", "spotifycdn.com", "spotify.com", "spotify.net"]
@@ -223,9 +255,31 @@ mod tests {
         assert!(art_url_allowed(
             "https://image-cdn-ak.spotifycdn.com/image/abc"
         ));
+        assert!(art_url_allowed("https://open.spotify.com/image/abc"));
+        assert!(art_url_allowed("https://i.scdn.co:443/image/abc"));
+        assert!(art_url_allowed("https://I.SCDN.CO/image/abc"));
         assert!(!art_url_allowed("http://i.scdn.co/image/abc"));
         assert!(!art_url_allowed("https://example.com/a.jpg"));
         assert!(!art_url_allowed("https://scdn.co.evil.test/a.jpg"));
         assert!(!art_url_allowed("https://127.0.0.1/a.jpg"));
+        assert!(!art_url_allowed("https://localhost/a.jpg"));
+        assert!(!art_url_allowed("https://[::1]/a.jpg"));
+    }
+
+    #[test]
+    fn art_hosts_reject_authority_bypasses() {
+        assert!(!art_url_allowed("https://evil.com?@i.scdn.co/x"));
+        assert!(!art_url_allowed("https://evil.com#@i.scdn.co/x"));
+        assert!(!art_url_allowed("https://evil.com/@i.scdn.co/x"));
+        assert!(!art_url_allowed("https://user@i.scdn.co/x"));
+        assert!(!art_url_allowed("https://evil.com@i.scdn.co/x"));
+        assert!(!art_url_allowed("https://i.scdn.co@evil.com/x"));
+        assert!(!art_url_allowed("https://i.scdn.co:8443/x"));
+        assert!(!art_url_allowed("https://i..scdn.co/x"));
+        assert!(!art_url_allowed("https://.scdn.co/x"));
+        assert!(!art_url_allowed("https://i.scdn.co./x"));
+        assert!(!art_url_allowed("https://i.scdn.co\\@evil.com/x"));
+        assert!(!art_url_allowed("https://i.scdn.co\n/x"));
+        assert!(!art_url_allowed("https://i.scdn.co?x"));
     }
 }

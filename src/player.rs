@@ -58,6 +58,7 @@ pub enum PlayerCmd {
     },
     Play,
     Pause,
+    Stop,
     Next,
     Prev,
     Seek(u64),
@@ -147,6 +148,80 @@ fn emit(handle: &AppHandle<State>, session: u64, evt: PlayerEvt) {
         s.apply_player_event(evt);
         true
     });
+}
+
+fn emit_status(handle: &AppHandle<State>, session: u64, message: String) {
+    handle.update_if(move |s, _| {
+        if s.session != session || !s.is_local_target() {
+            return false;
+        }
+        s.status = Some(message);
+        true
+    });
+}
+
+const TAKEOVER_FAILED_MSG: &str = "Couldn't transfer playback to this computer.";
+
+fn command_seq(cmd: &PlayerCmd) -> Option<u64> {
+    match cmd {
+        PlayerCmd::Load { seq, .. }
+        | PlayerCmd::Restore { seq, .. }
+        | PlayerCmd::TransferHere(seq) => Some(*seq),
+        _ => None,
+    }
+}
+
+/// Commands that act on Spirc playback and therefore need an inactive local
+/// spirc to retake the active Connect session first (or be queued until then).
+fn is_takeover_transport(cmd: &PlayerCmd) -> bool {
+    matches!(
+        cmd,
+        PlayerCmd::Play
+            | PlayerCmd::Pause
+            | PlayerCmd::Stop
+            | PlayerCmd::Next
+            | PlayerCmd::Prev
+            | PlayerCmd::Seek(_)
+            | PlayerCmd::Load { .. }
+            | PlayerCmd::Restore { .. }
+            | PlayerCmd::Shuffle(_)
+            | PlayerCmd::Repeat(_)
+    )
+}
+
+fn fail_pending_takeover(
+    handle: &AppHandle<State>,
+    session: u64,
+    pending: &mut Vec<PlayerCmd>,
+    pending_seq: &mut Option<u64>,
+    thread_load_seq: u64,
+) {
+    if pending.is_empty() && pending_seq.is_none() {
+        return;
+    }
+    let seq = pending_seq.take().unwrap_or(thread_load_seq);
+    pending.clear();
+    emit(
+        handle,
+        session,
+        PlayerEvt::Failed(TAKEOVER_FAILED_MSG.to_string(), seq),
+    );
+}
+
+fn apply_queue_adds(spirc: &Spirc, adds: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut promoted: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for uri in adds {
+        let ok = SpotifyUri::from_uri(uri)
+            .map(|parsed| spirc.add_to_queue(parsed).is_ok())
+            .unwrap_or(false);
+        if ok {
+            promoted.push(uri.clone());
+        } else {
+            failed.push(uri.clone());
+        }
+    }
+    (promoted, failed)
 }
 
 fn bitrate_cfg(kbps: u32) -> Bitrate {
@@ -337,6 +412,7 @@ async fn run(
         let mut stopped = true;
         let mut local_inactive = false;
         let mut pending_takeover: Vec<PlayerCmd> = Vec::new();
+        let mut pending_takeover_seq: Option<u64> = None;
         let mut takeover_deadline: Option<tokio::time::Instant> = None;
         let mut awaiting_playing = false;
         let mut load_retries = 0u8;
@@ -355,7 +431,7 @@ async fn run(
             // settle) BEFORE replaying, and keep last_load so a later rebuild
             // can replay again instead of consuming it here.
             activate(&built.spirc, &mut activated).await;
-            let load_ok = handle_load(
+            match handle_load(
                 &built.spirc,
                 &load,
                 was_playing,
@@ -365,47 +441,47 @@ async fn run(
                 last_repeat_track,
             )
             .await
-            .is_ok();
-            if load_ok {
-                let mut failed_adds: Vec<String> = Vec::new();
-                let mut promoted: Vec<String> = Vec::new();
-                for uri in if queue_incorporated {
-                    &[][..]
-                } else {
-                    &effective_adds[..]
-                } {
-                    let ok = librespot::core::SpotifyUri::from_uri(uri)
-                        .map(|p| built.spirc.add_to_queue(p).is_ok())
-                        .unwrap_or(false);
-                    if ok {
-                        promoted.push(uri.clone());
+            {
+                Ok(()) => {
+                    if queue_incorporated {
+                        last_queue_adds = effective_adds;
+                        pending_queue_adds.clear();
                     } else {
-                        failed_adds.push(uri.clone());
+                        let (promoted, failed) = apply_queue_adds(&built.spirc, &effective_adds);
+                        last_queue_adds = promoted;
+                        pending_queue_adds = failed;
                     }
+                    // last_load keeps the ORIGINAL load (offset override is replay-local).
+                    stopped = false;
+                    awaiting_playing = true;
+                    thread_load_in_flight = true;
                 }
-                if queue_incorporated {
-                    promoted = effective_adds.clone();
+                Err(e) => {
+                    awaiting_playing = false;
+                    thread_load_in_flight = false;
+                    load_retries = 0;
+                    let seq = command_seq(&orig).unwrap_or(thread_load_seq);
+                    emit(&handle, session, PlayerEvt::Failed(e, seq));
                 }
-                last_queue_adds = promoted;
-                pending_queue_adds = failed_adds;
             }
-            // last_load keeps the ORIGINAL load (offset override is replay-local).
-            awaiting_playing = true;
-            thread_load_in_flight = true;
         }
         let mut retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut prev_awaiting = false;
         loop {
             if !local_inactive && !pending_takeover.is_empty() {
                 let pending = std::mem::take(&mut pending_takeover);
+                pending_takeover_seq = None;
                 takeover_deadline = None;
                 for pending_cmd in pending {
                     match handle_cmd(
                         &built.spirc,
+                        &built.player,
                         &handle,
                         session,
                         pending_cmd,
                         &mut activated,
+                        &mut stopped,
+                        false,
                         &mut last_load,
                         &mut awaiting_playing,
                         &mut load_retries,
@@ -469,41 +545,25 @@ async fn run(
                         }
                         cmd => cmd,
                     };
-                    let cmd = if stopped
-                        && !local_inactive
-                        && matches!(&cmd, PlayerCmd::Play)
-                        && let Some(orig) = last_load.clone()
-                    {
-                        let (load, _) = build_replay_load(&orig, &last_track_uri, &[]);
-                        load
-                    } else {
-                        cmd
-                    };
-                    let takes_over = local_inactive
-                        && matches!(
-                            &cmd,
-                            PlayerCmd::Next
-                                | PlayerCmd::Prev
-                                | PlayerCmd::Play
-                                | PlayerCmd::Load { .. }
-                        );
+                    let takes_over = local_inactive && is_takeover_transport(&cmd);
                     let flow = if takes_over {
                         let initiate = pending_takeover.is_empty();
+                        if let Some(seq) = command_seq(&cmd) {
+                            pending_takeover_seq = Some(seq);
+                        }
                         pending_takeover.push(cmd);
                         if initiate {
                             takeover_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_secs(8));
                             if let Err(e) = built.spirc.transfer(None) {
                                 eprintln!("takeover transfer failed: {e}");
-                                pending_takeover.clear();
                                 takeover_deadline = None;
-                                emit(
+                                fail_pending_takeover(
                                     &handle,
                                     session,
-                                    PlayerEvt::Failed(
-                                        "Couldn't transfer playback to this computer.".to_string(),
-                                        thread_load_seq,
-                                    ),
+                                    &mut pending_takeover,
+                                    &mut pending_takeover_seq,
+                                    thread_load_seq,
                                 );
                             }
                         }
@@ -511,10 +571,13 @@ async fn run(
                     } else {
                         handle_cmd(
                             &built.spirc,
+                            &built.player,
                             &handle,
                             session,
                             cmd,
                             &mut activated,
+                            &mut stopped,
+                            local_inactive,
                             &mut last_load,
                             &mut awaiting_playing,
                             &mut load_retries,
@@ -576,6 +639,7 @@ async fn run(
                                     }
                                 }
                                 PlayerEvent::TrackChanged { audio_item } => {
+                                    stopped = false;
                                     last_track_uri = Some(audio_item.uri.clone());
                                     last_position_ms = 0;
                                     if last_load.is_none() {
@@ -588,12 +652,17 @@ async fn run(
                                     }
                                 }
                                 PlayerEvent::Stopped { track_id, .. } => {
+                                    // Preserve the stopped track's identity and last
+                                    // known position so a later Play replays that
+                                    // actual track (and its queued adds), not the
+                                    // original load's first track/offset.
                                     stopped = true;
-                                    if last_track_uri.as_deref() == Some(track_id.to_string().as_str()) {
-                                        last_track_uri = None;
+                                    let uri = track_id.to_string();
+                                    if last_track_uri.as_deref() != Some(uri.as_str()) {
+                                        last_track_uri = Some(uri);
                                         last_position_ms = 0;
-                                        thread_load_in_flight = false;
                                     }
+                                    thread_load_in_flight = false;
                                 }
                                 PlayerEvent::SetQueue { next_tracks, .. } => {
                                     // Count-aware presence anywhere in next_tracks:
@@ -630,8 +699,14 @@ async fn run(
                                 PlayerEvent::SessionDisconnected { .. } => {
                                     local_inactive = true;
                                     stopped = true;
-                                    pending_takeover.clear();
                                     takeover_deadline = None;
+                                    fail_pending_takeover(
+                                        &handle,
+                                        session,
+                                        &mut pending_takeover,
+                                        &mut pending_takeover_seq,
+                                        thread_load_seq,
+                                    );
                                 }
                                 PlayerEvent::SessionConnected { .. } => {
                                     local_inactive = false;
@@ -675,12 +750,26 @@ async fn run(
                         None => {
                             // Preserve was_playing/capture: the task-end arm
                             // resumes paused/playing from the same state.
+                            fail_pending_takeover(
+                                &handle,
+                                session,
+                                &mut pending_takeover,
+                                &mut pending_takeover_seq,
+                                thread_load_seq,
+                            );
                             continue 'outer;
                         }
                     }
                 }
                 _ = &mut built.task => {
                     // Spirc task ended (disconnect): rebuild after a short backoff.
+                    fail_pending_takeover(
+                        &handle,
+                        session,
+                        &mut pending_takeover,
+                        &mut pending_takeover_seq,
+                        thread_load_seq,
+                    );
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue 'outer;
                 }
@@ -692,17 +781,13 @@ async fn run(
                     }
                 }, if takeover_deadline.is_some() => {
                     takeover_deadline = None;
-                    if !pending_takeover.is_empty() {
-                        pending_takeover.clear();
-                        emit(
-                            &handle,
-                            session,
-                            PlayerEvt::Failed(
-                                "Couldn't transfer playback to this computer.".to_string(),
-                                thread_load_seq,
-                            ),
-                        );
-                    }
+                    fail_pending_takeover(
+                        &handle,
+                        session,
+                        &mut pending_takeover,
+                        &mut pending_takeover_seq,
+                        thread_load_seq,
+                    );
                 }
                 _ = tokio::time::sleep_until(retry_deadline), if awaiting_playing => {
                     awaiting_playing = false;
@@ -713,30 +798,44 @@ async fn run(
                             effective_adds.extend(pending_queue_adds.iter().cloned());
                             let (load, queue_incorporated) =
                                 build_replay_load(orig, &last_track_uri, &effective_adds);
-                            let ok = handle_load(&built.spirc, &load, was_playing, last_position_ms, last_shuffle, last_repeat_ctx, last_repeat_track).await.is_ok();
-                            if ok {
-                                let mut failed_adds: Vec<String> = Vec::new();
-                                let mut promoted: Vec<String> = Vec::new();
-                                for uri in if queue_incorporated { &[][..] } else { &effective_adds[..] } {
-                                    let add_ok = SpotifyUri::from_uri(uri)
-                                        .map(|p| built.spirc.add_to_queue(p).is_ok())
-                                        .unwrap_or(false);
-                                    if add_ok {
-                                        promoted.push(uri.clone());
+                            match handle_load(
+                                &built.spirc,
+                                &load,
+                                was_playing,
+                                last_position_ms,
+                                last_shuffle,
+                                last_repeat_ctx,
+                                last_repeat_track,
+                            )
+                            .await
+                            {
+                                Ok(()) => {
+                                    if queue_incorporated {
+                                        last_queue_adds = effective_adds;
+                                        pending_queue_adds.clear();
                                     } else {
-                                        failed_adds.push(uri.clone());
+                                        let (promoted, failed) =
+                                            apply_queue_adds(&built.spirc, &effective_adds);
+                                        last_queue_adds = promoted;
+                                        pending_queue_adds = failed;
                                     }
+                                    awaiting_playing = true;
+                                    thread_load_in_flight = true;
+                                    retry_deadline = tokio::time::Instant::now()
+                                        + Duration::from_secs(5);
                                 }
-                                if queue_incorporated {
-                                    promoted = effective_adds.clone();
+                                Err(e) => {
+                                    thread_load_in_flight = false;
+                                    load_retries = 0;
+                                    emit(
+                                        &handle,
+                                        session,
+                                        PlayerEvt::Failed(e, thread_load_seq),
+                                    );
                                 }
-                                last_queue_adds = promoted;
-                                pending_queue_adds = failed_adds;
                             }
-                            awaiting_playing = true;
-                            thread_load_in_flight = true;
-                            retry_deadline =
-                                tokio::time::Instant::now() + Duration::from_secs(5);
+                        } else {
+                            thread_load_in_flight = false;
                         }
                     } else {
                         thread_load_in_flight = false;
@@ -840,10 +939,13 @@ async fn handle_load(
 #[allow(clippy::too_many_arguments)]
 async fn handle_cmd(
     spirc: &Spirc,
+    player: &std::sync::Arc<Player>,
     handle: &AppHandle<State>,
     session: u64,
     cmd: PlayerCmd,
     activated: &mut bool,
+    stopped: &mut bool,
+    local_inactive: bool,
     last_load: &mut Option<PlayerCmd>,
     awaiting_playing: &mut bool,
     load_retries: &mut u8,
@@ -901,21 +1003,28 @@ async fn handle_cmd(
                         offset_uri.or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
                     *last_position_ms = position_ms;
                     *was_playing = false;
-                    *awaiting_playing = false;
+                    *stopped = false;
+                    *awaiting_playing = true;
                     *load_retries = 0;
                     *last_load = Some(load_cmd);
                     last_queue_adds.clear();
                     pending_queue_adds.clear();
                     *thread_load_in_flight = true;
+                    *retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 }
-                Err(e) => emit(handle, session, PlayerEvt::Failed(e, seq)),
+                Err(e) => {
+                    *awaiting_playing = false;
+                    *load_retries = 0;
+                    *thread_load_in_flight = false;
+                    emit(handle, session, PlayerEvt::Failed(e, seq));
+                }
             }
             Flow::Continue
         }
         PlayerCmd::Load { seq, .. } => {
             *thread_load_seq = seq;
             activate(spirc, activated).await;
-            if handle_load(
+            match handle_load(
                 spirc,
                 &cmd,
                 true,
@@ -925,47 +1034,96 @@ async fn handle_cmd(
                 *last_repeat_track,
             )
             .await
-            .is_ok()
             {
-                if let PlayerCmd::Load {
-                    tracks, offset_uri, ..
-                } = &cmd
-                {
-                    *last_track_uri = offset_uri
-                        .clone()
-                        .or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
-                    *last_position_ms = 0;
-                    *was_playing = true;
+                Ok(()) => {
+                    if let PlayerCmd::Load {
+                        tracks, offset_uri, ..
+                    } = &cmd
+                    {
+                        *last_track_uri = offset_uri
+                            .clone()
+                            .or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
+                        *last_position_ms = 0;
+                        *was_playing = true;
+                    }
+                    *stopped = false;
+                    *last_load = Some(cmd);
+                    last_queue_adds.clear();
+                    pending_queue_adds.clear();
+                    *thread_load_in_flight = true;
+                    *load_retries = 0;
+                    *awaiting_playing = true;
+                    *retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
                 }
-                *last_load = Some(cmd);
-                last_queue_adds.clear();
-                pending_queue_adds.clear();
-                *thread_load_in_flight = true;
-                *load_retries = 0;
-                *awaiting_playing = true;
-                *retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                Err(e) => {
+                    *awaiting_playing = false;
+                    *load_retries = 0;
+                    *thread_load_in_flight = false;
+                    emit(handle, session, PlayerEvt::Failed(e, seq));
+                }
             }
             Flow::Continue
         }
         PlayerCmd::TransferHere(seq) => {
             *thread_load_seq = seq;
-            activate(spirc, activated).await;
+            // A fresh/inactive spirc must transfer (which activates on success);
+            // calling activate() first made librespot ignore the transfer state.
             if let Err(e) = spirc.transfer(None) {
                 eprintln!("transfer failed: {e}");
                 emit(
                     handle,
                     session,
-                    PlayerEvt::Failed(
-                        "Couldn't transfer playback to this computer.".to_string(),
-                        seq,
-                    ),
+                    PlayerEvt::Failed(TAKEOVER_FAILED_MSG.to_string(), seq),
                 );
             }
             Flow::Continue
         }
         PlayerCmd::Play => {
             *was_playing = true;
-            let _ = spirc.play();
+            if *stopped && let Some(orig) = last_load.clone() {
+                let mut effective_adds = last_queue_adds.clone();
+                effective_adds.extend(pending_queue_adds.iter().cloned());
+                let (load, queue_incorporated) =
+                    build_replay_load(&orig, last_track_uri, &effective_adds);
+                let seq = command_seq(&orig).unwrap_or(*thread_load_seq);
+                *thread_load_seq = seq;
+                match handle_load(
+                    spirc,
+                    &load,
+                    true,
+                    *last_position_ms,
+                    *last_shuffle,
+                    *last_repeat_ctx,
+                    *last_repeat_track,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        *stopped = false;
+                        if queue_incorporated {
+                            *last_queue_adds = effective_adds;
+                            pending_queue_adds.clear();
+                        } else {
+                            let (promoted, failed) = apply_queue_adds(spirc, &effective_adds);
+                            *last_queue_adds = promoted;
+                            *pending_queue_adds = failed;
+                        }
+                        *last_load = Some(orig);
+                        *awaiting_playing = true;
+                        *thread_load_in_flight = true;
+                        *load_retries = 0;
+                        *retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                    }
+                    Err(e) => {
+                        *awaiting_playing = false;
+                        *load_retries = 0;
+                        *thread_load_in_flight = false;
+                        emit(handle, session, PlayerEvt::Failed(e, seq));
+                    }
+                }
+            } else {
+                let _ = spirc.play();
+            }
             Flow::Continue
         }
         PlayerCmd::Pause => {
@@ -973,6 +1131,14 @@ async fn handle_cmd(
             *awaiting_playing = false;
             *load_retries = 0;
             let _ = spirc.pause();
+            Flow::Continue
+        }
+        PlayerCmd::Stop => {
+            *was_playing = false;
+            *awaiting_playing = false;
+            *load_retries = 0;
+            *stopped = true;
+            player.stop();
             Flow::Continue
         }
         PlayerCmd::Next => {
@@ -995,10 +1161,32 @@ async fn handle_cmd(
             Flow::Continue
         }
         PlayerCmd::AddToQueue(uri) => {
-            if let Ok(parsed) = SpotifyUri::from_uri(&uri)
-                && spirc.add_to_queue(parsed).is_ok()
-            {
-                pending_queue_adds.push(uri.clone());
+            if local_inactive {
+                emit_status(
+                    handle,
+                    session,
+                    "Couldn't add that track while another device is playing \u{2014} press play to take over on this computer."
+                        .to_string(),
+                );
+                return Flow::Continue;
+            }
+            let added = SpotifyUri::from_uri(&uri).ok().and_then(|parsed| {
+                match spirc.add_to_queue(parsed) {
+                    Ok(()) => Some(()),
+                    Err(e) => {
+                        eprintln!("add to queue failed: {e}");
+                        None
+                    }
+                }
+            });
+            if added.is_some() {
+                pending_queue_adds.push(uri);
+            } else {
+                emit_status(
+                    handle,
+                    session,
+                    "Couldn't add that track to the queue.".to_string(),
+                );
             }
             Flow::Continue
         }
@@ -1054,12 +1242,61 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
 
 #[cfg(test)]
 mod tests {
-    use super::volume_u16;
+    use super::{PlayerCmd, build_replay_load, command_seq, is_takeover_transport, volume_u16};
 
     #[test]
     fn volume_percent_maps_linearly_to_mixer_u16() {
         assert_eq!(volume_u16(0.0), 0);
         assert_eq!(volume_u16(0.5), 32768);
         assert_eq!(volume_u16(1.0), u16::MAX);
+    }
+
+    #[test]
+    fn replay_load_overrides_offset_and_keeps_queue_adds() {
+        let orig = PlayerCmd::Load {
+            context: None,
+            tracks: Some(vec!["spotify:track:first".to_string()]),
+            offset_uri: Some("spotify:track:first".to_string()),
+            seq: 7,
+        };
+        let adds = vec!["spotify:track:queued".to_string()];
+        let (load, incorporated) =
+            build_replay_load(&orig, &Some("spotify:track:stopped".to_string()), &adds);
+        assert!(incorporated);
+        match load {
+            PlayerCmd::Load {
+                tracks, offset_uri, ..
+            } => {
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:stopped"));
+                assert_eq!(
+                    tracks,
+                    Some(vec![
+                        "spotify:track:stopped".to_string(),
+                        "spotify:track:queued".to_string()
+                    ])
+                );
+            }
+            _ => panic!("expected Load replay"),
+        }
+    }
+
+    #[test]
+    fn transport_takeover_and_command_seq() {
+        assert!(is_takeover_transport(&PlayerCmd::Play));
+        assert!(is_takeover_transport(&PlayerCmd::Pause));
+        assert!(is_takeover_transport(&PlayerCmd::Stop));
+        assert!(is_takeover_transport(&PlayerCmd::Seek(1000)));
+        assert!(!is_takeover_transport(&PlayerCmd::Volume(0.5)));
+        assert!(!is_takeover_transport(&PlayerCmd::AddToQueue(
+            "spotify:track:x".to_string()
+        )));
+        let load = PlayerCmd::Load {
+            context: None,
+            tracks: Some(vec!["spotify:track:x".to_string()]),
+            offset_uri: None,
+            seq: 42,
+        };
+        assert_eq!(command_seq(&load), Some(42));
+        assert_eq!(command_seq(&PlayerCmd::Pause), None);
     }
 }

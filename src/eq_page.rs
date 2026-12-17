@@ -19,6 +19,31 @@ fn fmt_freq(f: f64) -> String {
     }
 }
 
+/// Built-in preset names are reserved (case-insensitively) so a custom preset
+/// can never duplicate or shadow one.
+fn builtin_preset_name_exists(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty()
+        && BUILTIN_PRESETS
+            .iter()
+            .any(|(builtin, _, _)| builtin.eq_ignore_ascii_case(name))
+}
+
+thread_local! {
+    static SLIDER_DRAG_ORIGIN: std::cell::RefCell<std::collections::HashMap<&'static str, f32>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn note_slider_drag_start(key: &'static str, current: f32) {
+    SLIDER_DRAG_ORIGIN.with(|origins| {
+        origins.borrow_mut().entry(key).or_insert(current);
+    });
+}
+
+fn take_slider_drag_origin(key: &'static str) -> Option<f32> {
+    SLIDER_DRAG_ORIGIN.with(|origins| origins.borrow_mut().remove(key))
+}
+
 impl State {
     fn persist_eq(&mut self) {
         if let Ok(params) = self.eq_params.read() {
@@ -48,9 +73,21 @@ impl State {
         self.persist_eq();
     }
 
+    fn restore_eq_slider(&mut self, index: Option<usize>, value: f32) {
+        {
+            let mut params = self.eq_params.write().unwrap_or_else(|e| e.into_inner());
+            match index {
+                Some(i) => params.gains[i] = value,
+                None => params.preamp_db = value,
+            }
+        }
+        self.persist_eq();
+        self.version += 1;
+    }
+
     fn save_custom_preset(&mut self) {
         let name = self.eq_name_input.text.trim().to_string();
-        if name.is_empty() {
+        if name.is_empty() || builtin_preset_name_exists(&name) {
             return;
         }
         let params = *self.eq_params.read().unwrap_or_else(|e| e.into_inner());
@@ -96,6 +133,11 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         ));
     }
     for custom in &s.settings.custom_presets {
+        // Ignore stale saved presets that collide with a built-in name; they
+        // must never duplicate or shadow the built-in chip.
+        if builtin_preset_name_exists(&custom.name) {
+            continue;
+        }
         let gains = custom.gains;
         let preamp = custom.preamp_db;
         let name = custom.name.clone();
@@ -164,6 +206,7 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         .border(1.0, t.border)
         .on_edit(|s: &mut State| &mut s.eq_name_input)
         .on_submit(|s: &mut State, _tx| s.save_custom_preset());
+    let builtin_conflict = builtin_preset_name_exists(&preset_name);
     let mut save_btn = el()
         .key("eq-save-preset")
         .role("button")
@@ -172,7 +215,7 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         .px(16.0)
         .radius(8.0)
         .center();
-    if preset_name.is_empty() {
+    if preset_name.is_empty() || builtin_conflict {
         save_btn = save_btn
             .disabled(true)
             .fill(t.raised)
@@ -188,6 +231,7 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             .on_press(|s: &mut State| s.save_custom_preset());
     }
     let overwrite_hint = !preset_name.is_empty()
+        && !builtin_conflict
         && s.settings
             .custom_presets
             .iter()
@@ -195,6 +239,7 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
     let save_row = row()
         .gap(10.0)
         .center_y()
+        .flex_wrap()
         .child(
             text("Save current as")
                 .font(ty::ROW_SECONDARY)
@@ -202,7 +247,13 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         )
         .child(name_field)
         .child(save_btn);
-    let save_row = if overwrite_hint {
+    let save_row = if builtin_conflict {
+        save_row.child(
+            text("Built-in preset names can't be reused")
+                .font(ty::ROW_SECONDARY)
+                .color(t.danger),
+        )
+    } else if overwrite_hint {
         save_row.child(
             text(format!("Will replace \u{201c}{preset_name}\u{201d}"))
                 .font(ty::ROW_SECONDARY)
@@ -286,20 +337,44 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             .disabled(slider_disabled)
             .content(visual);
         if !slider_disabled {
-            slider = slider.on_change(move |s: &mut State, v, done| {
-                {
-                    let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
-                    match index {
-                        Some(i) => params.gains[i] = v,
-                        None => params.preamp_db = v,
+            slider = slider
+                .on_change(move |s: &mut State, v, done| {
+                    if done {
+                        let _ = take_slider_drag_origin(key);
+                        {
+                            let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
+                            match index {
+                                Some(i) => params.gains[i] = v,
+                                None => params.preamp_db = v,
+                            }
+                        }
+                        s.persist_eq();
+                        s.version += 1;
+                    } else {
+                        let current = match index {
+                            Some(i) => s.settings.eq.gains[i],
+                            None => s.settings.eq.preamp_db,
+                        };
+                        note_slider_drag_start(key, current);
+                        {
+                            let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
+                            match index {
+                                Some(i) => params.gains[i] = v,
+                                None => params.preamp_db = v,
+                            }
+                        }
+                        if let Ok(params) = s.eq_params.read() {
+                            s.settings.eq = *params;
+                        }
                     }
-                }
-                if done {
-                    s.persist_eq();
-                } else if let Ok(params) = s.eq_params.read() {
-                    s.settings.eq = *params;
-                }
-            });
+                })
+                .on_cancel(move |s: &mut State| {
+                    let orig = take_slider_drag_origin(key).unwrap_or_else(|| match index {
+                        Some(i) => s.settings.eq.gains[i],
+                        None => s.settings.eq.preamp_db,
+                    });
+                    s.restore_eq_slider(index, orig);
+                });
         }
         let nonzero = value != 0.0;
         let mut readout = el()
@@ -502,11 +577,13 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                     rune::Phase::Up => {
                         if drag.cancelled() {
                             if let (Some(i), Some(orig)) = (s.eq_drag_band, s.eq_drag_orig) {
-                                set_curve_gain(s, i, orig);
+                                // A concurrent mid-drag save may have persisted the
+                                // dragged value; restore the exact pre-drag gain and
+                                // rewrite disk to it.
+                                s.restore_eq_slider(Some(i), orig);
+                            } else {
+                                s.persist_eq();
                             }
-                            // A concurrent mid-drag save may have persisted the
-                            // dragged value; rewrite disk to the restored state.
-                            s.persist_eq();
                         } else {
                             s.persist_eq();
                         }
@@ -721,9 +798,36 @@ fn active_preset_name(s: &State) -> Option<String> {
         }
     }
     for custom in &s.settings.custom_presets {
+        if builtin_preset_name_exists(&custom.name) {
+            continue;
+        }
         if same_curve(custom.gains) && (eq.preamp_db - custom.preamp_db).abs() < 0.01 {
             return Some(custom.name.clone());
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{builtin_preset_name_exists, note_slider_drag_start, take_slider_drag_origin};
+
+    #[test]
+    fn builtin_preset_names_are_reserved_case_insensitively() {
+        assert!(builtin_preset_name_exists("Flat"));
+        assert!(builtin_preset_name_exists("flat"));
+        assert!(builtin_preset_name_exists("  BASS BOOST  "));
+        assert!(!builtin_preset_name_exists("My Flat Curve"));
+        assert!(!builtin_preset_name_exists(""));
+    }
+
+    #[test]
+    fn slider_drag_origin_keeps_pre_drag_value_until_finished() {
+        let key = "eq-test-cancel-origin";
+        let _ = take_slider_drag_origin(key);
+        note_slider_drag_start(key, 3.5);
+        note_slider_drag_start(key, 7.0);
+        assert_eq!(take_slider_drag_origin(key), Some(3.5));
+        assert_eq!(take_slider_drag_origin(key), None);
+    }
 }

@@ -52,12 +52,10 @@ impl State {
                 let restore_controls = self.playback.restore_controls.take();
                 let wanted_opt = self.playback.pending_wanted_context.clone();
                 let wanted_context = wanted_opt.clone().flatten();
-                if self.playback.timed_out_desired == Some(true) {
-                    self.playback.timed_out_desired = None;
-                    if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
-                        self.status = None;
-                    }
-                }
+                self.playback.stopped = false;
+                // A confirmed Playing/TrackStarted resolves any timed-out
+                // command, including a timed-out Pause (desired=false).
+                self.clear_timed_out();
                 self.playback.seek_preview = None;
                 if self.playback.play_pending != Some(false) {
                     self.playback.play_pending = None;
@@ -135,19 +133,34 @@ impl State {
                 let is_new_track = track_uri
                     .as_ref()
                     .is_some_and(|u| Some(u) != current_uri.as_ref());
-                if load_pending && is_new_track {
-                    // Load landed paused on a new track: build its snapshot via
-                    // the TrackStarted path (stamps wanted context, settles the
-                    // load), then apply the paused position/state below.
-                    let uri = track_uri.clone().unwrap();
+                self.playback.stopped = false;
+                if load_pending && (is_new_track || self.playback.play_pending.is_none()) {
+                    // Load landed paused on a new track, or a paused Restore
+                    // acknowledged the same track: build/stamp its snapshot via
+                    // the TrackStarted path (which also settles the load), then
+                    // apply the paused position/state below.
+                    let uri = track_uri.unwrap_or_else(|| {
+                        self.playback
+                            .track()
+                            .map(|t| t.uri.clone())
+                            .unwrap_or_default()
+                    });
                     let seq = self.playback.load_seq;
+                    let timed_out_before = self.playback.timed_out_desired;
+                    let status_before = self.status.clone();
                     self.apply_player_event(PlayerEvt::TrackStarted(uri, seq));
-                    if self.playback.timed_out_desired == Some(false) {
-                        self.playback.timed_out_desired = None;
-                        if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
-                            self.status = None;
+                    // The synthetic TrackStarted only builds the snapshot; this
+                    // event is Paused, so it must not confirm a timed-out Play.
+                    if timed_out_before == Some(true) && self.playback.timed_out_desired.is_none() {
+                        self.playback.timed_out_desired = Some(true);
+                        if self.status.is_none()
+                            && status_before.as_deref()
+                                == Some(crate::playback::PENDING_TIMEOUT_MSG)
+                        {
+                            self.status = status_before;
                         }
                     }
+                    self.clear_timed_out_if_confirmed(false);
                     if self.playback.play_pending == Some(false) {
                         self.playback.play_pending = None;
                         self.playback.play_pending_since = None;
@@ -163,12 +176,7 @@ impl State {
                     // anchor only -- discarding prev/wanted/deadline here would
                     // orphan the load's rollback. A pending PAUSE is however
                     // fulfilled by any Paused event, so clear just the flag.
-                    if self.playback.timed_out_desired == Some(false) {
-                        self.playback.timed_out_desired = None;
-                        if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
-                            self.status = None;
-                        }
-                    }
+                    self.clear_timed_out_if_confirmed(false);
                     if self.playback.play_pending == Some(false) {
                         self.playback.play_pending = None;
                         self.playback.play_pending_since = None;
@@ -183,12 +191,7 @@ impl State {
                 } else {
                     self.settle_load(false);
                     self.playback.seek_preview = None;
-                    if self.playback.timed_out_desired == Some(false) {
-                        self.playback.timed_out_desired = None;
-                        if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
-                            self.status = None;
-                        }
-                    }
+                    self.clear_timed_out_if_confirmed(false);
                     if self.playback.play_pending == Some(false) {
                         self.playback.play_pending = None;
                         self.playback.play_pending_since = None;
@@ -221,19 +224,18 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                self.playback.stopped = true;
                 if self.playback.load_in_flight && self.playback.play_pending == Some(true) {
                     // Load still in flight: preserve rollback pair, wanted
                     // stamp, and deadline; only the snapshot pauses.
+                    self.clear_timed_out_if_confirmed(false);
                     if let Some(snap) = &mut self.playback.snapshot {
                         snap.is_playing = false;
                     }
                 } else {
                     self.settle_load(true);
                     self.playback.seek_preview = None;
-                    self.playback.timed_out_desired = None;
-                    if self.status.as_deref() == Some(crate::playback::PENDING_TIMEOUT_MSG) {
-                        self.status = None;
-                    }
+                    self.clear_timed_out_if_confirmed(false);
                     if self.playback.play_pending != Some(true) {
                         self.playback.play_pending = None;
                         self.playback.play_pending_since = None;
@@ -265,6 +267,7 @@ impl State {
                 self.playback.seek_preview = None;
                 self.playback.play_pending = None;
                 self.playback.play_pending_since = None;
+                self.playback.stopped = false;
                 self.status = Some(message);
                 if let Some(snap) = &mut self.playback.snapshot {
                     snap.is_playing = false;
@@ -281,6 +284,7 @@ impl State {
                     self.playback.play_pending_since = None;
                     self.playback.timed_out_desired = None;
                     self.playback.seek_preview = None;
+                    self.playback.stopped = false;
                     self.settle_load(true);
                     self.status = Some(message);
                     if let Some(snap) = &mut self.playback.snapshot {
@@ -301,6 +305,20 @@ impl State {
                 }
             }
             PlayerEvt::SessionInactive => {
+                // Another device took over: the local spirc's pending load or
+                // optimistic play/pause will not land, and a stale is_playing
+                // snapshot would make the Play button a no-op instead of
+                // retaking playback. Settle everything back to inactive/paused.
+                self.playback.play_pending = None;
+                self.playback.play_pending_since = None;
+                self.playback.seek_preview = None;
+                self.playback.restore_controls = None;
+                self.settle_load(true);
+                self.clear_timed_out();
+                self.playback.stopped = false;
+                if let Some(snap) = &mut self.playback.snapshot {
+                    snap.is_playing = false;
+                }
                 self.status = Some(
                     "Playback moved to another device \u{2014} press play or skip to take back over on this computer."
                         .to_string(),
@@ -358,6 +376,8 @@ impl State {
                             s.art.request(&url, 48.0, &handle);
                         }
                         s.request_like_states(vec![track.uri.clone()]);
+                        #[cfg(target_os = "linux")]
+                        s.publish_mpris();
                     }
                 });
             }

@@ -27,17 +27,14 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
-/// Paging items with null entries dropped (search returns null placeholders).
-fn de_items<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+/// Paging items keeping null placeholders (search returns null rows) so the
+/// caller can record the raw page size used to advance server offsets.
+fn de_raw_items<'de, D, T>(deserializer: D) -> Result<Vec<Option<T>>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?
-        .unwrap_or_default()
-        .into_iter()
-        .flatten()
-        .collect())
+    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// Null → empty vec (image-less playlists/albums send `"images": null`).
@@ -253,15 +250,42 @@ pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<Tra
     })
 }
 
-// No field defaults: Spotify paging objects always carry items/total/next (next may be
-// null), and `#[serde(default)]` on a generic field would drag in a `T: Default` bound.
-#[derive(Clone, Deserialize)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+/// Paging wrapper. `raw_count` is the number of server rows in the page before
+/// null/unavailable placeholders are dropped -- pagination must advance offsets
+/// by this, not by `items.len()` (which only counts playable/rendered rows).
+#[derive(Clone)]
 pub struct Page<T> {
-    #[serde(deserialize_with = "de_items")]
     pub items: Vec<T>,
-    #[serde(deserialize_with = "de_u32")]
     pub total: u32,
+    /// Populated by deserialization; pagination callers advance by this.
+    #[allow(dead_code)]
+    pub raw_count: u32,
+}
+
+impl<'de, T> Deserialize<'de> for Page<T>
+where
+    T: Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(bound(deserialize = "T: Deserialize<'de>"))]
+        struct RawPage<T> {
+            #[serde(default, deserialize_with = "de_raw_items")]
+            items: Vec<Option<T>>,
+            #[serde(default, deserialize_with = "de_u32")]
+            total: u32,
+        }
+        let raw = RawPage::<T>::deserialize(deserializer)?;
+        let raw_count = raw.items.len() as u32;
+        Ok(Self {
+            items: raw.items.into_iter().flatten().collect(),
+            total: raw.total,
+            raw_count,
+        })
+    }
 }
 
 impl<T> Default for Page<T> {
@@ -269,6 +293,7 @@ impl<T> Default for Page<T> {
         Self {
             items: Vec::new(),
             total: 0,
+            raw_count: 0,
         }
     }
 }
@@ -487,6 +512,23 @@ mod tests {
         assert_eq!(fmt_duration(59_000), "0:59");
         assert_eq!(fmt_duration(61_500), "1:01");
         assert_eq!(fmt_duration(3_661_000), "1:01:01");
+    }
+
+    #[test]
+    fn page_counts_raw_rows_before_dropping_nulls() {
+        let page: Page<RawTrack> = serde_json::from_str(
+            r#"{"items":[null,{"id":"a","name":"A","uri":"spotify:track:a"},null],"total":3}"#,
+        )
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, "a");
+        assert_eq!(page.total, 3);
+        assert_eq!(page.raw_count, 3);
+
+        let empty: Page<RawTrack> = serde_json::from_str(r#"{"items":null,"total":null}"#).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.raw_count, 0);
     }
 
     #[test]

@@ -21,6 +21,7 @@ pub struct MprisSnapshot {
     pub track_id: String,
     pub duration_ms: u64,
     pub playing: bool,
+    pub stopped: bool,
     pub shuffle: bool,
     pub repeat: String, // "None" | "Playlist" | "Track"
     pub volume: f64,
@@ -42,7 +43,7 @@ impl MprisSnapshot {
     }
 
     pub fn playback_status(&self) -> &'static str {
-        if self.track_id.is_empty() {
+        if self.track_id.is_empty() || self.stopped {
             "Stopped"
         } else if self.playing {
             "Playing"
@@ -53,9 +54,10 @@ impl MprisSnapshot {
 
     fn fingerprint(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{:.3}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{:.3}|{}|{}|{}|{}",
             self.track_id,
             self.playing,
+            self.stopped,
             self.shuffle,
             self.repeat,
             self.duration_ms,
@@ -68,6 +70,16 @@ impl MprisSnapshot {
     }
 }
 
+fn track_path(track_id: &str) -> String {
+    format!("/com/ferrite/track/{track_id}")
+}
+
+/// MPRIS SetPosition requires the exact object path of the current track;
+/// suffix matches would accept unrelated/prefix-extended track ids.
+fn track_path_matches(current_track_id: &str, path: &str) -> bool {
+    !current_track_id.is_empty() && track_path(current_track_id) == path
+}
+
 fn metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     let mut m: HashMap<String, OwnedValue> = HashMap::new();
     let mut put = |k: &str, v: Value<'_>| {
@@ -76,8 +88,7 @@ fn metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
         }
     };
     if !snap.track_id.is_empty() {
-        let path = format!("/com/ferrite/track/{}", snap.track_id);
-        if let Ok(path) = ObjectPath::try_from(path.as_str()) {
+        if let Ok(path) = ObjectPath::try_from(track_path(&snap.track_id).as_str()) {
             put("mpris:trackid", Value::ObjectPath(path));
         }
         put("mpris:length", Value::I64(snap.duration_ms as i64 * 1000));
@@ -137,6 +148,7 @@ impl State {
         out.track_id = track_id;
         out.duration_ms = duration_ms;
         out.playing = self.playback.is_playing();
+        out.stopped = self.playback.stopped;
         out.shuffle = snap.as_ref().map(|sn| sn.shuffle).unwrap_or(false);
         out.repeat = match snap.as_ref().map(|sn| sn.repeat) {
             Some(crate::model::RepeatMode::Context) => "Playlist".to_string(),
@@ -178,7 +190,7 @@ impl PlayerIface {
         self.update(|s, _| s.toggle_play());
     }
     fn stop(&self) {
-        self.update(|s, _| s.pause());
+        self.update(|s, _| s.stop());
     }
     fn next(&self) {
         self.update(|s, _| s.next_track());
@@ -192,13 +204,17 @@ impl PlayerIface {
             .max(0) as u64;
         self.update(move |s, _| s.seek_ms(pos));
     }
-    fn set_position(&self, track_id: ObjectPath<'_>, position: i64) {
+    fn set_position(&self, track_id: ObjectPath<'_>, position: i64) -> zbus::fdo::Result<()> {
         let snap = self.snapshot();
         let path = track_id.as_str();
-        if !snap.track_id.is_empty() && path.ends_with(&snap.track_id) {
-            let pos = (position / 1000).max(0) as u64;
-            self.update(move |s, _| s.seek_ms(pos));
+        if !track_path_matches(&snap.track_id, path) {
+            return Err(zbus::fdo::Error::InvalidArgs(format!(
+                "{path} is not the current track"
+            )));
         }
+        let pos = (position / 1000).max(0) as u64;
+        self.update(move |s, _| s.seek_ms(pos));
+        Ok(())
     }
     fn open_uri(&self, uri: String) {
         self.update(move |s, _| {
@@ -435,5 +451,27 @@ mod tests {
         assert!(!meta.contains_key("xesam:artUrl"));
         assert!(meta.contains_key("mpris:trackid"));
         assert!(meta.contains_key("mpris:length"));
+    }
+
+    #[test]
+    fn set_position_path_requires_exact_current_track_path() {
+        assert!(track_path_matches("abc", "/com/ferrite/track/abc"));
+        assert!(!track_path_matches("abc", "/com/ferrite/track/xabc"));
+        assert!(!track_path_matches("abc", "/com/ferrite/track/abc/extra"));
+        assert!(!track_path_matches("", "/com/ferrite/track/"));
+    }
+
+    #[test]
+    fn stopped_snapshot_reports_stopped_not_paused() {
+        let mut snap = MprisSnapshot {
+            track_id: "abc".to_string(),
+            playing: false,
+            ..Default::default()
+        };
+        assert_eq!(snap.playback_status(), "Paused");
+        snap.stopped = true;
+        assert_eq!(snap.playback_status(), "Stopped");
+        snap.playing = true;
+        assert_eq!(snap.playback_status(), "Stopped");
     }
 }

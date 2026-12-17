@@ -1,4 +1,4 @@
-use crate::api::{Client, Profile};
+use crate::api::{Client, Profile, RATE_LIMIT_MSG};
 use crate::auth;
 use crate::state::State;
 use crate::store;
@@ -161,17 +161,33 @@ impl State {
                 expires_at: Instant::now(),
             };
             let client = Client::new(token);
-            // Skip /me entirely when we have a cached profile: that endpoint has its
-            // own small quota bucket and 429s long before anything else. A 429 there
-            // must not block sign-in (the token itself is proven by the refresh).
-            let result = match cached_profile {
-                Some(profile) => Ok((client.clone(), profile)),
-                None => match client.me() {
-                    Ok(profile) => Ok((client.clone(), profile)),
-                    Err(e) if e.contains("rate-limiting") => {
-                        Ok((client.clone(), fallback_profile()))
+            // Validate the refresh token even when we skip /me for a cached profile:
+            // otherwise a revoked/expired token would install a dead client.
+            let mut expired = false;
+            let result = match client.validate_refresh_token() {
+                Err(e) => {
+                    if auth::is_auth_expired(&e) {
+                        expired = true;
+                        store::clear_refresh_token();
                     }
-                    Err(e) => Err(e),
+                    Err(e)
+                }
+                // Skip /me when we have a cached profile: that endpoint has its own
+                // small quota bucket and 429s long before anything else. A 429 there
+                // must not block sign-in (the token itself is proven by the refresh).
+                Ok(()) => match cached_profile {
+                    Some(profile) => Ok((client.clone(), profile)),
+                    None => match client.me() {
+                        Ok(profile) => Ok((client.clone(), profile)),
+                        Err(e) if e == RATE_LIMIT_MSG => Ok((client.clone(), fallback_profile())),
+                        Err(e) => {
+                            if auth::is_auth_expired(&e) {
+                                expired = true;
+                                store::clear_refresh_token();
+                            }
+                            Err(e)
+                        }
+                    },
                 },
             };
             handle.update_if(move |s, _| {
@@ -180,7 +196,14 @@ impl State {
                 }
                 match result {
                     Ok((client, profile)) => s.apply_login(client, profile),
-                    Err(message) => s.status = Some(message),
+                    Err(message) => {
+                        if expired {
+                            s.settings.profile_name = None;
+                            s.settings.profile_id = None;
+                            store::save_settings(&s.settings.clone());
+                        }
+                        s.status = Some(message);
+                    }
                 }
                 true
             });
@@ -228,13 +251,16 @@ fn finish_login(
                 let n = stream.read(&mut buf).unwrap_or(0);
                 let request = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let Some((path, query)) = request_path_and_query(&request) else {
+                    write_ignored_reply(&mut stream);
                     continue;
                 };
                 if path != "/callback" {
+                    write_ignored_reply(&mut stream);
                     continue;
                 }
                 let params = parse_query(query);
                 if params.get("state").map(String::as_str) != Some(expected_state) {
+                    write_ignored_reply(&mut stream);
                     continue;
                 }
                 if let Some(error) = params.get("error") {
@@ -367,6 +393,17 @@ fn write_failure_reply(stream: &mut std::net::TcpStream) {
     let _ = write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+        reply.len(),
+        reply
+    );
+    let _ = stream.flush();
+}
+
+fn write_ignored_reply(stream: &mut std::net::TcpStream) {
+    let reply = "Ignored request.";
+    let _ = write!(
+        stream,
+        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         reply.len(),
         reply
     );

@@ -1,7 +1,7 @@
 //! Track right-click context menu (kit context_menu + native playlist submenu).
 
 use crate::icons;
-use crate::state::{State, TrackMenu};
+use crate::state::{Detail, Page, State, TrackMenu};
 use crate::theme::Theme;
 use rune::El;
 
@@ -15,6 +15,12 @@ pub(crate) fn track_context_menu(
     let k = crate::theme::kit(t);
     let mut menu = rune_kit::context_menu("track-menu", trigger, Some(cm.press))
         .on_close(|s: &mut State| s.context_menu = None);
+    // Playlist membership actions are only valid while the playlist detail
+    // that opened this menu is still the visible page.
+    let detail_playlist = match (&s.detail, s.page) {
+        (Some(Detail::Playlist { id, .. }), Page::Detail) => Some(id.as_str()),
+        _ => None,
+    };
     let ctx = cm.context_uri.clone();
     let uri = cm.track.uri.clone();
     menu = menu.item(
@@ -94,7 +100,8 @@ pub(crate) fn track_context_menu(
     for playlist in &s.playlists {
         let playlist_id = playlist.id.clone();
         let playlist_name = playlist.name.clone();
-        let in_this = cm.playlist_id.as_deref() == Some(playlist.id.as_str());
+        let in_this = detail_playlist == Some(playlist.id.as_str())
+            && cm.playlist_id.as_deref() == Some(playlist.id.as_str());
         let item_uri = cm.track.uri.clone();
         let mut entry = rune_kit::MenuItem::new(if in_this {
             format!("{} (in this playlist)", playlist.name)
@@ -161,8 +168,10 @@ pub(crate) fn track_context_menu(
         s.toggle_like(like_uri.clone());
         s.context_menu = None;
     }));
-    if let Some(playlist_id) = &cm.playlist_id {
-        let playlist_id = playlist_id.clone();
+    if let Some(playlist_id) = cm.playlist_id.as_deref()
+        && detail_playlist == Some(playlist_id)
+    {
+        let playlist_id = playlist_id.to_string();
         let uri = cm.track.uri.clone();
         menu = menu.item(
             rune_kit::MenuItem::new("Remove from playlist")

@@ -4,6 +4,10 @@
 use crate::state::{Page, State};
 use rune::{Key, KeyEvent, MediaKey, TextEdit, Tx};
 
+fn plain_shortcut_mods(ev: &KeyEvent) -> bool {
+    !ev.mods.ctrl && !ev.mods.alt && !ev.mods.cmd && !ev.mods.logo
+}
+
 /// App-level key capture (runs before element handlers, after IME): hardware media
 /// keys always; transport shortcuts unless typing in a text field.
 pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -37,7 +41,15 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.display_name.is_none() {
         return false;
     }
-    if ev.key == Key::Escape && s.lyrics.open && s.lyrics.full {
+    // Overlays keep ownership of Escape: let the popover, timing dialog,
+    // context menu, or text field handle/close before exiting full-window
+    // lyrics underneath.
+    let overlay_owns_escape = s.popover.is_some()
+        || s.context_menu.is_some()
+        || s.lyrics_timing_open
+        || s.show_create_playlist
+        || tx.text_focused();
+    if ev.key == Key::Escape && s.lyrics.open && s.lyrics.full && !overlay_owns_escape {
         s.leave_lyrics_full();
         return true;
     }
@@ -62,6 +74,8 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !s.liked_filter_input.text.is_empty()
         && s.popover.is_none()
         && s.context_menu.is_none()
+        && !s.lyrics_timing_open
+        && !s.show_create_playlist
     {
         s.liked_filter_input = TextEdit::new("");
         s.liked_load_all = false;
@@ -74,6 +88,8 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         && !s.detail_filter_input.text.is_empty()
         && s.popover.is_none()
         && s.context_menu.is_none()
+        && !s.lyrics_timing_open
+        && !s.show_create_playlist
     {
         s.detail_filter_input = TextEdit::new("");
         s.version += 1;
@@ -117,7 +133,8 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if row_active
         && !tx.key_repeat()
         && let Some(focused) = &focused_row
-        && (ev.key == Key::Enter || matches!(&ev.key, Key::Text(t) if t == " "))
+        && (ev.key == Key::Enter
+            || (plain_shortcut_mods(ev) && matches!(&ev.key, Key::Text(t) if t == " ")))
     {
         if s.playback
             .track()
@@ -134,45 +151,80 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // stay global (only text fields suppress them, above).
     let control_focused = focused_key.is_some() && !row_active;
     match &ev.key {
-        Key::Text(t) if t == " " && !tx.key_repeat() => {
+        Key::Text(t) if plain_shortcut_mods(ev) && t == " " && !tx.key_repeat() => {
             if control_focused {
                 return false;
             }
             s.toggle_play();
             true
         }
-        Key::Text(t) if t == "/" && !tx.key_repeat() => {
+        Key::Text(t) if plain_shortcut_mods(ev) && t == "/" && !tx.key_repeat() => {
             s.open_page(Page::Search);
             tx.focus("search", true);
             true
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("n") && !tx.key_repeat() => {
+        Key::Text(t)
+            if plain_shortcut_mods(ev) && t.eq_ignore_ascii_case("n") && !tx.key_repeat() =>
+        {
             s.next_track();
             true
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("p") && !tx.key_repeat() => {
+        Key::Text(t)
+            if plain_shortcut_mods(ev) && t.eq_ignore_ascii_case("p") && !tx.key_repeat() =>
+        {
             s.prev_track();
             true
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("s") && !tx.key_repeat() => {
+        Key::Text(t)
+            if plain_shortcut_mods(ev) && t.eq_ignore_ascii_case("s") && !tx.key_repeat() =>
+        {
             s.toggle_shuffle();
             true
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("r") && !tx.key_repeat() => {
+        Key::Text(t)
+            if plain_shortcut_mods(ev) && t.eq_ignore_ascii_case("r") && !tx.key_repeat() =>
+        {
             s.cycle_repeat();
             true
         }
-        Key::Text(t) if t.eq_ignore_ascii_case("l") && !tx.key_repeat() => match if row_active {
-            s.focused_row.as_ref().map(|f| f.uri.clone())
-        } else {
-            s.playback.track().map(|track| track.uri.clone())
-        } {
-            Some(uri) => {
-                s.toggle_like(uri);
-                true
+        Key::Text(t)
+            if plain_shortcut_mods(ev) && t.eq_ignore_ascii_case("l") && !tx.key_repeat() =>
+        {
+            match if row_active {
+                s.focused_row.as_ref().map(|f| f.uri.clone())
+            } else {
+                s.playback.track().map(|track| track.uri.clone())
+            } {
+                Some(uri) => {
+                    s.toggle_like(uri);
+                    true
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_shortcut_mods;
+    use rune::{Key, KeyEvent, Mods};
+
+    fn text_event(t: &str, mods: Mods) -> KeyEvent {
+        KeyEvent {
+            key: Key::Text(t.to_string()),
+            mods,
+        }
+    }
+
+    #[test]
+    fn single_letter_shortcuts_ignore_command_modifiers() {
+        assert!(plain_shortcut_mods(&text_event("n", Mods::default())));
+        assert!(plain_shortcut_mods(&text_event("N", Mods::SHIFT)));
+        assert!(!plain_shortcut_mods(&text_event("n", Mods::CTRL)));
+        assert!(!plain_shortcut_mods(&text_event("n", Mods::ALT)));
+        assert!(!plain_shortcut_mods(&text_event("n", Mods::CMD)));
+        assert!(!plain_shortcut_mods(&text_event("n", Mods::LOGO)));
     }
 }

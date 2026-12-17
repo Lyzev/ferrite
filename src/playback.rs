@@ -123,6 +123,9 @@ pub struct PlaybackState {
     /// When set, a wheel-scrolled volume is shown immediately but the actual
     /// player/API update is delayed until scrolling settles (or this deadline).
     pub(crate) volume_wheel_due: Option<Instant>,
+    /// Local playback was explicitly stopped (MPRIS Stop / player stop), not
+    /// merely paused; reflected by MPRIS PlaybackStatus.
+    pub stopped: bool,
 }
 
 /// Quiet period after the last volume-wheel event before committing the
@@ -145,6 +148,15 @@ pub(crate) fn same_context(a: &str, b: &str) -> bool {
 
 pub(crate) const PENDING_TIMEOUT_MSG: &str =
     "That didn't take effect \u{2014} the player may be busy. Try again.";
+
+fn clear_timeout_state(timed_out_desired: &mut Option<bool>, status: &mut Option<String>) {
+    *timed_out_desired = None;
+    if status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
+        *status = None;
+    }
+}
+
+const LOCAL_UNAVAILABLE_MSG: &str = "Local player unavailable \u{2014} try again in a moment.";
 
 /// One rounded-percent definition shared by the bar display, mute icon, and
 /// toggle_mute (truncation vs rounding disagreed below 1%).
@@ -181,6 +193,23 @@ pub(crate) fn wheel_volume_delta(ev: &rune::WheelEvent) -> Option<f32> {
         ev.dy / 24.0
     };
     (delta.abs() > f32::EPSILON).then_some(delta)
+}
+
+/// Liked Songs as an explicit remote URI list: preserve the server/display
+/// order and keep the clicked track as an offset instead of moving it to index 0.
+fn liked_uris_and_offset(
+    liked: &[TrackRow],
+    offset_uri: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let uris: Vec<String> = liked
+        .iter()
+        .map(|t| t.uri.clone())
+        .filter(|u| !u.is_empty())
+        .collect();
+    let offset = offset_uri
+        .filter(|off| uris.iter().any(|u| u == *off))
+        .map(str::to_string);
+    (uris, offset)
 }
 
 impl PlaybackState {
@@ -240,6 +269,7 @@ impl PlaybackState {
         self.anchor_ms = snapshot.progress_ms;
         self.anchor_at = Some(Instant::now());
         self.display_ms = snapshot.progress_ms;
+        self.stopped = false;
         self.snapshot = Some(snapshot);
     }
 }
@@ -351,16 +381,24 @@ impl State {
             .as_deref()
             .filter(|ctx| ctx.starts_with("spotify:"))
         {
-            Some(SessionOrigin {
+            return Some(SessionOrigin {
                 ui_context: Some(ctx.to_string()),
                 tracks: None,
-            })
-        } else {
-            Some(SessionOrigin {
-                ui_context: None,
-                tracks: Some(vec![track.uri.clone()]),
-            })
+            });
         }
+        if let Some(ctx) = snap.context_uri.as_deref()
+            && let Some(tracks) = self.list_context_uris(ctx)
+            && !tracks.is_empty()
+        {
+            return Some(SessionOrigin {
+                ui_context: Some(ctx.to_string()),
+                tracks: Some(tracks),
+            });
+        }
+        Some(SessionOrigin {
+            ui_context: None,
+            tracks: Some(vec![track.uri.clone()]),
+        })
     }
 
     /// Called after the first player poll reports nothing active elsewhere.
@@ -507,12 +545,15 @@ impl State {
                             s.playback.context_uri = None;
                             s.playback.seek_preview = None;
                             s.playback.snapshot = None;
+                            s.playback.stopped = false;
                             if matches!(s.target, Target::Remote(_)) {
                                 // The remote target went away: fall back to this
                                 // computer (Ferrite's own Connect device).
                                 s.target = Target::Local;
                                 s.invalidate_pending();
                             }
+                            #[cfg(target_os = "linux")]
+                            s.publish_mpris();
                             s.maybe_restore_saved_session();
                         } else if let Some(snap) = &snapshot {
                             s.pending_restore = None;
@@ -521,18 +562,43 @@ impl State {
                                 .as_ref()
                                 .map(|d| Some(&d.id) == s.our_device_id().as_ref())
                                 .unwrap_or(false);
-                            let following_remote =
-                                s.player_tx.is_none() || matches!(s.target, Target::Remote(_));
-                            if following_remote && !device_is_ours {
-                                if let Some(dev) = &snap.device
-                                    && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
-                                {
-                                    s.target = Target::Remote(dev.id.clone());
-                                    s.clear_saved_session();
-                                }
-                            } else if matches!(s.target, Target::Remote(_)) && s.player_tx.is_some()
-                            {
+                            let discovered_own_from_remote =
+                                matches!(s.target, Target::Remote(_)) && device_is_ours;
+                            if discovered_own_from_remote {
+                                // Poll found Ferrite's own Connect device active while
+                                // we still targeted Remote: return to Local, drop
+                                // stale remote optimistic state, show this snapshot and
+                                // restore the local session origin from it.
+                                s.invalidate_pending_keep_local_seq();
                                 s.target = Target::Local;
+                                s.playback.restore_controls = None;
+                                s.playback.show(snap.clone());
+                                if let Some(origin) = s.origin_from_current_snapshot() {
+                                    s.playback.session_origin = Some(origin);
+                                }
+                            } else {
+                                let following_remote =
+                                    s.player_tx.is_none() || matches!(s.target, Target::Remote(_));
+                                if following_remote && !device_is_ours {
+                                    if let Some(dev) = &snap.device
+                                        && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
+                                    {
+                                        s.target = Target::Remote(dev.id.clone());
+                                        s.clear_saved_session();
+                                    }
+                                } else if matches!(s.target, Target::Remote(_))
+                                    && s.player_tx.is_some()
+                                {
+                                    s.target = Target::Local;
+                                }
+                                if s.player_tx.is_none() || !s.is_local_target() {
+                                    s.playback.show(snap.clone());
+                                    if snap.is_playing {
+                                        s.clear_timed_out();
+                                    } else {
+                                        s.clear_timed_out_if_confirmed(false);
+                                    }
+                                }
                             }
                             if let Some(track) = &snap.track {
                                 s.request_like_states(vec![track.uri.clone()]);
@@ -540,15 +606,6 @@ impl State {
                                     && let Some(handle) = s.handle()
                                 {
                                     s.art.request(&url, 48.0, &handle);
-                                }
-                            }
-                            if s.player_tx.is_none() || !s.is_local_target() {
-                                s.playback.show(snap.clone());
-                                if s.playback.timed_out_desired == Some(snap.is_playing) {
-                                    s.playback.timed_out_desired = None;
-                                    if s.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
-                                        s.status = None;
-                                    }
                                 }
                             }
                             #[cfg(target_os = "linux")]
@@ -597,6 +654,9 @@ impl State {
         };
         let load_seq = self.playback.cmd_seq;
         let session = self.session;
+        // Any poll already in flight predates this remote command; its stale
+        // /me/player snapshot must not overwrite the optimistic load/rollback.
+        self.invalidate_poll();
         let _ = rune::task::spawn(name, move || {
             let result = work(api);
             handle.update(move |s, _| match result {
@@ -652,14 +712,16 @@ impl State {
             let fallback_ctx = context_uri.clone();
             let fallback_off = offset_uri.clone();
             if context_uri.contains(":collection") && !self.liked.is_empty() {
-                let mut uris: Vec<String> = self.liked.iter().map(|t| t.uri.clone()).collect();
-                if let Some(offset) = &offset_uri {
-                    uris.retain(|u| u != offset);
-                    uris.insert(0, offset.clone());
-                }
+                // The Web API doesn't accept the Liked Songs collection context:
+                // pass the loaded rows as an explicit URI list, keeping the
+                // server/display order and using offset.uri for the clicked row.
+                let (uris, offset) = liked_uris_and_offset(&self.liked, offset_uri.as_deref());
                 self.remote_cmd_or_local(
                     "ferrite-play-context",
-                    move |api| api.play_uris(Some(&device), &uris),
+                    move |api| match offset.as_deref() {
+                        Some(offset) => api.play_uris_from(Some(&device), &uris, offset),
+                        None => api.play_uris(Some(&device), &uris),
+                    },
                     move |s| s.play_context(fallback_ctx, fallback_off),
                 );
                 return;
@@ -687,28 +749,10 @@ impl State {
             self.playback.load_seq = prev_load_seq;
             return;
         }
-        // The Web API only accepts album/artist/playlist contexts; the Liked
-        // collection URI is librespot-internal. Locally it works as a context,
-        // remotely we fall back to the loaded tracks as an explicit list.
-        if context_uri.contains(":collection") && !self.liked.is_empty() {
-            let mut uris: Vec<String> = self.liked.iter().map(|t| t.uri.clone()).collect();
-            if let Some(offset) = &offset_uri {
-                uris.retain(|u| u != offset);
-                uris.insert(0, offset.clone());
-            }
-            self.playback.restore_controls = None;
-            self.playback.session_origin = Some(SessionOrigin {
-                ui_context: Some(context_uri.clone()),
-                tracks: Some(uris.clone()),
-            });
-            self.local_cmd(PlayerCmd::Load {
-                context: None,
-                tracks: Some(uris),
-                offset_uri: None,
-                seq: self.playback.load_seq,
-            });
-            return;
-        }
+        // Librespot resolves the Liked Songs collection URI natively, so use it
+        // as the local context (full collection, not just the loaded subset) and
+        // keep the clicked track as an exact offset. The Web API path above is
+        // the one that falls back to an explicit URI list.
         self.playback.restore_controls = None;
         self.playback.session_origin = Some(SessionOrigin {
             ui_context: Some(context_uri.clone()),
@@ -810,12 +854,35 @@ impl State {
         self.settle_load(false);
     }
 
-    /// Drop retained timeout state (a skip/transfer is a newer command than
-    /// whatever timed out; its resolution must not outlive it).
+    /// Like invalidate_pending, but keep load_seq so the still-running local
+    /// player thread's events (stamped with its existing seq) stay valid.
+    fn invalidate_pending_keep_local_seq(&mut self) {
+        self.clear_timed_out();
+        self.playback.play_pending = None;
+        self.playback.play_pending_since = None;
+        self.playback.cmd_seq += 1;
+        self.settle_load(false);
+    }
+
+    /// Discard any in-flight /me/player poll result and clear its loading gate
+    /// so a later refresh can still run.
+    fn invalidate_poll(&mut self) {
+        self.playback.seq += 1;
+        self.playback.loading = false;
+    }
+
+    /// Drop retained timeout state (a skip/transfer/Playing confirmation is a
+    /// newer outcome than whatever timed out; its resolution must not outlive it).
     pub(crate) fn clear_timed_out(&mut self) {
-        self.playback.timed_out_desired = None;
-        if self.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
-            self.status = None;
+        clear_timeout_state(&mut self.playback.timed_out_desired, &mut self.status);
+    }
+
+    /// A Paused/Stopped or snapshot confirmation clears the timeout banner only
+    /// when it matches the desired state. (Playing/TrackStarted uses
+    /// clear_timed_out because it resolves either timeout direction.)
+    pub(crate) fn clear_timed_out_if_confirmed(&mut self, confirmed_playing: bool) {
+        if self.playback.timed_out_desired == Some(confirmed_playing) {
+            clear_timeout_state(&mut self.playback.timed_out_desired, &mut self.status);
         }
     }
 
@@ -847,7 +914,17 @@ impl State {
         self.playback.play_pending = None;
         self.playback.play_pending_since = None;
         self.settle_load(true);
-        self.status = Some("Local player unavailable \u{2014} try again in a moment.".to_string());
+        self.status = Some(LOCAL_UNAVAILABLE_MSG.to_string());
+        false
+    }
+
+    /// Reject a local transport command that would otherwise optimistically
+    /// mutate state while sending to a non-existent player thread.
+    fn require_local_player(&mut self) -> bool {
+        if self.player_tx.is_some() {
+            return true;
+        }
+        self.status = Some(LOCAL_UNAVAILABLE_MSG.to_string());
         false
     }
 
@@ -883,7 +960,12 @@ impl State {
                 return;
             }
             if fresh_player {
-                self.reload_snapshot_on_fresh_player();
+                if !self.reload_snapshot_on_fresh_player() {
+                    self.playback.play_pending = None;
+                    self.playback.play_pending_since = None;
+                    self.status =
+                        Some("Nothing to resume \u{2014} pick a track to play.".to_string());
+                }
             } else {
                 self.local_cmd(PlayerCmd::Play);
             }
@@ -913,40 +995,83 @@ impl State {
 
     /// A freshly built local Spirc starts without a loaded track. If the UI
     /// already has a snapshot (for example our Connect device was still shown
-    /// by the Web API), a bare Play would be ignored; load that snapshot
-    /// instead so Play starts this computer's player.
-    fn reload_snapshot_on_fresh_player(&mut self) {
+    /// by the Web API), a bare Play would be ignored; restore that snapshot
+    /// (including controls, synthetic list context and session queue) instead
+    /// so Play starts this computer's player with the same origin.
+    fn reload_snapshot_on_fresh_player(&mut self) -> bool {
         let Some(track_uri) = self.playback.track().map(|t| t.uri.clone()) else {
-            return;
+            return false;
         };
-        let ctx = self
+        let snap_ctx = self.playback.context_uri.clone();
+        let origin = self.playback.session_origin.clone();
+        let spotify_ctx = snap_ctx.clone().filter(|c| c.starts_with("spotify:"));
+        let (context, tracks) = if let Some(ctx) = spotify_ctx {
+            (Some(ctx), None)
+        } else {
+            let origin_tracks = origin.as_ref().and_then(|o| {
+                let tracks = o.tracks.as_ref().filter(|t| !t.is_empty())?;
+                (snap_ctx.is_none() || o.ui_context == snap_ctx).then(|| tracks.clone())
+            });
+            let tracks = if let Some(tracks) = origin_tracks {
+                Some(tracks)
+            } else if let Some(ctx) = snap_ctx.as_deref()
+                && let Some(uris) = self.list_context_uris(ctx)
+                && !uris.is_empty()
+            {
+                Some(uris)
+            } else if let Some(tracks) = origin
+                .as_ref()
+                .and_then(|o| o.tracks.clone())
+                .filter(|t| !t.is_empty())
+            {
+                Some(tracks)
+            } else {
+                Some(vec![track_uri.clone()])
+            };
+            (None, tracks)
+        };
+        let mut tracks = tracks;
+        if let Some(list) = &mut tracks
+            && !list.iter().any(|u| u == &track_uri)
+        {
+            list.insert(0, track_uri.clone());
+        }
+        let (shuffle, repeat) = self
             .playback
-            .context_uri
-            .clone()
-            .filter(|c| c.starts_with("spotify:"));
-        let origin = self.origin_from_current_snapshot();
+            .snapshot
+            .as_ref()
+            .map(|s| (s.shuffle, s.repeat))
+            .unwrap_or((false, RepeatMode::Off));
+        let repeat_context = repeat == RepeatMode::Context;
+        let repeat_track = repeat == RepeatMode::Track;
         self.playback.load_seq += 1;
         let seq = self.playback.load_seq;
-        self.playback.pending_wanted_context =
-            Some(ctx.clone().or_else(|| self.playback.context_uri.clone()));
+        self.playback.pending_wanted_context = Some(self.playback.context_uri.clone());
         self.playback.load_in_flight = true;
-        self.playback.session_origin = origin;
-        self.playback.restore_controls = None;
-        if let Some(context) = ctx {
-            self.local_cmd(PlayerCmd::Load {
-                context: Some(context),
-                tracks: None,
-                offset_uri: Some(track_uri),
-                seq,
-            });
-        } else {
-            self.local_cmd(PlayerCmd::Load {
-                context: None,
-                tracks: Some(vec![track_uri.clone()]),
-                offset_uri: Some(track_uri),
-                seq,
-            });
-        }
+        self.playback.session_origin = Some(SessionOrigin {
+            ui_context: self.playback.context_uri.clone(),
+            tracks: if context.is_some() {
+                None
+            } else {
+                tracks.clone()
+            },
+        });
+        self.playback.restore_controls = Some((shuffle, repeat));
+        self.playback.stopped = false;
+        self.local_cmd(PlayerCmd::Restore {
+            context,
+            tracks,
+            offset_uri: Some(track_uri),
+            position_ms: self.playback.current_position_ms(),
+            shuffle,
+            repeat_context,
+            repeat_track,
+            seq,
+        });
+        // Restore loads paused; Play resumes the freshly loaded track with the
+        // captured controls/position.
+        self.local_cmd(PlayerCmd::Play);
+        true
     }
 
     pub fn pause(&mut self) {
@@ -959,6 +1084,9 @@ impl State {
         {
             return;
         }
+        if self.is_local_target() && !self.require_local_player() {
+            return;
+        }
         self.mark_pending(false);
         if self.is_local_target() {
             self.local_cmd(PlayerCmd::Pause);
@@ -968,6 +1096,35 @@ impl State {
         self.remote_cmd_or_local(
             "ferrite-pause",
             move |api| api.pause(device.as_deref()),
+            |_s| {},
+        );
+    }
+
+    /// MPRIS Stop semantics: actually stop the local player (not just pause),
+    /// or pause+rewind on a remote target since the Web API has no stop.
+    pub fn stop(&mut self) {
+        if self.playback.track().is_none() && self.playback.play_pending.is_none() {
+            return;
+        }
+        if self.is_local_target() && self.playback.stopped && self.playback.play_pending.is_none() {
+            return;
+        }
+        if self.is_local_target() {
+            if !self.require_local_player() {
+                return;
+            }
+            self.mark_pending(false);
+            self.local_cmd(PlayerCmd::Stop);
+            return;
+        }
+        self.mark_pending(false);
+        let device = self.remote_device().map(str::to_string);
+        self.remote_cmd_or_local(
+            "ferrite-stop",
+            move |api| {
+                api.pause(device.as_deref())?;
+                api.seek(device.as_deref(), 0)
+            },
             |_s| {},
         );
     }
@@ -1081,6 +1238,9 @@ impl State {
             return;
         }
         if self.is_local_target() {
+            if !self.require_local_player() {
+                return;
+            }
             self.local_cmd(PlayerCmd::Next);
             return;
         }
@@ -1096,6 +1256,9 @@ impl State {
             return;
         }
         if self.is_local_target() {
+            if !self.require_local_player() {
+                return;
+            }
             self.local_cmd(PlayerCmd::Prev);
             return;
         }
@@ -1106,6 +1269,9 @@ impl State {
     }
 
     pub fn seek_ms(&mut self, position_ms: u64) {
+        if self.is_local_target() && !self.require_local_player() {
+            return;
+        }
         self.playback.seek_preview = None;
         self.playback.display_ms = position_ms;
         self.playback.anchor_ms = position_ms;
@@ -1177,6 +1343,9 @@ impl State {
     }
 
     pub fn set_shuffle_direct(&mut self, on: bool) {
+        if self.is_local_target() && !self.require_local_player() {
+            return;
+        }
         if let Some(snap) = &mut self.playback.snapshot {
             snap.shuffle = on;
         }
@@ -1207,6 +1376,9 @@ impl State {
     }
 
     pub fn set_repeat_mode(&mut self, mode: RepeatMode) {
+        if self.is_local_target() && !self.require_local_player() {
+            return;
+        }
         if let Some(snap) = &mut self.playback.snapshot {
             snap.repeat = mode;
         }
@@ -1239,6 +1411,7 @@ impl State {
         let ours = store::ensure_device_id(&mut self.settings);
         if device_id == ours {
             self.invalidate_pending();
+            self.invalidate_poll();
             self.target = Target::Local;
             if let Some(origin) = self.origin_from_current_snapshot() {
                 self.playback.session_origin = Some(origin);
@@ -1257,6 +1430,7 @@ impl State {
         let local_was_playing =
             self.playback.is_playing() || self.playback.play_pending == Some(true);
         self.invalidate_pending();
+        self.invalidate_poll();
         self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
         self.playback.pending_prev_target = Some(prev_target);
         let load_seq = self.playback.cmd_seq;
@@ -1323,6 +1497,7 @@ impl State {
     /// "Play on this computer" from the device picker (before Ferrite's device exists).
     pub fn play_here(&mut self) {
         self.invalidate_pending();
+        self.invalidate_poll();
         self.target = Target::Local;
         if let Some(origin) = self.origin_from_current_snapshot() {
             self.playback.session_origin = Some(origin);
@@ -1354,7 +1529,70 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::{next_wheel_volume, wheel_volume_delta};
+    use super::{
+        PENDING_TIMEOUT_MSG, clear_timeout_state, liked_uris_and_offset, next_wheel_volume,
+        wheel_volume_delta,
+    };
+    use crate::model::TrackRow;
+
+    #[test]
+    fn confirmed_playing_clears_any_timeout_direction() {
+        let mut desired = Some(false);
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+        clear_timeout_state(&mut desired, &mut status);
+        assert_eq!(desired, None);
+        assert_eq!(status, None);
+
+        let mut desired = Some(true);
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+        clear_timeout_state(&mut desired, &mut status);
+        assert_eq!(desired, None);
+        assert_eq!(status, None);
+
+        let mut desired = Some(false);
+        let mut status = Some("Other status".to_string());
+        clear_timeout_state(&mut desired, &mut status);
+        assert_eq!(desired, None);
+        assert_eq!(status.as_deref(), Some("Other status"));
+    }
+
+    fn row(uri: &str) -> TrackRow {
+        TrackRow {
+            id: uri.trim_start_matches("spotify:track:").to_string(),
+            uri: uri.to_string(),
+            title: String::new(),
+            artist: String::new(),
+            album_title: String::new(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms: 0,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        }
+    }
+
+    #[test]
+    fn liked_uris_preserve_server_order_and_clicked_offset() {
+        let rows = vec![
+            row("spotify:track:a"),
+            row("spotify:track:b"),
+            row("spotify:track:c"),
+        ];
+        let (uris, offset) = liked_uris_and_offset(&rows, Some("spotify:track:b"));
+        assert_eq!(
+            uris,
+            vec![
+                "spotify:track:a".to_string(),
+                "spotify:track:b".to_string(),
+                "spotify:track:c".to_string()
+            ]
+        );
+        assert_eq!(offset.as_deref(), Some("spotify:track:b"));
+        let (uris, offset) = liked_uris_and_offset(&rows, Some("spotify:track:missing"));
+        assert_eq!(uris.len(), 3);
+        assert_eq!(offset, None);
+        assert_eq!(liked_uris_and_offset(&rows, None).1, None);
+    }
 
     #[test]
     fn wheel_delta_is_five_percent_per_notch_and_scales_trackpads() {

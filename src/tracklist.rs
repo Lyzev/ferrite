@@ -3,7 +3,7 @@
 
 use crate::icons;
 use crate::model::{TrackRow, fmt_duration};
-use crate::state::{Detail, ListKind, State, TrackMenu};
+use crate::state::{Detail, ListKind, Page, State, TrackMenu};
 use crate::theme::{Theme, ty};
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
@@ -224,9 +224,15 @@ fn track_row(
     let theme = *t;
     let menu_track = tr.clone();
     let menu_ctx = context_uri.to_string();
-    let menu_playlist = match &s.detail {
-        Some(Detail::Playlist { id, .. }) => Some(id.clone()),
-        _ => None,
+    // A cached Detail from a previous page must not leak its playlist
+    // identity into row menus when the row is rendered in another context.
+    let menu_playlist = if s.page == Page::Detail {
+        match &s.detail {
+            Some(Detail::Playlist { id, .. }) => Some(id.clone()),
+            _ => None,
+        }
+    } else {
+        None
     };
     let show_heart = liked == Some(true) || is_hovered || is_selected || is_focused || is_current;
     let heart_active = is_hovered || is_selected || is_focused || is_current;

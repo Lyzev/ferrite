@@ -11,9 +11,17 @@ use std::time::{Duration, Instant};
 // No `streaming`: local playback uses a separate librespot-oauth login (official client
 // ID) whose blob credentials are cached in the cache directory.
 pub const SCOPES: &str = "user-read-private user-library-read user-library-modify \
-    playlist-read-private playlist-read-collaborative user-read-playback-state \
-    user-modify-playback-state user-read-currently-playing user-follow-read \
-    user-read-recently-played user-top-read";
+    playlist-read-private playlist-read-collaborative playlist-modify-private \
+    playlist-modify-public user-read-playback-state user-modify-playback-state \
+    user-read-currently-playing user-follow-read user-read-recently-played user-top-read";
+
+/// Returned when Spotify rejects a refresh/authorization code as expired or revoked.
+pub(crate) const AUTH_EXPIRED_MSG: &str =
+    "Your Spotify sign-in expired or was revoked \u{2014} please sign in again.";
+
+pub(crate) fn is_auth_expired(message: &str) -> bool {
+    message == AUTH_EXPIRED_MSG
+}
 
 #[derive(Clone)]
 pub struct Token {
@@ -89,13 +97,32 @@ pub fn form_encode(value: &str) -> String {
 }
 
 fn token_request(agent: &ureq::Agent, form: &[(&str, &str)]) -> Result<TokenResponse, String> {
-    let resp = agent
+    let resp = match agent
         .post("https://accounts.spotify.com/api/token")
         .send_form(form)
-        .map_err(|e| {
+    {
+        Ok(resp) => resp,
+        Err(ureq::Error::Status(code, resp)) => {
+            let detail = resp.into_string().unwrap_or_default();
+            let error = serde_json::from_str::<serde_json::Value>(&detail)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+            if matches!(code, 400 | 401) && error.as_deref() == Some("invalid_grant") {
+                eprintln!("token request rejected: {detail}");
+                return Err(AUTH_EXPIRED_MSG.to_string());
+            }
+            eprintln!("token request failed: HTTP {code}: {detail}");
+            return Err(
+                "Sign-in request failed \u{2014} check your connection and Client ID.".to_string(),
+            );
+        }
+        Err(e) => {
             eprintln!("token request failed: {e}");
-            "Sign-in request failed \u{2014} check your connection and Client ID.".to_string()
-        })?;
+            return Err(
+                "Sign-in request failed \u{2014} check your connection and Client ID.".to_string(),
+            );
+        }
+    };
     resp.into_json::<TokenResponse>().map_err(|e| {
         eprintln!("bad token response: {e}");
         "The sign-in response could not be read. Try again.".to_string()

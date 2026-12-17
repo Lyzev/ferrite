@@ -19,9 +19,9 @@ const BAND_Q: f64 = 1.41; // ~octave-spaced graphic EQ standard
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EqSettings {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_tolerant_f32")]
     pub preamp_db: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_tolerant_gains")]
     pub gains: [f32; 10],
     #[serde(default)]
     pub bypass: bool,
@@ -45,6 +45,75 @@ fn clamp_db(v: f32) -> f32 {
     }
 }
 
+fn de_tolerant_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let v = match value {
+        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.0) as f32,
+        Some(serde_json::Value::String(s)) => s.trim().parse::<f32>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    Ok(clamp_db(v))
+}
+
+fn de_tolerant_gains<'de, D>(deserializer: D) -> Result<[f32; 10], D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let mut gains = [0.0f32; 10];
+    if let Some(serde_json::Value::Array(items)) = value {
+        for (slot, item) in gains.iter_mut().zip(items) {
+            let v = match item {
+                serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
+                serde_json::Value::String(s) => s.trim().parse::<f32>().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            *slot = clamp_db(v);
+        }
+    }
+    Ok(gains)
+}
+
+fn de_tolerant_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::String(s)) => s,
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        _ => String::new(),
+    })
+}
+
+/// Tolerantly deserialize saved custom presets: one bad field or entry must not
+/// discard all of settings.json. Serialized format is unchanged.
+pub(crate) fn de_custom_presets<'de, D>(deserializer: D) -> Result<Vec<CustomPreset>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(serde_json::Value::Array(items)) = value else {
+        return Ok(Vec::new());
+    };
+    let mut presets = Vec::new();
+    for item in items {
+        match serde_json::from_value::<CustomPreset>(item) {
+            Ok(preset) => {
+                let preset = preset.sanitized();
+                if !preset.name.trim().is_empty() {
+                    presets.push(preset);
+                }
+            }
+            Err(e) => eprintln!("ferrite: ignoring malformed EQ preset: {e}"),
+        }
+    }
+    Ok(presets)
+}
+
 impl EqSettings {
     /// Keep hand-edited/legacy settings finite and in the UI's dB range.
     pub fn sanitized(mut self) -> Self {
@@ -58,8 +127,11 @@ impl EqSettings {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CustomPreset {
+    #[serde(default, deserialize_with = "de_tolerant_string")]
     pub name: String,
+    #[serde(default, deserialize_with = "de_tolerant_gains")]
     pub gains: [f32; 10],
+    #[serde(default, deserialize_with = "de_tolerant_f32")]
     pub preamp_db: f32,
 }
 
@@ -404,6 +476,23 @@ mod tests {
         .sanitized();
         assert_eq!(p.preamp_db, 12.0);
         assert!(p.gains.iter().all(|g| *g == 0.0));
+    }
+
+    #[test]
+    fn malformed_custom_preset_fields_use_tolerant_defaults() {
+        let preset: CustomPreset = serde_json::from_str(
+            r#"{"name":"Partial","gains":[3.0,"bad",99.0],"preamp_db":"oops"}"#,
+        )
+        .unwrap();
+        assert_eq!(preset.name, "Partial");
+        assert_eq!(preset.gains[0], 3.0);
+        assert_eq!(preset.gains[1], 0.0);
+        assert_eq!(preset.gains[2], 12.0);
+        assert_eq!(preset.preamp_db, 0.0);
+
+        let missing: CustomPreset = serde_json::from_str(r#"{"name":"Sparse"}"#).unwrap();
+        assert_eq!(missing.gains, [0.0; 10]);
+        assert_eq!(missing.preamp_db, 0.0);
     }
 
     /// Throughput benchmark (not run in CI): feeds ~120s of stereo audio through

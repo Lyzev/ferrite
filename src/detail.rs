@@ -141,14 +141,54 @@ fn detail_retry_button(t: &Theme) -> El {
         .on_press(|s: &mut State| s.retry_detail())
 }
 
+fn detail_more_retry_button(t: &Theme) -> El {
+    el().key("detail-more-retry")
+        .role("button")
+        .label("Retry loading rest")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(34.0)
+        .px(12.0)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
+        .on_press(|s: &mut State| s.retry_detail_more())
+}
+
+fn detail_more_failed(s: &State, total: u32) -> bool {
+    s.detail_error.is_some() && s.detail_next_offset < total
+}
+
+fn detail_more_loading(s: &State, total: u32) -> bool {
+    s.detail_more_loading && s.detail_error.is_none() && s.detail_next_offset < total
+}
+
+fn detail_more_retryable(s: &State, total: u32, query_active: bool) -> bool {
+    s.detail_next_offset < total
+        && (s.detail_error.is_some()
+            || (query_active
+                && !s.detail_more_loading
+                && !s.detail_loading
+                && s.detail_next_offset > 0))
+}
+
 /// Empty-but-total>0 means the fetch lost rows: offer a retry instead of a
 /// dead-end "empty" message that contradicts the meta line.
 fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, body: &str) -> El {
-    if s.detail_loading || s.detail_more_loading {
+    if s.detail_loading || (s.detail_more_loading && s.detail_error.is_none()) {
         text("Loading\u{2026}")
             .font(ty::BODY)
             .color(t.text_secondary)
-    } else if total > 0 && loaded == 0 && s.detail_next_offset >= total && s.detail_next_offset > 0
+    } else if total > 0
+        && loaded == 0
+        && s.detail_next_offset >= total
+        && s.detail_next_offset > 0
+        && s.detail_error.is_none()
     {
         widgets::empty_block(
             title,
@@ -176,6 +216,7 @@ fn detail_filter_bar(
     t: &Theme,
     placeholder: &'static str,
     summary: Option<String>,
+    retry_more: bool,
 ) -> El {
     let mut k = crate::theme::kit(t);
     k.c.bg_base = t.raised;
@@ -216,6 +257,9 @@ fn detail_filter_bar(
                 .truncate(),
         );
     }
+    if retry_more {
+        bar = bar.child(detail_more_retry_button(t));
+    }
     bar.child(input)
 }
 
@@ -243,13 +287,41 @@ fn filter_clear_button(t: &Theme) -> El {
 }
 
 fn detail_filter_empty(s: &State, t: &Theme, raw_query: &str, noun: &str, total: u32) -> El {
-    if s.detail_more_loading || s.detail_next_offset < total {
+    if detail_more_loading(s, total) {
         return text(format!(
             "No matches in loaded {}s \u{00b7} loading rest\u{2026}",
             noun
         ))
         .font(ty::BODY)
         .color(t.text_secondary);
+    }
+    if detail_more_failed(s, total) {
+        return col()
+            .w_full()
+            .gap(10.0)
+            .child(widgets::empty_block(
+                "Couldn't load rest",
+                &format!(
+                    "No matches in loaded {}s, and loading the rest failed. Use Retry to try again.",
+                    noun
+                ),
+                t,
+            ))
+            .child(filter_clear_button(t));
+    }
+    if detail_more_retryable(s, total, true) {
+        return col()
+            .w_full()
+            .gap(10.0)
+            .child(widgets::empty_block(
+                "No matches in loaded results",
+                &format!(
+                    "Nothing in the loaded {}s matches \u{201c}{raw_query}\u{201d}. Use Retry to load the rest.",
+                    noun
+                ),
+                t,
+            ))
+            .child(filter_clear_button(t));
     }
     col()
         .w_full()
@@ -358,12 +430,26 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 Some(s.detail_filtered_indices(&snapshot, &query))
             };
             let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
-            let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
+            let more_failed = detail_more_failed(s, *total);
+            let more_retryable = detail_more_retryable(s, *total, !query.is_empty());
+            let loading_rest = !query.is_empty() && detail_more_loading(s, *total);
             let filter_summary = if query.is_empty() {
                 None
             } else if loading_rest {
                 Some(format!(
                     "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
+                    tracks.len(),
+                    *total
+                ))
+            } else if more_failed {
+                Some(format!(
+                    "{shown} matches in {} loaded of {} \u{00b7} couldn't load rest",
+                    tracks.len(),
+                    *total
+                ))
+            } else if tracks.len() < *total as usize {
+                Some(format!(
+                    "{shown} matches in {} loaded of {}",
                     tracks.len(),
                     *total
                 ))
@@ -407,6 +493,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                         t,
                         "Search in playlist",
                         filter_summary,
+                        more_retryable,
                     ))
                     .child(el().h(8.0))
                     .child(tracklist::column_header(t, true))
@@ -449,12 +536,26 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 Some(s.detail_filtered_indices(&snapshot, &query))
             };
             let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
-            let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
+            let more_failed = detail_more_failed(s, *total);
+            let more_retryable = detail_more_retryable(s, *total, !query.is_empty());
+            let loading_rest = !query.is_empty() && detail_more_loading(s, *total);
             let filter_summary = if query.is_empty() {
                 None
             } else if loading_rest {
                 Some(format!(
                     "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
+                    tracks.len(),
+                    *total
+                ))
+            } else if more_failed {
+                Some(format!(
+                    "{shown} matches in {} loaded of {} \u{00b7} couldn't load rest",
+                    tracks.len(),
+                    *total
+                ))
+            } else if tracks.len() < *total as usize {
+                Some(format!(
+                    "{shown} matches in {} loaded of {}",
                     tracks.len(),
                     *total
                 ))
@@ -491,7 +592,13 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             } else {
                 body = body
                     .child(el().h(20.0))
-                    .child(detail_filter_bar(s, t, "Search in album", filter_summary))
+                    .child(detail_filter_bar(
+                        s,
+                        t,
+                        "Search in album",
+                        filter_summary,
+                        more_retryable,
+                    ))
                     .child(el().h(8.0))
                     .child(tracklist::column_header(t, false))
                     .child(el().h(1.0).fill(t.border).mx(12.0))
