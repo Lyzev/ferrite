@@ -53,7 +53,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn main() {
     let _ = rune::set_app_icon(include_bytes!("../assets/ferrite.png").to_vec());
     rune::set_app_id("dev.ferrite.Ferrite");
-    if !rune::single_instance("dev.ferrite.Ferrite") {
+    // Integration tests launch many headless copies side by side; let debug builds opt out.
+    #[cfg(debug_assertions)]
+    let claim_instance = std::env::var_os("FERRITE_TEST_DISABLE_SINGLE_INSTANCE").is_none();
+    #[cfg(not(debug_assertions))]
+    let claim_instance = true;
+    if claim_instance && !rune::single_instance("dev.ferrite.Ferrite") {
         return;
     }
     let mut spec = AppSpec::new(
