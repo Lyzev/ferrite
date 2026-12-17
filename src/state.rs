@@ -259,6 +259,9 @@ pub struct State {
     pub art: ArtStore,
     /// Decoded Ferrite app icon for the sidebar/login logo.
     pub app_icon: Option<rune::Image>,
+    /// System tray icon kept alive while "run in background when closed" is enabled.
+    tray: Option<rune::Tray>,
+    tray_events: Option<std::sync::mpsc::Receiver<rune::TrayEvent>>,
     api: Option<Arc<Client>>,
     handle: Option<AppHandle<State>>,
     pub(crate) seq: u64,
@@ -425,6 +428,8 @@ impl State {
             version: 0,
             art: ArtStore::default(),
             app_icon: None,
+            tray: None,
+            tray_events: None,
             settings,
             api: None,
             handle: Some(handle),
@@ -505,6 +510,10 @@ impl State {
             Some(cache.load_scaled(include_bytes!("../assets/ferrite.png").to_vec(), 56.0, 2.0));
         self.art.attach_cache(cache);
         let _ = rune::task::spawn("ferrite-cache-prune", store::prune_cache);
+        if self.settings.run_in_background {
+            self.ensure_tray();
+        }
+        self.sync_login_item_status();
     }
 
     pub fn dark(&self, system_dark: bool) -> bool {
@@ -525,6 +534,125 @@ impl State {
             self.settings.fullscreen = fullscreen;
             store::save_settings(&self.settings.clone());
         }
+    }
+
+    /// Register or remove Ferrite from the OS login / startup items.
+    pub fn set_launch_at_login(&mut self, enabled: bool) {
+        self.settings.launch_at_login = enabled;
+        store::save_settings(&self.settings.clone());
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let _ = rune::task::spawn("ferrite-login-item", move || {
+            match rune::login_item::set_enabled_with(enabled, &login_item_options()) {
+                Ok(status) => {
+                    let active = status.is_enabled();
+                    handle.update(move |s, _tx| {
+                        if s.settings.launch_at_login != active {
+                            s.settings.launch_at_login = active;
+                            store::save_settings(&s.settings.clone());
+                        }
+                        if matches!(status, rune::LoginItemStatus::RequiresApproval) {
+                            s.status = Some(
+                                "Ferrite is registered for launch at login, but your system has disabled it in startup apps. Enable it there to finish."
+                                    .to_string(),
+                            );
+                        }
+                    });
+                }
+                Err(err) => {
+                    eprintln!("ferrite: launch at login failed: {err}");
+                    let message = format!("Couldn't update launch at login: {err}");
+                    handle.update(move |s, _tx| {
+                        s.settings.launch_at_login = !enabled;
+                        store::save_settings(&s.settings.clone());
+                        s.status = Some(message);
+                    });
+                }
+            }
+        });
+    }
+
+    /// Toggle keeping Ferrite alive in the system tray after the window closes.
+    pub fn set_run_in_background(&mut self, enabled: bool) {
+        if self.settings.run_in_background == enabled {
+            return;
+        }
+        self.settings.run_in_background = enabled;
+        store::save_settings(&self.settings.clone());
+        if enabled {
+            self.ensure_tray();
+        } else {
+            self.tray = None;
+            self.tray_events = None;
+        }
+    }
+
+    fn ensure_tray(&mut self) {
+        if self.tray.is_some() {
+            return;
+        }
+        let icon =
+            match rune::TrayIcon::from_png_resized(include_bytes!("../assets/ferrite.png"), 32) {
+                Ok(icon) => icon,
+                Err(err) => {
+                    eprintln!("ferrite: tray icon unavailable: {err}");
+                    return;
+                }
+            };
+        let menu = vec![
+            rune::TrayItem::Action {
+                id: "show".to_string(),
+                label: "Show Ferrite".to_string(),
+                enabled: true,
+            },
+            rune::TrayItem::Separator,
+            rune::TrayItem::Action {
+                id: "quit".to_string(),
+                label: "Quit Ferrite".to_string(),
+                enabled: true,
+            },
+        ];
+        let spec = rune::TraySpec::new("dev.ferrite.Ferrite", "Ferrite", icon)
+            .tooltip("Ferrite")
+            .menu(menu);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Arc::new(std::sync::Mutex::new(tx));
+        let handle = self.handle.clone();
+        match rune::Tray::new(spec, move |event| {
+            if let Ok(tx) = tx.lock() {
+                let _ = tx.send(event);
+            }
+            if let Some(handle) = &handle {
+                handle.wake();
+            }
+        }) {
+            Ok(tray) => {
+                self.tray = Some(tray);
+                self.tray_events = Some(rx);
+            }
+            Err(err) => eprintln!("ferrite: system tray unavailable: {err}"),
+        }
+    }
+
+    fn sync_login_item_status(&self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let _ = rune::task::spawn("ferrite-login-item-status", move || {
+            let status = rune::login_item::status_with(&login_item_options());
+            let active = status.is_enabled();
+            handle.update(move |s, _tx| {
+                if matches!(
+                    status,
+                    rune::LoginItemStatus::Enabled | rune::LoginItemStatus::Disabled
+                ) && s.settings.launch_at_login != active
+                {
+                    s.settings.launch_at_login = active;
+                    store::save_settings(&s.settings.clone());
+                }
+            });
+        });
     }
 
     /// Switch between a framed window and a frameless window that can still be
@@ -1063,6 +1191,20 @@ impl State {
     }
 }
 
+fn login_item_options() -> rune::LoginItemOptions {
+    rune::LoginItemOptions::new()
+        .app_id("dev.ferrite.Ferrite")
+        .display_name("Ferrite")
+}
+
+/// Window close hook: stay alive in the tray when background mode is on,
+/// otherwise quit the app normally.
+pub fn on_close(s: &mut State, tx: &mut Tx) {
+    if !s.settings.run_in_background {
+        tx.quit();
+    }
+}
+
 /// `AppSpec::poll` hook: drain search results, drive remote playback polling/interpolation.
 /// Flush the local playback session synchronously before the app exits so the
 /// latest track/position/shuffle/repeat survive a close.
@@ -1073,6 +1215,34 @@ pub fn on_quit(s: &mut State, _tx: &mut Tx) {
 
 pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let tray_events: Vec<rune::TrayEvent> = s
+        .tray_events
+        .as_ref()
+        .map(|rx| rx.try_iter().collect())
+        .unwrap_or_default();
+    for event in tray_events {
+        match event {
+            rune::TrayEvent::Activate { token } => {
+                if let Some(handle) = s.handle() {
+                    if let Some(token) = token {
+                        handle.activate(token);
+                    } else {
+                        handle.open();
+                    }
+                }
+            }
+            rune::TrayEvent::Menu(id) => match id.as_str() {
+                "show" => {
+                    if let Some(handle) = s.handle() {
+                        handle.open();
+                    }
+                }
+                "quit" => tx.quit(),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
     if let Some(api) = s.api()
         && api.take_save_warning()
     {
