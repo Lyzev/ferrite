@@ -82,5 +82,12 @@ Lyrics.ovh.
 
 ## License
 
-[GNU Affero General Public License v3.0](LICENSE). Ferrite is not affiliated with or endorsed by Spotify. Rune and librespot are used
+Ferrite is free software under the [GNU Affero General Public License v3.0](LICENSE): you may
+run it for any purpose, study and modify the source, and redistribute copies or modified
+versions under the same license, making source available when modified versions are offered over
+a network. Ferrite is not affiliated with or endorsed by Spotify. Rune and librespot are used
 under their respective licenses.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
