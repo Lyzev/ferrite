@@ -82,5 +82,10 @@ Lyrics.ovh.
 
 ## License
 
-[MIT](LICENSE). Ferrite is not affiliated with or endorsed by Spotify. Rune and librespot are used
-under their respective licenses.
+Ferrite is free software under the [MIT License](LICENSE): you may run it for any purpose, study
+and modify the source, and redistribute copies or modified versions. Ferrite is not affiliated
+with or endorsed by Spotify. Rune and librespot are used under their respective licenses.
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md).
