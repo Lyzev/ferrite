@@ -374,7 +374,7 @@ impl Client {
 
     pub fn artist_albums(&self, id: &str, offset: u32) -> Result<Page<AlbumSummary>, String> {
         self.get(&format!(
-            "/artists/{}/albums?include_groups=album,single,ep&limit=50&offset={offset}",
+            "/artists/{}/albums?include_groups=album,single,ep&limit=10&offset={offset}",
             auth::form_encode(id)
         ))
     }
