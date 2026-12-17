@@ -434,4 +434,305 @@ mod tests {
         );
         assert_eq!(request_path_and_query("garbage"), None);
     }
+
+    struct Prng(u64);
+
+    impl Prng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+    }
+
+    /// Test-only encoder that percent-escapes every byte. Decoding this must
+    /// roundtrip any valid UTF-8 string and lossily reproduce arbitrary bytes.
+    fn encode_bytes_percent(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(bytes.len() * 3);
+        for &b in bytes {
+            out.push_str(&format!("%{b:02X}"));
+        }
+        out
+    }
+
+    #[test]
+    fn percent_decode_malformed_interrupted_and_utf8_cases() {
+        assert_eq!(percent_decode(""), "");
+        assert_eq!(percent_decode("plain-text_123"), "plain-text_123");
+        assert_eq!(percent_decode("%41%42%43"), "ABC");
+        assert_eq!(percent_decode("%2b"), "+");
+        assert_eq!(percent_decode("%2B"), "+");
+        assert_eq!(percent_decode("+"), " ");
+        assert_eq!(percent_decode("a+b%20c"), "a b c");
+        assert_eq!(percent_decode("%2520"), "%20");
+        assert_eq!(percent_decode("%25%32%35"), "%25");
+        assert_eq!(percent_decode("%"), "%");
+        assert_eq!(percent_decode("%2"), "%2");
+        assert_eq!(percent_decode("%A"), "%A");
+        assert_eq!(percent_decode("%xy"), "%xy");
+        assert_eq!(percent_decode("%4G"), "%4G");
+        assert_eq!(percent_decode("%%41"), "%A");
+        assert_eq!(percent_decode("%41%"), "A%");
+        assert_eq!(percent_decode("%00"), "\0");
+        assert_eq!(percent_decode("%0a"), "\n");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("%F0%9F%98%80"), "😀");
+        assert_eq!(percent_decode("raw€%E2%82%ACé"), "raw€€é");
+        // Invalid UTF-8 is replaced, never allowed to panic.
+        assert_eq!(percent_decode("%FF"), "\u{FFFD}");
+        assert_eq!(percent_decode("%C3"), "\u{FFFD}");
+        assert_eq!(percent_decode("%C3%28"), "\u{FFFD}(");
+        assert!(percent_decode("%E2%82").chars().all(|c| c == '\u{FFFD}'));
+        assert!(percent_decode("%ED%A0%80").chars().all(|c| c == '\u{FFFD}'));
+        assert!(!percent_decode("%ED%A0%80").is_empty());
+    }
+
+    #[test]
+    fn percent_decode_roundtrips_valid_utf8_and_lossily_reproduces_bytes() {
+        let mut rng = Prng(0x9e37_79b9_7f4a_7c15);
+        let alphabet = [
+            'a',
+            'Z',
+            '0',
+            ' ',
+            '+',
+            '%',
+            '&',
+            '=',
+            '/',
+            '\u{e9}',
+            '\u{20ac}',
+            '\u{1f600}',
+            '\u{fffd}',
+        ];
+        let safe = ['a', 'b', 'C', '0', '-', '_', '.', '~'];
+        for _ in 0..300 {
+            let len = rng.below(24) as usize;
+            let mut s = String::new();
+            for _ in 0..len {
+                s.push(alphabet[rng.below(alphabet.len() as u32) as usize]);
+            }
+            let encoded = encode_bytes_percent(s.as_bytes());
+            assert_eq!(percent_decode(&encoded), s);
+
+            let prefix: String = (0..rng.below(5))
+                .map(|_| safe[rng.below(safe.len() as u32) as usize])
+                .collect();
+            let suffix: String = (0..rng.below(5))
+                .map(|_| safe[rng.below(safe.len() as u32) as usize])
+                .collect();
+            let mixed = format!("{prefix}{encoded}{suffix}");
+            assert_eq!(percent_decode(&mixed), format!("{prefix}{s}{suffix}"));
+        }
+
+        for _ in 0..500 {
+            let len = rng.below(24) as usize;
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push((rng.next() & 0xff) as u8);
+            }
+            let encoded = encode_bytes_percent(&bytes);
+            assert_eq!(percent_decode(&encoded), String::from_utf8_lossy(&bytes));
+        }
+    }
+
+    #[test]
+    fn parse_query_handles_duplicates_empty_pairs_and_raw_keys() {
+        assert!(parse_query("").is_empty());
+
+        let params = parse_query("a=1&b=2&c=3");
+        assert_eq!(params.len(), 3);
+        assert_eq!(params.get("a").map(String::as_str), Some("1"));
+        assert_eq!(params.get("b").map(String::as_str), Some("2"));
+        assert_eq!(params.get("c").map(String::as_str), Some("3"));
+
+        assert_eq!(
+            parse_query("a=1&a=2").get("a").map(String::as_str),
+            Some("2")
+        );
+
+        let params = parse_query("state=a%2Bb%20c&code=1+2&empty=&=blank&noeq&&x=1=2");
+        assert_eq!(params.get("state").map(String::as_str), Some("a+b c"));
+        assert_eq!(params.get("code").map(String::as_str), Some("1 2"));
+        assert_eq!(params.get("empty").map(String::as_str), Some(""));
+        assert_eq!(params.get("").map(String::as_str), Some("blank"));
+        assert!(!params.contains_key("noeq"));
+        assert_eq!(params.get("x").map(String::as_str), Some("1=2"));
+
+        // Only values are percent-decoded; malformed key escapes remain literal keys.
+        let params = parse_query("a%20b=1&st%61te=evil&a=1;b=2");
+        assert_eq!(params.get("a%20b").map(String::as_str), Some("1"));
+        assert!(!params.contains_key("a b"));
+        assert!(!params.contains_key("state"));
+        assert_eq!(params.get("a").map(String::as_str), Some("1;b=2"));
+    }
+
+    #[test]
+    fn parse_query_roundtrips_property_with_duplicates() {
+        let mut rng = Prng(0xdead_beef_cafe_f00d);
+        let alphabet = [
+            'a',
+            'Z',
+            '0',
+            ' ',
+            '+',
+            '%',
+            '&',
+            '=',
+            '?',
+            '#',
+            '\u{e9}',
+            '\u{20ac}',
+            '\u{1f600}',
+        ];
+        for _ in 0..300 {
+            let count = rng.below(9) as usize;
+            let mut expected = std::collections::HashMap::new();
+            let mut pairs = Vec::new();
+            for _ in 0..count {
+                let key = format!("k{}", rng.below(5));
+                let len = rng.below(8) as usize;
+                let mut value = String::new();
+                for _ in 0..len {
+                    value.push(alphabet[rng.below(alphabet.len() as u32) as usize]);
+                }
+                let encoded = encode_bytes_percent(value.as_bytes());
+                pairs.push(format!("{key}={encoded}"));
+                expected.insert(key, value);
+            }
+            let query = pairs.join("&");
+            let got = parse_query(&query);
+            assert_eq!(got.len(), expected.len(), "query {query:?}");
+            for (k, v) in expected {
+                assert_eq!(got.get(&k), Some(&v), "query {query:?} key {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn callback_request_line_edges_and_strict_path_matching() {
+        assert_eq!(
+            request_path_and_query("GET /callback HTTP/1.1\r\nHost: x\r\n\r\n"),
+            Some(("/callback", ""))
+        );
+        assert_eq!(
+            request_path_and_query("GET\t/callback?code=a%2Bb HTTP/1.1\r\n"),
+            Some(("/callback", "code=a%2Bb"))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback?x=1 HTTP/1.1 extra"),
+            Some(("/callback", "x=1"))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback?a=1?b=2 HTTP/1.1\r\n"),
+            Some(("/callback", "a=1?b=2"))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback HTTP/1.1\r\n"),
+            Some(("/callback", ""))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback? HTTP/1.1\r\n"),
+            Some(("/callback", ""))
+        );
+        assert_eq!(
+            request_path_and_query("GET /callback"),
+            Some(("/callback", ""))
+        );
+        assert_eq!(
+            request_path_and_query("GET ?a=1 HTTP/1.1\r\n"),
+            Some(("", "a=1"))
+        );
+
+        for malformed in [
+            "",
+            "garbage",
+            "GET",
+            "GET ",
+            "\r\nGET /callback HTTP/1.1\r\n",
+            "GET\n/callback HTTP/1.1\r\n",
+        ] {
+            assert_eq!(
+                request_path_and_query(malformed),
+                None,
+                "request {malformed:?}"
+            );
+        }
+
+        for path in [
+            "/callback/",
+            "/callback/..",
+            "/Callback",
+            "//callback",
+            "/callback%00",
+            "/callback%2f",
+            "/callback;x",
+            "/callback#frag",
+            "callback",
+        ] {
+            let request = format!("GET {path} HTTP/1.1\r\n");
+            let Some((parsed_path, _)) = request_path_and_query(&request) else {
+                panic!("expected target for {path}");
+            };
+            assert_ne!(parsed_path, "/callback", "path {path:?} must not match");
+        }
+    }
+
+    #[test]
+    fn callback_request_roundtrip_property() {
+        let mut rng = Prng(0x0123_4567_89ab_cdef);
+        let alphabet = [
+            'a',
+            'Z',
+            '0',
+            ' ',
+            '+',
+            '%',
+            '&',
+            '=',
+            '?',
+            '#',
+            '\u{e9}',
+            '\u{20ac}',
+            '\u{1f600}',
+        ];
+        for _ in 0..200 {
+            let random_string = |rng: &mut Prng| {
+                let len = rng.below(12) as usize;
+                let mut s = String::new();
+                for _ in 0..len {
+                    s.push(alphabet[rng.below(alphabet.len() as u32) as usize]);
+                }
+                s
+            };
+            let state = random_string(&mut rng);
+            let code = random_string(&mut rng);
+            let query = format!(
+                "state={}&code={}",
+                encode_bytes_percent(state.as_bytes()),
+                encode_bytes_percent(code.as_bytes())
+            );
+            let request = format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1:8888\r\n\r\n");
+            let (path, parsed_query) = request_path_and_query(&request).unwrap();
+            assert_eq!(path, "/callback");
+            let params = parse_query(parsed_query);
+            assert_eq!(params.get("state"), Some(&state));
+            assert_eq!(params.get("code"), Some(&code));
+        }
+    }
+
+    #[test]
+    fn fallback_profile_is_safe_placeholder() {
+        let profile = fallback_profile();
+        assert!(profile.id.is_empty());
+        assert_eq!(profile.display_name, "Spotify user");
+        assert!(profile.product.is_empty());
+    }
 }

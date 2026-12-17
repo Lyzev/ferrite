@@ -310,4 +310,270 @@ mod tests {
         assert!(!art_url_allowed("https://i.scdn.co\n/x"));
         assert!(!art_url_allowed("https://i.scdn.co?x"));
     }
+
+    struct Prng(u64);
+
+    impl Prng {
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x >> 12;
+            x ^= x << 25;
+            x ^= x >> 27;
+            self.0 = x;
+            x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, n: u32) -> u32 {
+            (self.next() % u64::from(n)) as u32
+        }
+    }
+
+    #[test]
+    fn art_hosts_enforce_scheme_port_label_and_path_rules() {
+        let label63 = "a".repeat(63);
+        let label64 = "a".repeat(64);
+        assert!(art_url_allowed(&format!("https://{label63}.scdn.co/x")));
+        assert!(!art_url_allowed(&format!("https://{label64}.scdn.co/x")));
+
+        for good in [
+            "https://scdn.co/x",
+            "https://spotifycdn.com/x",
+            "https://spotify.com/x",
+            "https://spotify.net/x",
+            "https://a.b.scdn.co/x",
+            "https://I.SCDN.CO:443/x",
+            "https://i.scdn.co:443",
+            "https://image-cdn-ak.spotifycdn.com/x",
+            "https://123.scdn.co/x",
+            "https://i.scdn.co/image/a.jpg?size=large#frag",
+            "https://i.scdn.co/image/user@host",
+            "https://i.scdn.co/a/b?x=1",
+        ] {
+            assert!(art_url_allowed(good), "should allow {good:?}");
+        }
+
+        let cyrillic_o = "sp\u{043e}tify.com";
+        let bad = [
+            "",
+            "not a url",
+            "https://",
+            "https:///x",
+            "https://?x",
+            "http://i.scdn.co/x",
+            "HTTPS://i.scdn.co/x",
+            "https:/i.scdn.co/x",
+            "https:i.scdn.co/x",
+            "//i.scdn.co/x",
+            " https://i.scdn.co/x",
+            "https://i.scdn.co:80/x",
+            "https://i.scdn.co:4433/x",
+            "https://i.scdn.co:0443/x",
+            "https://i.scdn.co:/x",
+            "https://i.scdn.co:443:443/x",
+            "https://i.scdn.co:443.evil/x",
+            "https://:443/x",
+            "https://localhost/x",
+            "https://LOCALHOST/x",
+            "https://foo.localhost/x",
+            "https://localhost./x",
+            "https://127.0.0.1/x",
+            "https://0.0.0.0/x",
+            "https://169.254.169.254/x",
+            "https://[::1]/x",
+            "https://::1/x",
+            "https://scdn.co.evil.com/x",
+            "https://evilscdn.co/x",
+            "https://i.scdn.co.evil/x",
+            "https://i.scdn.co./x",
+            "https://.scdn.co/x",
+            "https://i..scdn.co/x",
+            "https://i.scdn.co%2f.evil/x",
+            "https://i.scdn.co%40evil/x",
+            "https://i.scdn.co%00.evil/x",
+            "https://-i.scdn.co/x",
+            "https://i-.scdn.co/x",
+            "https://i.-scdn.co/x",
+            "https://i.scdn.co,/x",
+            "https://user@i.scdn.co/x",
+            "https://user:pass@i.scdn.co/x",
+            "https://i.scdn.co@evil.com/x",
+            "https://i.scdn.co?x",
+            "https://i.scdn.co#x",
+            "https://i.scdn.co:443?x",
+            "https://i.scdn.co:443#x",
+            "https://i.scdn.co\\@evil.com/x",
+            "https://i.scdn.co/a\\b",
+            "https://i.scdn.co/a b",
+            "https://i.scdn.co/a\tb",
+            "https://i.scdn.co/a\nb",
+            "https://i.scdn.co/a\0b",
+            "https://i.scdn.co/a\u{7f}b",
+            "https://[i.scdn.co]/x",
+            "https://i.scdn.co[:443]/x",
+            cyrillic_o,
+            "https://i.scdn.co\u{3002}evil/x",
+            "https://i.scdn.co\u{200b}.evil/x",
+        ];
+        for url in bad {
+            assert!(!art_url_allowed(url), "should reject {url:?}");
+        }
+    }
+
+    #[test]
+    fn art_hosts_reject_randomized_adversarial_mutations() {
+        let mut rng = Prng(0xdead_beef_cafe_f00d);
+        let valid_bases = [
+            "https://i.scdn.co/image/abc",
+            "https://mosaic.scdn.co/640/abc",
+            "https://image-cdn-ak.spotifycdn.com/image/abc",
+            "https://open.spotify.com/image/abc",
+            "https://scdn.co/x",
+            "https://a.b.spotify.net:443/x?y=1",
+        ];
+        for base in valid_bases {
+            assert!(art_url_allowed(base), "base {base}");
+            let rest = base.strip_prefix("https://").unwrap();
+            let authority = rest.split('/').next().unwrap();
+            let suffix = &rest[authority.len()..];
+            let host = authority
+                .split_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(authority);
+            let mutations = [
+                format!("http://{rest}"),
+                format!("HTTPS://{rest}"),
+                format!("https://evil.com@{rest}"),
+                format!("https://{host}@evil.com{suffix}"),
+                format!("https://{host}:8443{suffix}"),
+                format!("https://{host}:443@evil.com{suffix}"),
+                format!("https://{host}.evil.com{suffix}"),
+                format!("https://{host}\\@evil.com{suffix}"),
+                format!("https://{host}%2f.evil.com{suffix}"),
+                format!("https://{host}\n{suffix}"),
+                format!("https://{host}[{suffix}"),
+                format!(" https://{rest}"),
+            ];
+            for mutation in mutations {
+                assert!(
+                    !art_url_allowed(&mutation),
+                    "accepted mutation {mutation:?} of {base}"
+                );
+            }
+        }
+
+        let domains = ["scdn.co", "spotifycdn.com", "spotify.com", "spotify.net"];
+        for _ in 0..200 {
+            let mut labels = Vec::new();
+            for _ in 0..rng.below(3) {
+                let len = 1 + rng.below(10) as usize;
+                let mut label = String::new();
+                for i in 0..len {
+                    let ch = if i == 0 || i + 1 == len {
+                        (b'a' + rng.below(26) as u8) as char
+                    } else {
+                        let c = rng.below(37);
+                        if c < 26 {
+                            (b'a' + c as u8) as char
+                        } else if c < 36 {
+                            (b'0' + (c - 26) as u8) as char
+                        } else {
+                            '-'
+                        }
+                    };
+                    label.push(ch);
+                }
+                if rng.below(2) == 0 {
+                    label = label.to_ascii_uppercase();
+                }
+                labels.push(label);
+            }
+            labels.push(domains[rng.below(domains.len() as u32) as usize].to_string());
+            let mut host = labels.join(".");
+            if rng.below(3) == 0 {
+                host = host.to_ascii_uppercase();
+            }
+            let port = if rng.below(2) == 0 { "" } else { ":443" };
+            let path = if rng.below(2) == 0 {
+                "/image/abc.jpg".to_string()
+            } else {
+                format!("/img/{}?x=1#f", rng.below(1000))
+            };
+            let url = format!("https://{host}{port}{path}");
+            assert!(art_url_allowed(&url), "should allow generated {url}");
+        }
+
+        for _ in 0..200 {
+            let len = 1 + rng.below(10) as usize;
+            let label: String = (0..len)
+                .map(|_| (b'a' + rng.below(26) as u8) as char)
+                .collect();
+            let domain = domains[rng.below(domains.len() as u32) as usize];
+            let bad_host = match rng.below(6) {
+                0 => format!("{label}.example.com"),
+                1 => format!("{domain}.evil.com"),
+                2 => format!("{label}..{domain}"),
+                3 => format!("-{label}.{domain}"),
+                4 => format!("{label}-.{domain}"),
+                _ => format!("{}.{domain}", "a".repeat(64)),
+            };
+            let url = format!("https://{bad_host}/image");
+            assert!(!art_url_allowed(&url), "should reject generated {url}");
+        }
+
+        let alphabet: Vec<char> = "abcXYZ012.-_:@?#[]/\\% \t\n\u{e9}\u{3002}"
+            .chars()
+            .collect();
+        for _ in 0..500 {
+            let mut s = String::new();
+            if rng.below(2) == 0 {
+                s.push_str("https://");
+            }
+            for _ in 0..rng.below(50) {
+                s.push(alphabet[rng.below(alphabet.len() as u32) as usize]);
+            }
+            if !art_url_allowed(&s) {
+                continue;
+            }
+            assert!(s.starts_with("https://"));
+            assert!(
+                !s.bytes()
+                    .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+            );
+            let rest = &s["https://".len()..];
+            let authority = rest.split('/').next().unwrap();
+            assert!(!authority.is_empty());
+            assert!(
+                !authority.contains('@')
+                    && !authority.contains('?')
+                    && !authority.contains('#')
+                    && !authority.contains('[')
+                    && !authority.contains(']')
+            );
+            let host = if let Some((host, port)) = authority.split_once(':') {
+                assert_eq!(port, "443");
+                host
+            } else {
+                authority
+            };
+            let host = host.to_ascii_lowercase();
+            assert!(!host.is_empty());
+            assert_ne!(host, "localhost");
+            assert!(!host.ends_with(".localhost"));
+            assert!(host.parse::<std::net::IpAddr>().is_err());
+            assert!(host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }));
+            assert!(
+                domains
+                    .iter()
+                    .any(|domain| { host == *domain || host.ends_with(&format!(".{domain}")) })
+            );
+        }
+    }
 }
