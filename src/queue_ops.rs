@@ -368,4 +368,73 @@ mod tests {
         assert_eq!(out[2], "spotify:track:30");
         assert_eq!(out[16], "spotify:track:44");
     }
+
+    #[test]
+    fn queue_jump_filters_empty_uris_without_reordering() {
+        let all: Vec<String> = [
+            "",
+            "spotify:track:a",
+            "spotify:track:b",
+            "spotify:track:c",
+            "",
+            "spotify:track:d",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let labelled: Vec<TrackRow> = all.iter().take(4).map(|u| row(u)).collect();
+
+        let out = local_queue_jump_uris(&labelled, &all, 1);
+        assert_eq!(
+            out,
+            vec![
+                "spotify:track:a".to_string(),
+                "spotify:track:b".to_string(),
+                "spotify:track:c".to_string(),
+                "spotify:track:d".to_string()
+            ]
+        );
+
+        let from_start = local_queue_jump_uris(&labelled, &all, 0);
+        assert_eq!(from_start, out);
+
+        let from_cap = local_queue_jump_uris(&labelled, &all, 4);
+        assert_eq!(from_cap, vec!["spotify:track:d".to_string()]);
+    }
+
+    #[test]
+    fn queue_jump_last_and_out_of_range_indices() {
+        let all: Vec<String> = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:b".to_string(),
+            "spotify:track:c".to_string(),
+        ];
+        let labelled: Vec<TrackRow> = all.iter().map(|u| row(u)).collect();
+        assert_eq!(
+            local_queue_jump_uris(&labelled, &all, 2),
+            vec!["spotify:track:c".to_string()]
+        );
+        assert!(local_queue_jump_uris(&labelled, &all, 3).is_empty());
+        assert!(local_queue_jump_uris(&[], &[], 0).is_empty());
+    }
+
+    #[test]
+    fn queue_jump_preserves_duplicate_uris_and_tail_order() {
+        let all: Vec<String> = vec![
+            "spotify:track:a".to_string(),
+            "spotify:track:b".to_string(),
+            "spotify:track:a".to_string(),
+            "spotify:track:c".to_string(),
+        ];
+        let labelled: Vec<TrackRow> = all.iter().take(2).map(|u| row(u)).collect();
+        let out = local_queue_jump_uris(&labelled, &all, 1);
+        assert_eq!(
+            out,
+            vec![
+                "spotify:track:b".to_string(),
+                "spotify:track:a".to_string(),
+                "spotify:track:c".to_string()
+            ]
+        );
+    }
 }

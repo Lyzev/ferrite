@@ -1242,7 +1242,13 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
 
 #[cfg(test)]
 mod tests {
-    use super::{PlayerCmd, build_replay_load, command_seq, is_takeover_transport, volume_u16};
+    use super::{
+        PlayerCmd, PlayerEvt, bitrate_cfg, build_replay_load, command_seq, forward_event,
+        is_takeover_transport, parse_normalisation_type, volume_u16,
+    };
+    use librespot::core::SpotifyUri;
+    use librespot::playback::config::{Bitrate, NormalisationType};
+    use librespot::playback::player::{PlayerEvent, QueueTrack};
 
     #[test]
     fn volume_percent_maps_linearly_to_mixer_u16() {
@@ -1298,5 +1304,388 @@ mod tests {
         };
         assert_eq!(command_seq(&load), Some(42));
         assert_eq!(command_seq(&PlayerCmd::Pause), None);
+    }
+
+    #[test]
+    fn volume_u16_clamps_and_rounds_boundaries() {
+        assert_eq!(volume_u16(-0.5), 0);
+        assert_eq!(volume_u16(0.0), 0);
+        assert_eq!(volume_u16(0.25), 16384);
+        assert_eq!(volume_u16(1.0), u16::MAX);
+        assert_eq!(volume_u16(1.5), u16::MAX);
+    }
+
+    #[test]
+    fn bitrate_and_normalisation_type_mappings() {
+        assert_eq!(bitrate_cfg(96), Bitrate::Bitrate96);
+        assert_eq!(bitrate_cfg(160), Bitrate::Bitrate160);
+        assert_eq!(bitrate_cfg(320), Bitrate::Bitrate320);
+        assert_eq!(bitrate_cfg(0), Bitrate::Bitrate320);
+        assert_eq!(bitrate_cfg(999), Bitrate::Bitrate320);
+
+        assert_eq!(parse_normalisation_type("track"), NormalisationType::Track);
+        assert_eq!(parse_normalisation_type("album"), NormalisationType::Album);
+        assert_eq!(parse_normalisation_type("auto"), NormalisationType::Auto);
+        assert_eq!(parse_normalisation_type("unknown"), NormalisationType::Auto);
+        assert_eq!(parse_normalisation_type(""), NormalisationType::Auto);
+    }
+
+    #[test]
+    fn replay_load_edges_preserve_context_offsets_and_non_load_commands() {
+        let orig = PlayerCmd::Load {
+            context: None,
+            tracks: Some(vec!["spotify:track:first".to_string()]),
+            offset_uri: Some("spotify:track:first".to_string()),
+            seq: 7,
+        };
+        // Existing track in the explicit list: only the offset moves.
+        let (load, incorporated) = build_replay_load(
+            &orig,
+            &Some("spotify:track:first".to_string()),
+            &["spotify:track:queued".to_string()],
+        );
+        assert!(!incorporated);
+        match load {
+            PlayerCmd::Load {
+                tracks, offset_uri, ..
+            } => {
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:first"));
+                assert_eq!(tracks, Some(vec!["spotify:track:first".to_string()]));
+            }
+            _ => panic!("expected Load"),
+        }
+
+        // Context loads never rewrite the track list, only override the offset.
+        let context_load = PlayerCmd::Load {
+            context: Some("spotify:album:a".to_string()),
+            tracks: None,
+            offset_uri: Some("spotify:track:first".to_string()),
+            seq: 8,
+        };
+        let (load, incorporated) = build_replay_load(
+            &context_load,
+            &Some("spotify:track:stopped".to_string()),
+            &["spotify:track:queued".to_string()],
+        );
+        assert!(!incorporated);
+        match load {
+            PlayerCmd::Load {
+                context,
+                tracks,
+                offset_uri,
+                seq,
+            } => {
+                assert_eq!(context.as_deref(), Some("spotify:album:a"));
+                assert_eq!(tracks, None);
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:stopped"));
+                assert_eq!(seq, 8);
+            }
+            _ => panic!("expected Load"),
+        }
+
+        // A missing captured URI leaves the original offset untouched.
+        let (load, incorporated) = build_replay_load(&orig, &None, &[]);
+        assert!(!incorporated);
+        match load {
+            PlayerCmd::Load {
+                offset_uri, tracks, ..
+            } => {
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:first"));
+                assert_eq!(tracks, Some(vec!["spotify:track:first".to_string()]));
+            }
+            _ => panic!("expected Load"),
+        }
+
+        // No explicit track list to rebuild: offset updates, nothing incorporated.
+        let empty_list = PlayerCmd::Load {
+            context: None,
+            tracks: None,
+            offset_uri: None,
+            seq: 9,
+        };
+        let (load, incorporated) = build_replay_load(
+            &empty_list,
+            &Some("spotify:track:stopped".to_string()),
+            &["spotify:track:queued".to_string()],
+        );
+        assert!(!incorporated);
+        match load {
+            PlayerCmd::Load {
+                tracks, offset_uri, ..
+            } => {
+                assert_eq!(tracks, None);
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:stopped"));
+            }
+            _ => panic!("expected Load"),
+        }
+
+        // Non-Load commands are cloned unchanged.
+        let restore = PlayerCmd::Restore {
+            context: Some("spotify:playlist:p".to_string()),
+            tracks: Some(vec!["spotify:track:a".to_string()]),
+            offset_uri: Some("spotify:track:a".to_string()),
+            position_ms: 42,
+            shuffle: true,
+            repeat_context: true,
+            repeat_track: false,
+            seq: 11,
+        };
+        let (replayed, incorporated) = build_replay_load(
+            &restore,
+            &Some("spotify:track:b".to_string()),
+            &["spotify:track:q".to_string()],
+        );
+        assert!(!incorporated);
+        match replayed {
+            PlayerCmd::Restore {
+                offset_uri,
+                position_ms,
+                shuffle,
+                seq,
+                ..
+            } => {
+                assert_eq!(offset_uri.as_deref(), Some("spotify:track:a"));
+                assert_eq!(position_ms, 42);
+                assert!(shuffle);
+                assert_eq!(seq, 11);
+            }
+            _ => panic!("expected Restore"),
+        }
+    }
+
+    #[test]
+    fn command_seq_and_takeover_classification_cover_all_variants() {
+        let load = PlayerCmd::Load {
+            context: None,
+            tracks: None,
+            offset_uri: None,
+            seq: 1,
+        };
+        let restore = PlayerCmd::Restore {
+            context: None,
+            tracks: None,
+            offset_uri: None,
+            position_ms: 0,
+            shuffle: false,
+            repeat_context: false,
+            repeat_track: false,
+            seq: 2,
+        };
+        assert_eq!(command_seq(&load), Some(1));
+        assert_eq!(command_seq(&restore), Some(2));
+        assert_eq!(command_seq(&PlayerCmd::TransferHere(3)), Some(3));
+        for cmd in [
+            PlayerCmd::Play,
+            PlayerCmd::Pause,
+            PlayerCmd::Stop,
+            PlayerCmd::Next,
+            PlayerCmd::Prev,
+            PlayerCmd::Seek(10),
+            PlayerCmd::Volume(0.5),
+            PlayerCmd::AddToQueue("spotify:track:x".to_string()),
+            PlayerCmd::Shuffle(true),
+            PlayerCmd::Repeat(crate::model::RepeatMode::Track),
+            PlayerCmd::Shutdown,
+            PlayerCmd::SetNormalisation {
+                normalisation: true,
+                normalisation_type: "auto".to_string(),
+                normalisation_pregain_db: 0.0,
+            },
+        ] {
+            assert_eq!(command_seq(&cmd), None);
+        }
+
+        assert!(is_takeover_transport(&PlayerCmd::Play));
+        assert!(is_takeover_transport(&PlayerCmd::Pause));
+        assert!(is_takeover_transport(&PlayerCmd::Stop));
+        assert!(is_takeover_transport(&PlayerCmd::Next));
+        assert!(is_takeover_transport(&PlayerCmd::Prev));
+        assert!(is_takeover_transport(&PlayerCmd::Seek(500)));
+        assert!(is_takeover_transport(&PlayerCmd::Shuffle(true)));
+        assert!(is_takeover_transport(&PlayerCmd::Repeat(
+            crate::model::RepeatMode::Context
+        )));
+        assert!(is_takeover_transport(&load));
+        assert!(is_takeover_transport(&restore));
+        assert!(!is_takeover_transport(&PlayerCmd::TransferHere(1)));
+        assert!(!is_takeover_transport(&PlayerCmd::Volume(0.2)));
+        assert!(!is_takeover_transport(&PlayerCmd::AddToQueue(
+            "spotify:track:x".to_string()
+        )));
+        assert!(!is_takeover_transport(&PlayerCmd::SetNormalisation {
+            normalisation: false,
+            normalisation_type: "track".to_string(),
+            normalisation_pregain_db: 1.0,
+        }));
+        assert!(!is_takeover_transport(&PlayerCmd::Shutdown));
+    }
+
+    fn spotify_track() -> SpotifyUri {
+        SpotifyUri::from_uri("spotify:track:4cOdK2wGLETKBW3PvgPWqT").unwrap()
+    }
+
+    #[test]
+    fn forward_event_translates_transport_and_progress_events() {
+        const URI: &str = "spotify:track:4cOdK2wGLETKBW3PvgPWqT";
+        let uri = spotify_track();
+
+        match forward_event(
+            PlayerEvent::Playing {
+                play_request_id: 1,
+                track_id: uri.clone(),
+                position_ms: 0,
+            },
+            17,
+        ) {
+            Some(PlayerEvt::TrackStarted(translated, seq)) => {
+                assert_eq!(translated, URI);
+                assert_eq!(seq, 17);
+            }
+            _ => panic!("expected TrackStarted"),
+        }
+        match forward_event(
+            PlayerEvent::Paused {
+                play_request_id: 2,
+                track_id: uri.clone(),
+                position_ms: 1234,
+            },
+            18,
+        ) {
+            Some(PlayerEvt::Paused(pos, track, seq)) => {
+                assert_eq!(pos, 1234);
+                assert_eq!(track.as_deref(), Some(URI));
+                assert_eq!(seq, 18);
+            }
+            _ => panic!("expected Paused"),
+        }
+        match forward_event(
+            PlayerEvent::Stopped {
+                play_request_id: 3,
+                track_id: uri.clone(),
+            },
+            19,
+        ) {
+            Some(PlayerEvt::Stopped(track, seq)) => {
+                assert_eq!(track.as_deref(), Some(URI));
+                assert_eq!(seq, 19);
+            }
+            _ => panic!("expected Stopped"),
+        }
+        match forward_event(
+            PlayerEvent::PositionChanged {
+                play_request_id: 4,
+                track_id: uri.clone(),
+                position_ms: 4321,
+            },
+            20,
+        ) {
+            Some(PlayerEvt::Position(4321)) => {}
+            _ => panic!("expected Position"),
+        }
+        match forward_event(
+            PlayerEvent::Seeked {
+                play_request_id: 5,
+                track_id: uri.clone(),
+                position_ms: 999,
+            },
+            21,
+        ) {
+            Some(PlayerEvt::Seeked(999)) => {}
+            _ => panic!("expected Seeked"),
+        }
+        match forward_event(PlayerEvent::VolumeChanged { volume: 34567 }, 22) {
+            Some(PlayerEvt::Volume(34567)) => {}
+            _ => panic!("expected Volume"),
+        }
+    }
+
+    #[test]
+    fn forward_event_maps_queue_unavailable_session_and_ignored_events() {
+        let uri = spotify_track();
+        let next_tracks = vec![
+            QueueTrack {
+                uri: "spotify:track:next1".to_string(),
+                provider: "context".to_string(),
+            },
+            QueueTrack {
+                uri: "spotify:track:next2".to_string(),
+                provider: "context".to_string(),
+            },
+        ];
+        let current = QueueTrack {
+            uri: "spotify:track:current".to_string(),
+            provider: "context".to_string(),
+        };
+        let prev = vec![QueueTrack {
+            uri: "spotify:track:prev".to_string(),
+            provider: "context".to_string(),
+        }];
+        match forward_event(
+            PlayerEvent::SetQueue {
+                context_uri: "spotify:album:a".to_string(),
+                current_track: Some(current),
+                next_tracks,
+                prev_tracks: prev,
+            },
+            30,
+        ) {
+            Some(PlayerEvt::QueueChanged(uris)) => {
+                assert_eq!(
+                    uris,
+                    vec![
+                        "spotify:track:next1".to_string(),
+                        "spotify:track:next2".to_string()
+                    ]
+                );
+            }
+            _ => panic!("expected QueueChanged"),
+        }
+        match forward_event(
+            PlayerEvent::Unavailable {
+                play_request_id: 6,
+                track_id: uri.clone(),
+            },
+            31,
+        ) {
+            Some(PlayerEvt::Failed(msg, seq)) => {
+                assert_eq!(msg, "That track is unavailable for local playback.");
+                assert_eq!(seq, 31);
+            }
+            _ => panic!("expected Failed"),
+        }
+        match forward_event(
+            PlayerEvent::SessionDisconnected {
+                connection_id: "c".to_string(),
+                user_name: "u".to_string(),
+            },
+            32,
+        ) {
+            Some(PlayerEvt::SessionInactive) => {}
+            _ => panic!("expected SessionInactive"),
+        }
+        assert!(
+            forward_event(
+                PlayerEvent::Loading {
+                    play_request_id: 7,
+                    track_id: uri,
+                    position_ms: 0,
+                },
+                33,
+            )
+            .is_none()
+        );
+        assert!(
+            forward_event(PlayerEvent::PlayRequestIdChanged { play_request_id: 8 }, 34).is_none()
+        );
+        assert!(
+            forward_event(
+                PlayerEvent::SessionConnected {
+                    connection_id: "c".to_string(),
+                    user_name: "u".to_string(),
+                },
+                35,
+            )
+            .is_none()
+        );
     }
 }

@@ -2,6 +2,30 @@ use crate::api::Client;
 use crate::model::*;
 use serde::Deserialize;
 
+fn repeat_state(mode: RepeatMode) -> &'static str {
+    match mode {
+        RepeatMode::Off => "off",
+        RepeatMode::Context => "context",
+        RepeatMode::Track => "track",
+    }
+}
+
+fn play_context_body(context_uri: &str, offset_uri: Option<&str>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "context_uri": context_uri });
+    if let Some(uri) = offset_uri {
+        body["offset"] = serde_json::json!({ "uri": uri });
+    }
+    body
+}
+
+fn play_uris_from_body(uris: &[String], offset_uri: &str) -> serde_json::Value {
+    serde_json::json!({ "uris": uris, "offset": { "uri": offset_uri } })
+}
+
+fn transfer_body(device_id: &str) -> serde_json::Value {
+    serde_json::json!({ "device_ids": [device_id], "play": true })
+}
+
 impl Client {
     // -- remote device transport (Web API) ---------------------------------------
 
@@ -85,11 +109,7 @@ impl Client {
     }
 
     pub fn set_repeat(&self, device: Option<&str>, mode: RepeatMode) -> Result<(), String> {
-        let state = match mode {
-            RepeatMode::Off => "off",
-            RepeatMode::Context => "context",
-            RepeatMode::Track => "track",
-        };
+        let state = repeat_state(mode);
         let dev = device
             .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
             .unwrap_or_default();
@@ -101,7 +121,7 @@ impl Client {
     }
 
     pub fn transfer(&self, device_id: &str) -> Result<(), String> {
-        let body = serde_json::json!({ "device_ids": [device_id], "play": true }).to_string();
+        let body = transfer_body(device_id).to_string();
         self.send("PUT", "/me/player", Some(body))
     }
 
@@ -157,11 +177,7 @@ impl Client {
         context_uri: &str,
         offset_uri: Option<&str>,
     ) -> Result<(), String> {
-        let mut body = serde_json::json!({ "context_uri": context_uri });
-        if let Some(uri) = offset_uri {
-            body["offset"] = serde_json::json!({ "uri": uri });
-        }
-        self.start_playback(device, body)
+        self.start_playback(device, play_context_body(context_uri, offset_uri))
     }
 
     pub fn play_uris(&self, device: Option<&str>, uris: &[String]) -> Result<(), String> {
@@ -174,10 +190,7 @@ impl Client {
         uris: &[String],
         offset_uri: &str,
     ) -> Result<(), String> {
-        self.start_playback(
-            device,
-            serde_json::json!({ "uris": uris, "offset": { "uri": offset_uri } }),
-        )
+        self.start_playback(device, play_uris_from_body(uris, offset_uri))
     }
 
     pub fn queue_add(&self, device: Option<&str>, uri: &str) -> Result<(), String> {
@@ -192,5 +205,57 @@ impl Client {
             ),
             None,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{play_context_body, play_uris_from_body, repeat_state, transfer_body};
+    use crate::model::RepeatMode;
+
+    #[test]
+    fn repeat_state_maps_every_mode() {
+        assert_eq!(repeat_state(RepeatMode::Off), "off");
+        assert_eq!(repeat_state(RepeatMode::Context), "context");
+        assert_eq!(repeat_state(RepeatMode::Track), "track");
+    }
+
+    #[test]
+    fn playback_bodies_include_offset_only_when_present() {
+        assert_eq!(
+            play_context_body("spotify:album:a", None),
+            serde_json::json!({ "context_uri": "spotify:album:a" })
+        );
+        assert_eq!(
+            play_context_body("spotify:album:a", Some("spotify:track:b")),
+            serde_json::json!({
+                "context_uri": "spotify:album:a",
+                "offset": { "uri": "spotify:track:b" }
+            })
+        );
+
+        let uris = vec!["spotify:track:a".to_string(), "spotify:track:b".to_string()];
+        assert_eq!(
+            play_uris_from_body(&uris, "spotify:track:b"),
+            serde_json::json!({
+                "uris": ["spotify:track:a", "spotify:track:b"],
+                "offset": { "uri": "spotify:track:b" }
+            })
+        );
+        assert_eq!(
+            play_uris_from_body(&[], "spotify:track:a"),
+            serde_json::json!({
+                "uris": [],
+                "offset": { "uri": "spotify:track:a" }
+            })
+        );
+    }
+
+    #[test]
+    fn transfer_body_targets_single_device_and_plays() {
+        assert_eq!(
+            transfer_body("device-123"),
+            serde_json::json!({ "device_ids": ["device-123"], "play": true })
+        );
     }
 }
