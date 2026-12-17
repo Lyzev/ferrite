@@ -120,7 +120,14 @@ pub struct PlaybackState {
     /// Fractional percent carried between precise (trackpad) wheel events so
     /// slow scrolls still step the rounded volume display.
     pub(crate) volume_wheel_remainder: f32,
+    /// When set, a wheel-scrolled volume is shown immediately but the actual
+    /// player/API update is delayed until scrolling settles (or this deadline).
+    pub(crate) volume_wheel_due: Option<Instant>,
 }
+
+/// Quiet period after the last volume-wheel event before committing the
+/// volume to the player / remote API / settings file.
+pub(crate) const VOLUME_WHEEL_SETTLE: Duration = Duration::from_millis(180);
 
 /// Context identity with collection-URI canonicalization: Spotify spells Liked
 /// Songs several ways (`spotify:collection:liked`, `spotify:user:{id}:collection`);
@@ -211,7 +218,9 @@ impl PlaybackState {
         }
         if let Some(dev) = &snapshot.device {
             self.device_id = Some(dev.id.clone());
-            if let Some(v) = dev.volume_percent {
+            if self.volume_wheel_due.is_none()
+                && let Some(v) = dev.volume_percent
+            {
                 self.volume = v as f32 / 100.0;
             }
         }
@@ -1072,6 +1081,7 @@ impl State {
 
     pub fn set_volume_percent(&mut self, percent: u32) {
         self.playback.volume_wheel_remainder = 0.0;
+        self.playback.volume_wheel_due = None;
         self.apply_volume_percent(percent);
     }
 
@@ -1094,7 +1104,8 @@ impl State {
         self.publish_mpris();
     }
 
-    /// Adjust volume by a fractional percent delta from the mouse wheel.
+    /// Adjust the displayed volume immediately from a fractional percent wheel
+    /// delta, but defer the player/remote/settings update until scrolling stops.
     pub fn adjust_volume_wheel(&mut self, delta_percent: f32) {
         if !delta_percent.is_finite() || delta_percent.abs() < f32::EPSILON {
             return;
@@ -1103,10 +1114,23 @@ impl State {
         let (next, remainder) =
             next_wheel_volume(current, self.playback.volume_wheel_remainder, delta_percent);
         self.playback.volume_wheel_remainder = remainder;
-        if next != current {
-            self.apply_volume_percent(next);
+        let changed = next != current;
+        if changed {
+            self.playback.volume = next as f32 / 100.0;
             self.version += 1;
         }
+        if changed || self.playback.volume_wheel_due.is_some() {
+            self.playback.volume_wheel_due = Some(Instant::now() + VOLUME_WHEEL_SETTLE);
+        }
+    }
+
+    /// Commit a pending wheel-scrolled volume once scrolling has settled.
+    pub fn flush_volume_wheel(&mut self) {
+        if self.playback.volume_wheel_due.take().is_none() {
+            return;
+        }
+        let percent = volume_pct(self.playback.volume);
+        self.apply_volume_percent(percent);
     }
 
     pub fn set_shuffle_direct(&mut self, on: bool) {

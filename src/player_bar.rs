@@ -500,15 +500,19 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .gap(4.0)
                 .center_y()
                 .hit()
-                .on_wheel(|s: &mut State, ev: rune::WheelEvent, _tx| {
+                .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx| {
                     if ev.phase == rune::GesturePhase::Ended {
                         s.playback.volume_wheel_remainder = 0.0;
+                        s.flush_volume_wheel();
                         return ev.dy.abs() > f32::EPSILON || ev.ticks.is_some();
                     }
                     let Some(delta) = crate::playback::wheel_volume_delta(&ev) else {
                         return false;
                     };
                     s.adjust_volume_wheel(delta);
+                    if s.playback.volume_wheel_due.is_some() {
+                        tx.wake_after(crate::playback::VOLUME_WHEEL_SETTLE);
+                    }
                     true
                 })
                 .child(vol_btn)
@@ -524,6 +528,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                         .on_change(|s: &mut State, v, done| {
                             if !done && s.playback.volume_before_drag.is_none() {
                                 s.playback.volume_before_drag = Some(s.playback.volume);
+                                s.playback.volume_wheel_due = None;
                             }
                             s.playback.volume = v / 100.0;
                             if done {
