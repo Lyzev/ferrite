@@ -20,10 +20,11 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     let t = theme::theme(s.dark(cx.system_dark()));
     let mut layer: Vec<El> = Vec::new();
     let fullscreen = cx.is_full_screen();
+    let window_size = cx.window_size();
     let body = if s.display_name.is_none() {
         login_screen(s, &t)
     } else {
-        shell(s, &t, &mut layer, fullscreen)
+        shell(s, &t, &mut layer, fullscreen, window_size)
     };
     let body = match &s.context_menu {
         Some(cm) => crate::menus::track_context_menu(s, body, cm, &t, &mut layer),
@@ -340,7 +341,13 @@ fn back_label(s: &State) -> String {
     }
 }
 
-fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
+fn shell(
+    s: &State,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    fullscreen: bool,
+    window_size: (f32, f32),
+) -> El {
     let active = active_nav_page(s);
     let nav = |page: Page, ic, label: &'static str, hint: Option<&'static str>| {
         widgets::nav_row(ic, label, active == page, t, hint).on_press(
@@ -767,7 +774,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
     }
     let full_lyrics = s.lyrics.open && s.lyrics.full;
     let body = if full_lyrics {
-        crate::lyrics::panel(s, t, layer)
+        crate::lyrics::panel(s, t, layer, window_size)
     } else {
         let mut body = row()
             .key("body")
@@ -778,7 +785,7 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
         if s.lyrics.open {
             body = body
                 .child(crate::lyrics::resize_handle(s, t))
-                .child(crate::lyrics::panel(s, t, layer));
+                .child(crate::lyrics::panel(s, t, layer, window_size));
         }
         body
     };
