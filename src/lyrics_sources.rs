@@ -178,7 +178,9 @@ pub(crate) fn parse_lrc(raw: &str) -> Vec<LyricLine> {
         }
         let text = s.trim().to_string();
         for t in times {
-            let t_adj = (i64::from(t) + offset_ms).clamp(0, i64::from(u32::MAX)) as u32;
+            let t_adj = i64::from(t)
+                .saturating_add(offset_ms)
+                .clamp(0, i64::from(u32::MAX)) as u32;
             out.push(LyricLine {
                 t_ms: t_adj,
                 text: text.clone(),
@@ -798,5 +800,617 @@ mod tests {
         );
         assert_eq!(primary_artist("ZAYN & Taylor Swift"), Some("ZAYN"));
         assert_eq!(primary_artist("Taylor Swift"), None);
+    }
+
+    fn record(
+        duration: f64,
+        instrumental: bool,
+        synced: Option<&str>,
+        plain: Option<&str>,
+    ) -> LrcRecord {
+        LrcRecord {
+            duration,
+            instrumental,
+            synced_lyrics: synced.map(str::to_string),
+            plain_lyrics: plain.map(str::to_string),
+        }
+    }
+
+    fn song(id: u64, name: &str, artists: &[&str], duration: u64) -> NeSong {
+        NeSong {
+            id,
+            name: name.to_string(),
+            artists: artists
+                .iter()
+                .map(|name| NeArtist {
+                    name: (*name).to_string(),
+                })
+                .collect(),
+            duration,
+        }
+    }
+
+    #[test]
+    fn parse_timestamp_handles_forms_malformed_and_extremes() {
+        assert_eq!(parse_timestamp("00:00"), Some(0));
+        assert_eq!(parse_timestamp("00:01"), Some(1_000));
+        assert_eq!(parse_timestamp(" 1 : 2 "), Some(62_000));
+        assert_eq!(parse_timestamp("1:2.5"), Some(62_500));
+        assert_eq!(parse_timestamp("01:02.345"), Some(62_345));
+        assert_eq!(parse_timestamp("00:59.999"), Some(59_999));
+        // Seconds/minutes above their conventional range are still linear ms.
+        assert_eq!(parse_timestamp("00:90.5"), Some(90_500));
+        assert_eq!(parse_timestamp("60:00"), Some(3_600_000));
+        // Empty/malformed fractions are ignored rather than failing the tag.
+        assert_eq!(parse_timestamp("00:01."), Some(1_000));
+        assert_eq!(parse_timestamp("00:01.abc"), Some(1_000));
+        assert_eq!(parse_timestamp("00:01.-5"), Some(1_000));
+        // Malformed/negative/overflowing tags are rejected.
+        assert_eq!(parse_timestamp(""), None);
+        assert_eq!(parse_timestamp("1"), None);
+        assert_eq!(parse_timestamp(":"), None);
+        assert_eq!(parse_timestamp("a:01"), None);
+        assert_eq!(parse_timestamp("01:a"), None);
+        assert_eq!(parse_timestamp("-1:02"), None);
+        assert_eq!(parse_timestamp("01:-2"), None);
+        assert_eq!(parse_timestamp("01:02:03"), None);
+        assert_eq!(parse_timestamp("999999999999999999999:00"), None);
+        // Huge but parseable timestamps saturate to u32::MAX ms.
+        assert_eq!(
+            parse_timestamp("18446744073709551615:59.999"),
+            Some(u32::MAX)
+        );
+        assert_eq!(parse_timestamp("999999999999999999:00"), Some(u32::MAX));
+    }
+
+    #[test]
+    fn lrc_offset_tags_apply_sequentially_clamp_and_ignore_malformed() {
+        let raw = "\
+[offset:+250]
+[00:01.00]A
+[offset: -500 ]
+[00:02.00]B
+[offset:bad]
+[00:00.10]C
+[offset:99999]
+[00:00.00]D
+[offset:-99999]
+[00:00.00]E
+[offset:100][00:01.00]Inline";
+        let lines = parse_lrc(raw);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "C"),
+                (0, "E"),
+                (1_100, "Inline"),
+                (1_250, "A"),
+                (1_500, "B"),
+                (99_999, "D"),
+            ]
+        );
+
+        // Extreme offset values saturate instead of overflowing.
+        let extreme = parse_lrc(
+            "[offset:9223372036854775807]\n[00:00.01]High\n\
+             [offset:-9223372036854775808]\n[00:00.01]Low",
+        );
+        assert_eq!(
+            extreme
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "Low"), (u32::MAX, "High")]
+        );
+    }
+
+    #[test]
+    fn lrc_crlf_bom_metadata_malformed_negative_and_out_of_order() {
+        let raw = "\u{feff}[ti:Song]\r\n\
+                   [ar:Artist]\r\n\
+                   [00:10.00][00:05.5]Repeated\r\n\
+                   \r\n\
+                   [00:03.000]Early\r\n\
+                   \u{feff}[00:04.00]Bom\r\n\
+                   [garbage] ignored\r\n\
+                   [00:20.00 no close\r\n\
+                   [00:00.00]\r\n\
+                   [-00:01]negative\r\n\
+                   [99:99.999]Late\r\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (0, ""),
+                (3_000, "Early"),
+                (4_000, "Bom"),
+                (5_500, "Repeated"),
+                (10_000, "Repeated"),
+                (6_039_999, "Late"),
+            ]
+        );
+        // CRLF and LF parse identically for ordinary text.
+        assert_eq!(
+            parse_lrc(raw)
+                .iter()
+                .map(|l| (l.t_ms, l.text.clone()))
+                .collect::<Vec<_>>(),
+            parse_lrc(&raw.replace("\r\n", "\n"))
+                .iter()
+                .map(|l| (l.t_ms, l.text.clone()))
+                .collect::<Vec<_>>()
+        );
+        // Empty/whitespace/plain-only input yields no synced lines.
+        assert!(parse_lrc("").is_empty());
+        assert!(parse_lrc("  \n\t\r\n").is_empty());
+        assert!(parse_lrc("[ar:Artist]\n[ti:Title]\nplain words").is_empty());
+        assert!(parse_lrc("just plain lyrics\nsecond line").is_empty());
+        // Dangling bracket and huge timestamps do not panic.
+        assert!(parse_lrc("[00:01.00").is_empty());
+        let huge = parse_lrc("[18446744073709551615:59.999]Huge\n[00:00.00]Zero");
+        assert_eq!(
+            huge.iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "Zero"), (u32::MAX, "Huge")]
+        );
+    }
+
+    #[test]
+    fn document_fallback_prefers_instrumental_then_synced_then_plain() {
+        // Instrumental wins even when both lyric fields are populated.
+        let instrumental = record(200.0, true, Some("[00:01.00]Ignored"), Some("Also ignored"));
+        let doc = doc_from_record(&instrumental, "Src").unwrap();
+        assert!(doc.instrumental);
+        assert!(!doc.synced);
+        assert!(doc.lines.is_empty());
+        assert_eq!(doc.source, "Src");
+
+        // Synced with at least one non-empty line wins over plain.
+        let synced = record(
+            200.0,
+            false,
+            Some("[00:02.00]Synced\n[00:01.00]\n[00:03.00]More"),
+            Some("plain"),
+        );
+        let doc = doc_from_record(&synced, SOURCE_LRCLIB).unwrap();
+        assert!(doc.synced);
+        assert!(!doc.instrumental);
+        assert_eq!(doc.lines.len(), 3);
+        assert_eq!(
+            doc.lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(1_000, ""), (2_000, "Synced"), (3_000, "More")]
+        );
+
+        // Synced text that parses to only empty lines falls back to plain.
+        for bad_synced in [
+            "",
+            "  \n\t",
+            "[00:01.00]\n[00:02.00]   ",
+            "[ar:Artist]\nnot timed",
+        ] {
+            let fallback = record(
+                200.0,
+                false,
+                Some(bad_synced),
+                Some("\r\n  first  \r\n\r\nsecond\r\n \t \r\n"),
+            );
+            let doc = doc_from_record(&fallback, SOURCE_OVH).unwrap();
+            assert!(!doc.synced, "bad synced {bad_synced:?} should fall back");
+            assert!(!doc.instrumental);
+            assert_eq!(doc.source, SOURCE_OVH);
+            assert_eq!(
+                doc.lines
+                    .iter()
+                    .map(|l| (l.t_ms, l.text.as_str()))
+                    .collect::<Vec<_>>(),
+                vec![(0, "  first"), (0, ""), (0, "second")]
+            );
+        }
+
+        // Nothing usable -> None.
+        for empty in [
+            record(200.0, false, None, None),
+            record(200.0, false, Some("  "), Some("\n \t\r\n")),
+            record(200.0, false, Some("[00:01.00]"), None),
+        ] {
+            assert!(doc_from_record(&empty, SOURCE_LRCLIB).is_none());
+        }
+        assert!(plain_lines("").is_empty());
+        assert!(plain_lines(" \n\t\n").is_empty());
+    }
+
+    #[test]
+    fn lrclib_search_record_ranking_filters_and_ties() {
+        // Duration mismatch beyond 15s is excluded even for synced lyrics.
+        let records = vec![
+            record(260.0, false, Some("[00:01.00]far"), None),
+            record(200.0, false, None, Some("plain")),
+        ];
+        assert_eq!(
+            best_search_record(records, 200)
+                .unwrap()
+                .plain_lyrics
+                .as_deref(),
+            Some("plain")
+        );
+
+        // Prefer synced over closer plain and over instrumental at equal delta.
+        let records = vec![
+            record(200.0, false, None, Some("plain")),
+            record(201.0, true, None, None),
+            record(201.0, false, Some("[00:01.00]synced"), None),
+        ];
+        let best = best_search_record(records, 200).unwrap();
+        assert_eq!(best.synced_lyrics.as_deref(), Some("[00:01.00]synced"));
+
+        // Blank lyric fields and instrumental-only records are handled.
+        let records = vec![
+            record(200.0, false, Some("   "), Some("  ")),
+            record(200.0, true, Some(""), None),
+        ];
+        assert!(best_search_record(records, 200).unwrap().instrumental);
+
+        // Target duration 0 disables the duration filter; target-match delta
+        // still ranks nearer durations first.
+        let far_only = vec![record(9_999.0, false, Some("[00:01.00]a"), None)];
+        assert_eq!(
+            best_search_record(far_only, 0)
+                .unwrap()
+                .synced_lyrics
+                .as_deref(),
+            Some("[00:01.00]a")
+        );
+        let records = vec![
+            record(9_999.0, false, Some("[00:01.00]a"), None),
+            record(12.0, false, Some("[00:01.00]b"), None),
+        ];
+        assert_eq!(
+            best_search_record(records, 0)
+                .unwrap()
+                .synced_lyrics
+                .as_deref(),
+            Some("[00:01.00]b")
+        );
+
+        // Equal scores keep the first record (stable).
+        let records = vec![
+            record(200.0, false, None, Some("first")),
+            record(200.0, false, None, Some("second")),
+        ];
+        assert_eq!(
+            best_search_record(records, 200)
+                .unwrap()
+                .plain_lyrics
+                .as_deref(),
+            Some("first")
+        );
+
+        // All filtered out -> None.
+        let records = vec![
+            record(300.0, false, Some("[00:01.00]far"), None),
+            record(200.0, false, None, None),
+        ];
+        assert!(best_search_record(records, 200).is_none());
+        assert!(best_search_record(Vec::new(), 200).is_none());
+    }
+
+    #[test]
+    fn normalize_and_base_title_are_idempotent_and_strip_suffixes() {
+        for (input, expected) in [
+            ("  Hello,   World!  ", "hello world"),
+            ("AC/DC", "ac dc"),
+            ("---", ""),
+            ("ÄÖÜ ßeta", "äöü ßeta"),
+            (
+                "Cruel Summer (Taylor's Version)",
+                "cruel summer taylor s version",
+            ),
+            ("Song\t\nName", "song name"),
+        ] {
+            assert_eq!(normalize(input), expected);
+            assert_eq!(normalize(&normalize(input)), expected);
+        }
+
+        assert_eq!(base_title("Cruel Summer (Live)"), "cruel summer");
+        assert_eq!(base_title("Cruel Summer [Deluxe]"), "cruel summer");
+        assert_eq!(base_title("Cruel Summer - Remastered"), "cruel summer");
+        assert_eq!(base_title("Cruel Summer \u{2013} Live"), "cruel summer");
+        assert_eq!(base_title("Cruel Summer \u{2014} Live"), "cruel summer");
+        assert_eq!(
+            base_title("Cruel Summer (Live) - Remastered"),
+            "cruel summer"
+        );
+        assert_eq!(base_title("Plain Title"), "plain title");
+        assert_eq!(base_title("  "), "");
+    }
+
+    #[test]
+    fn netease_credit_lines_filter_english_and_chinese_roles() {
+        for credit in [
+            "Lyrics: Someone",
+            "Lyrics by : Someone",
+            "lyricist: Someone",
+            "Composed by: Someone",
+            "Arranged: Someone",
+            "Produced by: Someone",
+            "Mixed by: Someone",
+            "Mastered: Someone",
+            "Written by: Someone",
+            "Vocals: Someone",
+            "OP: Someone",
+            "SP: Someone",
+            "作词 : A/B",
+            "作曲：C",
+            "编曲 : D",
+            "制作人: E",
+            "混音: F",
+            "母带: G",
+            "录音: H",
+            "和声: I",
+            "吉他: J",
+            "词: K",
+        ] {
+            assert!(is_credit_line(credit), "expected credit: {credit:?}");
+        }
+        for lyric in [
+            "Hello world",
+            "Wait: I said no",
+            "Artist: not a known role",
+            ": no role",
+            "",
+            "this role name is far too long to be a credit: text",
+            "作词人的名字?",
+        ] {
+            assert!(
+                !is_credit_line(lyric),
+                "unexpected classification for {lyric:?}"
+            );
+        }
+
+        // parse_netease_lrc removes credits and keeps timed empties/lyrics.
+        let raw = "[00:00.00] 作词 : A\n[00:01.00]\n[00:10.97] Real line\n\
+                   [00:12.50] Lyrics by : D\n[00:14.00] Second line\n[00:15.00]Wait: I said";
+        let lines = parse_netease_lrc(raw);
+        assert_eq!(
+            lines
+                .iter()
+                .map(|l| (l.t_ms, l.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                (1_000, ""),
+                (10_970, "Real line"),
+                (14_000, "Second line"),
+                (15_000, "Wait: I said"),
+            ]
+        );
+    }
+
+    #[test]
+    fn netease_song_matching_handles_duration_artist_title_and_limits() {
+        // Blank inputs and id 0 are rejected.
+        let s = song(1, "Song", &["Artist"], 100_000);
+        assert!(best_netease_song(&[s], "", "Artist", 0).is_none());
+        let s = song(1, "Song", &["Artist"], 100_000);
+        assert!(best_netease_song(&[s], "Song", "  ", 0).is_none());
+        let s = song(0, "Song", &["Artist"], 100_000);
+        assert!(best_netease_song(&[s], "Song", "Artist", 100_000).is_none());
+
+        // Exact title+artist beats base-title match; duration tolerance is 20s.
+        let songs = vec![
+            song(1, "Song (Live)", &["Artist"], 100_000),
+            song(2, "Song", &["Artist"], 120_000),
+            song(3, "Song", &["Artist"], 120_001),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 100_000)
+                .unwrap()
+                .id,
+            1
+        );
+        let songs = vec![
+            song(1, "Song (Live)", &["Artist"], 100_000),
+            song(2, "Song", &["Artist"], 120_001),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 100_000)
+                .unwrap()
+                .id,
+            1
+        );
+        // A closer duration can beat the base-title penalty.
+        let songs = vec![
+            song(1, "Song (Live)", &["Artist"], 110_000),
+            song(2, "Song", &["Artist"], 100_000),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 100_000)
+                .unwrap()
+                .id,
+            2
+        );
+        // Zero durations bypass the duration filter/penalty.
+        let songs = vec![song(1, "Song", &["Artist"], 0)];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 999_000)
+                .unwrap()
+                .id,
+            1
+        );
+        let songs = vec![song(1, "Song", &["Artist"], 999_000)];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 0).unwrap().id,
+            1
+        );
+
+        // Artist matching accepts joined lists, contains, and per-artist hits.
+        let songs = vec![
+            song(1, "Song", &["Other"], 100_000),
+            song(2, "Song", &["Taylor Swift Tribute"], 100_000),
+            song(3, "Song", &["Taylor Swift", "Ed Sheeran"], 100_000),
+            song(4, "Song", &["  ", ""], 100_000),
+            song(5, "Song", &["Taylor Swift"], 100_000),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Taylor Swift", 100_000)
+                .unwrap()
+                .id,
+            5
+        );
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Taylor Swift Ed Sheeran", 100_000)
+                .unwrap()
+                .id,
+            3
+        );
+        let songs = vec![
+            song(1, "Song", &["Taylor Swift Tribute"], 100_000),
+            song(2, "Song", &["Taylor"], 100_000),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Taylor Swift", 100_000)
+                .unwrap()
+                .id,
+            1
+        );
+        let songs = vec![song(1, "Song", &["Taylor Swift"], 100_000)];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Taylor", 100_000)
+                .unwrap()
+                .id,
+            1
+        );
+        let songs = vec![song(1, "Song", &["Someone Else"], 100_000)];
+        assert!(best_netease_song(&songs, "Song", "Taylor", 100_000).is_none());
+
+        // Base title matching tolerates version markers; typos do not match.
+        let songs = vec![
+            song(1, "Song (Live)", &["Artist"], 100_000),
+            song(2, "Song Remix", &["Artist"], 100_000),
+        ];
+        assert_eq!(
+            best_netease_song(&songs, "Song", "Artist", 100_000)
+                .unwrap()
+                .id,
+            1
+        );
+        let songs = vec![song(1, "Completely Different", &["Artist"], 100_000)];
+        assert!(best_netease_song(&songs, "Song", "Artist", 100_000).is_none());
+    }
+
+    #[test]
+    fn primary_artist_splits_common_collaboration_forms() {
+        assert_eq!(primary_artist("A, B & C"), Some("A"));
+        assert_eq!(primary_artist("A & B"), Some("A"));
+        assert_eq!(primary_artist("A feat. B"), Some("A"));
+        assert_eq!(primary_artist("A FEAT. B"), Some("A"));
+        assert_eq!(primary_artist("A ft. B"), Some("A"));
+        assert_eq!(primary_artist("A FT. B"), Some("A"));
+        assert_eq!(primary_artist("A with B"), Some("A"));
+        assert_eq!(primary_artist("A WITH B"), Some("A"));
+        assert_eq!(primary_artist("  Björk feat. Guest  "), Some("Björk"));
+        assert_eq!(primary_artist("Solo Artist"), None);
+        assert_eq!(primary_artist("   "), None);
+        assert_eq!(primary_artist("feat. Guest"), None);
+        assert_eq!(primary_artist(", B"), None);
+        assert_eq!(primary_artist("A, B feat. C"), Some("A"));
+    }
+
+    /// Deterministic pseudo-fuzz: arbitrary bracket/timestamp soup must never
+    /// panic, must stay sorted, and CRLF input must match LF input.
+    #[test]
+    fn lrc_parser_invariants_on_deterministic_generated_input() {
+        let tokens = [
+            "[",
+            "]",
+            ":",
+            ".",
+            "-",
+            "+",
+            " ",
+            "\t",
+            "offset:",
+            "offset:+100",
+            "offset:-250",
+            "offset:abc",
+            "00:01",
+            "00:01.5",
+            "12:34.567",
+            "99:99.999",
+            "18446744073709551615:59.999",
+            "ar:x",
+            "ti:y",
+            "00:00.00",
+            "abc",
+            "lyric",
+            "曲",
+            "\u{feff}",
+        ];
+        let mut seed: u32 = 0x9e37_79b9;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..300 {
+            let line_count = (next() % 7) as usize;
+            let mut raw = String::new();
+            for li in 0..line_count {
+                if li > 0 {
+                    raw.push('\n');
+                }
+                let token_count = (next() % 6) as usize;
+                for _ in 0..token_count {
+                    raw.push_str(tokens[(next() as usize) % tokens.len()]);
+                }
+            }
+            let parsed = parse_lrc(&raw);
+            for pair in parsed.windows(2) {
+                assert!(
+                    pair[0].t_ms <= pair[1].t_ms,
+                    "unsorted output for {raw:?}: {:?}",
+                    parsed.iter().map(|l| l.t_ms).collect::<Vec<_>>()
+                );
+            }
+            for line in &parsed {
+                assert!(!line.text.contains('\n'));
+                assert!(!line.text.contains('\r'));
+            }
+            let crlf = raw.replace('\n', "\r\n");
+            let parsed_crlf = parse_lrc(&crlf);
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|l| (l.t_ms, l.text.as_str()))
+                    .collect::<Vec<_>>(),
+                parsed_crlf
+                    .iter()
+                    .map(|l| (l.t_ms, l.text.as_str()))
+                    .collect::<Vec<_>>(),
+                "CRLF mismatch for {raw:?}"
+            );
+            let with_meta = format!("[ti:M]\n[ar:A]\n{raw}");
+            assert_eq!(
+                parsed
+                    .iter()
+                    .map(|l| (l.t_ms, l.text.as_str()))
+                    .collect::<Vec<_>>(),
+                parse_lrc(&with_meta)
+                    .iter()
+                    .map(|l| (l.t_ms, l.text.as_str()))
+                    .collect::<Vec<_>>(),
+                "metadata changed parse for {raw:?}"
+            );
+        }
     }
 }
