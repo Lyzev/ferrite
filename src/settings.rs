@@ -124,12 +124,14 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(text("Launch at login").font(ty::BODY).color(t.text))
                         .child(
                             text("Start Ferrite automatically when you sign in")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -150,6 +152,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text("Run in background when closed")
@@ -159,7 +162,8 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .child(
                             text("Keep playing and hide to the system tray when the window is closed")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -180,12 +184,14 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(text("Fullscreen").font(ty::BODY).color(t.text))
                         .child(
                             text("Borderless full-screen window (F11 toggles anytime)")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -206,12 +212,14 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(text("Borderless window").font(ty::BODY).color(t.text))
                         .child(
                             text("Frameless screen-sized window you can still drag and resize (restarts Ferrite)")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .wrap(),
                         ),
                 )
                 .child(
@@ -296,12 +304,21 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
     let type_row = row()
         .w_full()
         .center_y()
-        .child(text("Normalize by").font(ty::BODY).color(t.text).grow(1.0))
+        .flex_wrap()
+        .gap(8.0)
+        .child(
+            text("Normalize by")
+                .font(ty::BODY)
+                .color(t.text)
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(
             row()
                 .role("radiogroup")
                 .focus_group()
                 .gap(8.0)
+                .flex_wrap()
                 .child(norm_btn("auto", "Auto"))
                 .child(norm_btn("track", "Per track"))
                 .child(norm_btn("album", "Per album")),
@@ -309,42 +326,50 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
     let slider_row = row()
         .w_full()
         .center_y()
+        .flex_wrap()
         .gap(12.0)
         .child(
             col()
                 .grow(1.0)
+                .min_w(200.0)
                 .gap(2.0)
                 .child(text("Loudness offset").font(ty::BODY).color(t.text))
                 .child(
                     text("Shifts the normalized level up or down")
                         .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .wrap(),
                 ),
         )
         .child(
-            rune_kit::Slider::new("norm-pregain", pregain_db as f32)
-                .range(-12.0..=12.0)
-                .step(0.5)
-                .control_size(rune_kit::ControlSize::Small)
-                .label("Loudness offset")
-                .hide_label()
-                .value_text(format!("{pregain_db:+.1} dB"))
-                .width(180.0)
-                .disabled(!s.settings.normalisation)
-                .on_change(|s: &mut State, v, done| {
-                    s.settings.normalisation_pregain_db = v.clamp(-12.0, 12.0) as f64;
-                    if done {
-                        crate::store::save_settings(&s.settings.clone());
-                        s.apply_normalisation();
-                    }
-                })
-                .build(&k),
-        )
-        .child(
-            text(format!("{pregain_db:+.1} dB"))
-                .font(ty::ROW_TITLE)
-                .color(t.text_secondary)
-                .w(56.0),
+            row()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    rune_kit::Slider::new("norm-pregain", pregain_db as f32)
+                        .range(-12.0..=12.0)
+                        .step(0.5)
+                        .control_size(rune_kit::ControlSize::Small)
+                        .label("Loudness offset")
+                        .hide_label()
+                        .value_text(format!("{pregain_db:+.1} dB"))
+                        .width(180.0)
+                        .disabled(!s.settings.normalisation)
+                        .on_change(|s: &mut State, v, done| {
+                            s.settings.normalisation_pregain_db = v.clamp(-12.0, 12.0) as f64;
+                            if done {
+                                crate::store::save_settings(&s.settings.clone());
+                                s.apply_normalisation();
+                            }
+                        })
+                        .build(&k),
+                )
+                .child(
+                    text(format!("{pregain_db:+.1} dB"))
+                        .font(ty::ROW_TITLE)
+                        .color(t.text_secondary)
+                        .w(56.0),
+                ),
         );
     let audio = col()
         .gap(12.0)
@@ -380,7 +405,9 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .child(
                             text("Tone controls for playback on this computer")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .single_line()
+                                .truncate(),
                         ),
                 )
                 .child(icon(&crate::icons::CHEVRON_RIGHT, 16.0).color(t.text_faint))
@@ -397,9 +424,11 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         .child(text("Streaming quality").font(ty::ROW_TITLE).color(t.text))
         .child(
             row()
+                .w_full()
                 .role("radiogroup")
                 .focus_group()
                 .gap(8.0)
+                .flex_wrap()
                 .child(bitrate_btn(96, "96 kbps \u{00b7} Data saver"))
                 .child(bitrate_btn(160, "160 kbps \u{00b7} Balanced"))
                 .child(bitrate_btn(320, "320 kbps \u{00b7} Highest")),
@@ -529,17 +558,21 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             row()
                 .w_full()
                 .center_y()
+                .flex_wrap()
+                .gap(8.0)
                 .child(
                     text("Full-window transition style")
                         .font(ty::BODY)
                         .color(t.text)
-                        .grow(1.0),
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
                     row()
                         .role("radiogroup")
                         .focus_group()
                         .gap(8.0)
+                        .flex_wrap()
                         .child(style_btn("fade", "Fade"))
                         .child(style_btn("slide", "Slide"))
                         .child(style_btn("blur", "Blur")),
@@ -553,43 +586,51 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             row()
                 .w_full()
                 .center_y()
+                .flex_wrap()
                 .gap(12.0)
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(200.0)
                         .gap(2.0)
                         .child(text("Transition speed").font(ty::BODY).color(t.text))
                         .child(
                             text("Duration of full-window song changes")
                                 .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary),
+                                .color(t.text_secondary)
+                                .wrap(),
                         ),
                 )
                 .child(
-                    rune_kit::Slider::new("lyrics-transition-speed", ms as f32)
-                        .range(150.0..=1500.0)
-                        .step(50.0)
-                        .control_size(rune_kit::ControlSize::Small)
-                        .label("Transition speed")
-                        .hide_label()
-                        .value_text(format!("{:.2}s", ms as f32 / 1000.0))
-                        .width(160.0)
-                        .disabled(!s.settings.lyrics_track_transition)
-                        .on_change(|s: &mut State, v, done| {
-                            s.settings.lyrics_track_transition_ms =
-                                v.round().clamp(150.0, 1500.0) as u32;
-                            if done {
-                                crate::store::save_settings(&s.settings.clone());
-                                s.version += 1;
-                            }
-                        })
-                        .build(&k),
-                )
-                .child(
-                    text(format!("{:.2}s", ms as f32 / 1000.0))
-                        .font(ty::ROW_TITLE)
-                        .color(t.text_secondary)
-                        .w(48.0),
+                    row()
+                        .gap(12.0)
+                        .center_y()
+                        .child(
+                            rune_kit::Slider::new("lyrics-transition-speed", ms as f32)
+                                .range(150.0..=1500.0)
+                                .step(50.0)
+                                .control_size(rune_kit::ControlSize::Small)
+                                .label("Transition speed")
+                                .hide_label()
+                                .value_text(format!("{:.2}s", ms as f32 / 1000.0))
+                                .width(160.0)
+                                .disabled(!s.settings.lyrics_track_transition)
+                                .on_change(|s: &mut State, v, done| {
+                                    s.settings.lyrics_track_transition_ms =
+                                        v.round().clamp(150.0, 1500.0) as u32;
+                                    if done {
+                                        crate::store::save_settings(&s.settings.clone());
+                                        s.version += 1;
+                                    }
+                                })
+                                .build(&k),
+                        )
+                        .child(
+                            text(format!("{:.2}s", ms as f32 / 1000.0))
+                                .font(ty::ROW_TITLE)
+                                .color(t.text_secondary)
+                                .w(48.0),
+                        ),
                 )
         })
         .child(
@@ -688,12 +729,16 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         name.clone()
                     })
                     .font(ty::SECTION)
-                    .color(t.text),
+                    .color(t.text)
+                    .single_line()
+                    .truncate(),
                 )
                 .child(
                     text(product_label(&s.product))
                         .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary),
+                        .color(t.text_secondary)
+                        .single_line()
+                        .truncate(),
                 ),
         )
         .child(sign_out_btn);
@@ -746,6 +791,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .font(ty::BODY)
                         .color(t.text_secondary)
                         .grow(1.0)
+                        .min_w(0.0)
                         .wrap(),
                 ),
         );
@@ -808,6 +854,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             col()
                 .w_full()
                 .max_w(680.0)
+                .min_w(0.0)
                 .padding(24.0)
                 .gap(16.0)
                 .child(text("Settings").font(ty::PAGE_TITLE).color(t.text))
