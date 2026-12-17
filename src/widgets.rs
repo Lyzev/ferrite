@@ -176,57 +176,6 @@ pub fn toggle_btn(
     b
 }
 
-/// Settings-style row OUTSIDE the tablist: a plain button (Enter/Space both
-/// activate via press_on_return + button semantics), not a tab.
-pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &Theme) -> El {
-    let rail = el().w(3.0).h(16.0).radius(1.5).fill(if active {
-        t.accent
-    } else {
-        rune::Color::TRANSPARENT
-    });
-    let icon_slot = el().w(24.0).center().child(icon(ic, 18.0).color(if active {
-        t.accent
-    } else {
-        t.text_secondary
-    }));
-    let mut row = row()
-        .key(label)
-        .role("button")
-        .label(label)
-        .checked(active)
-        .focusable(true)
-        .press_on_return()
-        .cursor(rune::Cursor::Pointer)
-        .w_full()
-        .h(36.0)
-        .px(8.0)
-        .gap(8.0)
-        .center_y()
-        .radius(8.0)
-        .fill(if active {
-            t.selected
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .focus_ring(2.0, 2.0, t.accent)
-        .child(row().gap(5.0).center_y().child(rail).child(icon_slot))
-        .child(
-            text(label)
-                .font(if active {
-                    ty::SIDEBAR_ACTIVE
-                } else {
-                    ty::SIDEBAR
-                })
-                .color(if active { t.text } else { t.text_secondary }),
-        );
-    if active {
-        row = row.hover(t.selected_hover);
-    } else {
-        row = row.hover(t.hover);
-    }
-    row
-}
-
 /// Album art at display size: finished image if decoded, otherwise the placeholder block.
 pub fn art_el(s: &State, url: Option<&str>, size: f32, radius: f32, t: &Theme) -> El {
     let mut e = el()

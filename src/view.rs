@@ -384,8 +384,7 @@ fn shell(
         .unwrap_or_else(|| "?".to_string());
     // Manual-activation tablist: arrows move focus only (no_focus_follows --
     // Rune would otherwise auto-press tabs), Enter/Space activate, and
-    // focus_selected lands Tab-entry on the active tab. Settings lives BELOW
-    // the separator as its own stop, not inside this roving group.
+    // focus_selected lands Tab-entry on the active tab.
     let nav_list = col()
         .key("nav-list")
         .role("tablist")
@@ -398,8 +397,7 @@ fn shell(
         .child(nav(Page::Albums, &icons::DISC, "Albums", None))
         .child(nav(Page::Artists, &icons::MIC, "Artists", None))
         .child(nav(Page::Search, &icons::SEARCH, "Search", Some("/")));
-    // Account row opens an account menu (Settings / Sign out) -- it does not
-    // duplicate the gear row's direct jump to the Settings page.
+    // Account row opens an account menu (Settings / Sign out).
     let account_open = s.popover == Some(crate::state::Pop::Account);
     let account_row = row()
         .key("user-row")
@@ -498,21 +496,12 @@ fn shell(
             row()
                 .key("logo")
                 .w_full()
-                .role("button")
-                .label("Ferrite — Home")
-                .focusable(true)
-                .press_on_return()
-                .focus_ring(2.0, 2.0, t.accent)
                 .h(36.0)
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
-                .radius(8.0)
-                .cursor(rune::Cursor::Pointer)
-                .hover(t.hover)
                 .child(app_icon_el(s, 28.0, t))
-                .child(text("Ferrite").font(ty::WORDMARK).color(t.text))
-                .on_press(|s: &mut State| s.open_page(Page::Home)),
+                .child(text("Ferrite").font(ty::WORDMARK).color(t.text)),
         )
         .child(el().h(14.0))
         .child(nav_list);
@@ -615,10 +604,6 @@ fn shell(
     }
     let sidebar = sidebar
         .child(el().h(1.0).fill(t.border).mx(8.0).my(4.0))
-        .child(
-            widgets::nav_button_row(&icons::GEAR, "Settings", active == Page::Settings, t)
-                .on_press(|s: &mut State| s.open_page(Page::Settings)),
-        )
         .child(account_pop);
     let mut main = col().key("main").grow(1.0).min_w(0.0).h_full().fill(t.bg);
     if let Some(status) = &s.status {
