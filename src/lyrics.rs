@@ -1349,7 +1349,11 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                         }
                     })
                     .child(content)
-                    .scroll_bar_styled(crate::theme::scroll_style(t)),
+                    .scroll_bar_styled(if full {
+                        crate::theme::scroll_style_overlay(t)
+                    } else {
+                        crate::theme::scroll_style(t)
+                    }),
             );
             if !full {
                 let mut source_row = row().w_full().justify_center().center_y().gap(2.0).child(

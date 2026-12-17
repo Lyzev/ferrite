@@ -99,6 +99,16 @@ pub fn scroll_style(t: &Theme) -> rune_kit::ScrollBarStyle {
         .always_visible()
 }
 
+/// Overlay scroll bar that only reveals while scrolling (or over its thumb) and
+/// fades out shortly afterwards; used in full-window lyrics where chrome auto-hides.
+pub fn scroll_style_overlay(t: &Theme) -> rune_kit::ScrollBarStyle {
+    rune_kit::ScrollBarStyle::scroll_view(&kit(t))
+        .thumb(t.text_faint)
+        .thumb_hover(t.text_secondary)
+        .thumb_press(t.accent)
+        .scroll_only()
+}
+
 pub mod ty {
     use super::TextStyle;
     pub const PAGE_TITLE: TextStyle = TextStyle::new(32.0, 650.0).lh(36.0);
