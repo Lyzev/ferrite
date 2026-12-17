@@ -58,6 +58,16 @@ pub fn handle_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("liked-filter", true);
         return true;
     }
+    if ev.key == Key::Escape
+        && s.page == Page::Detail
+        && !s.detail_filter_input.text.is_empty()
+        && s.popover.is_none()
+        && s.context_menu.is_none()
+    {
+        s.detail_filter_input = TextEdit::new("");
+        s.version += 1;
+        return true;
+    }
     if tx.text_focused() {
         return false;
     }
