@@ -70,15 +70,40 @@ fn main() {
         spec.scenes = fixtures::scenes();
     }
     let startup = store::load_settings();
-    let app = App::new(spec)
-        .full_screen(startup.fullscreen)
+    let startup_borderless = startup.borderless;
+    let startup_fullscreen = startup.fullscreen;
+    let mut app = App::new(spec);
+    if startup_borderless {
+        app = app.window_options(rune::WindowOptions::default().borderless(true));
+    }
+    let app = app
+        .full_screen(startup_fullscreen)
         .color_scheme(rune::ColorScheme::System)
         .media_keys()
         .on_key_capture(keys::handle_key_capture);
     let handle = app.handle();
     let init_handle = handle.clone();
     app.init(move || State::new(init_handle))
-        .on_ready(move |_| {
+        .on_ready(move |window| {
+            if startup_borderless && !startup_fullscreen {
+                // Borderless windowed-fullscreen: fill the current display like a
+                // fullscreen window, but stay a normal window so drag/resize work.
+                if let Some(d) = window.display() {
+                    let [x, y, w, h] = d.native_bounds();
+                    let wayland = matches!(d.native_id(), Some(rune::NativeDisplayId::Wayland(_)));
+                    let scale = if wayland {
+                        1.0
+                    } else if d.scale.is_finite() && d.scale > 0.0 {
+                        d.scale
+                    } else {
+                        1.0
+                    };
+                    window.set_outer_frame(
+                        (x / scale, y / scale),
+                        ((w / scale) as f32, (h / scale) as f32),
+                    );
+                }
+            }
             handle.update(|s, tx| {
                 tx.instant();
                 s.kick_saved_login();

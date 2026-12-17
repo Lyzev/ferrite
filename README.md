@@ -38,8 +38,10 @@ art are cached on disk and prefetched so browsing stays immediate.
   Settings → Lyrics. Timed interlude gaps render as markers. Lyrics come from LRCLIB, with
   NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux. F11 (or Settings → General)
-  toggles a borderless fullscreen window and remembers the choice. Mouse-wheel/trackpad
-  scrolling over the volume controls adjusts the volume.
+  toggles normal fullscreen and remembers the choice. Settings also offers a borderless
+  window mode that fills the display while remaining draggable and resizable from its
+  top handle and edges. Mouse-wheel/trackpad scrolling over the volume controls adjusts
+  the volume.
 - Remembers the last browsing page and restores the previous local queue/track, shuffle and
   repeat state paused on launch when no other device is actively playing.
 - A private local cache of library data, details, art, and lyrics to stay within Spotify's

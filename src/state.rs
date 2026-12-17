@@ -514,6 +514,19 @@ impl State {
         }
     }
 
+    /// Switch between a framed window and a frameless window that can still be
+    /// dragged and resized. Window decorations are chosen at creation, so this
+    /// persists the choice and relaunches Ferrite.
+    pub fn set_borderless_window(&mut self, borderless: bool, tx: &mut Tx) {
+        if self.settings.borderless == borderless {
+            return;
+        }
+        self.settings.borderless = borderless;
+        self.settings.fullscreen = false;
+        store::save_settings(&self.settings.clone());
+        tx.relaunch();
+    }
+
     pub fn api(&self) -> Option<Arc<Client>> {
         self.api.clone()
     }

@@ -7,7 +7,7 @@ use crate::player_bar;
 use crate::state::{Detail, Page, State};
 use crate::theme::{self, Theme, ty};
 use crate::widgets;
-use rune::{Cx, El, Tx, col, el, icon, row, text, text_input};
+use rune::{Cx, El, ResizeEdge, Tx, col, el, icon, row, text, text_input};
 use rune_kit::ScrollBar as _;
 
 pub fn root(s: &State, cx: &mut Cx<State>) -> El {
@@ -781,13 +781,77 @@ fn shell(s: &State, t: &Theme, layer: &mut Vec<El>, fullscreen: bool) -> El {
         }
         body
     };
-    col()
+    let mut shell_el = col()
         .key("shell")
         .w_full()
         .h_full()
         .fill(t.bg)
         .child(body)
-        .child(player_bar::bar(s, t, layer))
+        .child(player_bar::bar(s, t, layer));
+    if s.settings.borderless && !fullscreen {
+        // Frameless window: supply our own top drag strip and 8-way edge resize
+        // grips since there is no native title bar or resize border.
+        const EDGE: f32 = 6.0;
+        const CORNER: f32 = 12.0;
+        shell_el = shell_el
+            .child(
+                el().key("window-drag")
+                    .pin(Some(CORNER), Some(EDGE), Some(CORNER), None)
+                    .h(10.0)
+                    .window_drag()
+                    .center()
+                    .child(el().w(40.0).h(3.0).radius(1.5).fill(t.text_secondary)),
+            )
+            .child(
+                el().key("resize-n")
+                    .pin(Some(CORNER), Some(0.0), Some(CORNER), None)
+                    .h(EDGE)
+                    .window_resize(ResizeEdge::North),
+            )
+            .child(
+                el().key("resize-s")
+                    .pin(Some(CORNER), None, Some(CORNER), Some(0.0))
+                    .h(EDGE)
+                    .window_resize(ResizeEdge::South),
+            )
+            .child(
+                el().key("resize-w")
+                    .pin(Some(0.0), Some(CORNER), None, Some(CORNER))
+                    .w(EDGE)
+                    .window_resize(ResizeEdge::West),
+            )
+            .child(
+                el().key("resize-e")
+                    .pin(None, Some(CORNER), Some(0.0), Some(CORNER))
+                    .w(EDGE)
+                    .window_resize(ResizeEdge::East),
+            )
+            .child(
+                el().key("resize-nw")
+                    .pin(Some(0.0), Some(0.0), None, None)
+                    .size(CORNER, CORNER)
+                    .window_resize(ResizeEdge::NorthWest),
+            )
+            .child(
+                el().key("resize-ne")
+                    .pin(None, Some(0.0), Some(0.0), None)
+                    .size(CORNER, CORNER)
+                    .window_resize(ResizeEdge::NorthEast),
+            )
+            .child(
+                el().key("resize-sw")
+                    .pin(Some(0.0), None, None, Some(0.0))
+                    .size(CORNER, CORNER)
+                    .window_resize(ResizeEdge::SouthWest),
+            )
+            .child(
+                el().key("resize-se")
+                    .pin(None, None, Some(0.0), Some(0.0))
+                    .size(CORNER, CORNER)
+                    .window_resize(ResizeEdge::SouthEast),
+            );
+    }
+    shell_el
 }
 
 fn page_content(s: &State, t: &Theme, fullscreen: bool) -> El {
