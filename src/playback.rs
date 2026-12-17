@@ -877,11 +877,16 @@ impl State {
         }
         self.mark_pending(true);
         if self.is_local_target() {
+            let fresh_player = self.player_tx.is_none();
             self.start_local_player();
             if !self.local_ready() {
                 return;
             }
-            self.local_cmd(PlayerCmd::Play);
+            if fresh_player {
+                self.reload_snapshot_on_fresh_player();
+            } else {
+                self.local_cmd(PlayerCmd::Play);
+            }
             return;
         }
         let device = self.remote_device().map(str::to_string);
@@ -903,6 +908,44 @@ impl State {
             self.play_context(ctx, uri);
         } else if let Some(uri) = uri {
             self.play_uris(vec![uri]);
+        }
+    }
+
+    /// A freshly built local Spirc starts without a loaded track. If the UI
+    /// already has a snapshot (for example our Connect device was still shown
+    /// by the Web API), a bare Play would be ignored; load that snapshot
+    /// instead so Play starts this computer's player.
+    fn reload_snapshot_on_fresh_player(&mut self) {
+        let Some(track_uri) = self.playback.track().map(|t| t.uri.clone()) else {
+            return;
+        };
+        let ctx = self
+            .playback
+            .context_uri
+            .clone()
+            .filter(|c| c.starts_with("spotify:"));
+        let origin = self.origin_from_current_snapshot();
+        self.playback.load_seq += 1;
+        let seq = self.playback.load_seq;
+        self.playback.pending_wanted_context =
+            Some(ctx.clone().or_else(|| self.playback.context_uri.clone()));
+        self.playback.load_in_flight = true;
+        self.playback.session_origin = origin;
+        self.playback.restore_controls = None;
+        if let Some(context) = ctx {
+            self.local_cmd(PlayerCmd::Load {
+                context: Some(context),
+                tracks: None,
+                offset_uri: Some(track_uri),
+                seq,
+            });
+        } else {
+            self.local_cmd(PlayerCmd::Load {
+                context: None,
+                tracks: Some(vec![track_uri.clone()]),
+                offset_uri: Some(track_uri),
+                seq,
+            });
         }
     }
 
