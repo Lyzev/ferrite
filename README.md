@@ -40,8 +40,10 @@ art are cached on disk and prefetched so browsing stays immediate.
 - Keyboard shortcuts and media keys; MPRIS player on Linux. F11 (or Settings → General)
   toggles normal fullscreen and remembers the choice. Settings also offers a borderless
   window mode that fills the display while remaining draggable and resizable from its
-  top handle and edges. Mouse-wheel/trackpad scrolling over the volume controls adjusts
-  the volume.
+  top handle and edges, launch at login, and run in background when the window is closed
+  (reopen Ferrite to show the hidden window again; on GNOME, the Quick Settings Background
+  Apps list only includes Flatpak apps, so local-binary builds do not appear there).
+  Mouse-wheel/trackpad scrolling over the volume controls adjusts the volume.
 - Remembers the last browsing page and restores the previous local queue/track, shuffle and
   repeat state paused on launch when no other device is actively playing.
 - A private local cache of library data, details, art, and lyrics to stay within Spotify's

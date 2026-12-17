@@ -160,7 +160,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                                 .color(t.text),
                         )
                         .child(
-                            text("Keep playing and hide to the system tray when the window is closed")
+                            text("Keep playing when the window is closed; use the tray icon or reopen Ferrite to show it again")
                                 .font(ty::ROW_SECONDARY)
                                 .color(t.text_secondary)
                                 .wrap(),

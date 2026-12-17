@@ -334,6 +334,7 @@ async fn run(
         emit(&handle, session, PlayerEvt::Ready);
 
         let mut activated = false;
+        let mut stopped = true;
         let mut local_inactive = false;
         let mut pending_takeover: Vec<PlayerCmd> = Vec::new();
         let mut takeover_deadline: Option<tokio::time::Instant> = None;
@@ -395,6 +396,47 @@ async fn run(
         let mut retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let mut prev_awaiting = false;
         loop {
+            if !local_inactive && !pending_takeover.is_empty() {
+                let pending = std::mem::take(&mut pending_takeover);
+                takeover_deadline = None;
+                for pending_cmd in pending {
+                    match handle_cmd(
+                        &built.spirc,
+                        &handle,
+                        session,
+                        pending_cmd,
+                        &mut activated,
+                        &mut last_load,
+                        &mut awaiting_playing,
+                        &mut load_retries,
+                        &mut last_track_uri,
+                        &mut last_position_ms,
+                        &mut was_playing,
+                        &mut last_shuffle,
+                        &mut last_repeat_ctx,
+                        &mut last_repeat_track,
+                        &mut last_queue_adds,
+                        &mut pending_queue_adds,
+                        &mut thread_load_seq,
+                        &mut thread_load_in_flight,
+                        &mut retry_deadline,
+                    )
+                    .await
+                    {
+                        Flow::Continue => {}
+                        Flow::Restart => {
+                            built.task.abort();
+                            let _ = built.spirc.shutdown();
+                            continue 'outer;
+                        }
+                        Flow::Shutdown => {
+                            built.task.abort();
+                            let _ = built.spirc.shutdown();
+                            return;
+                        }
+                    }
+                }
+            }
             if awaiting_playing && !prev_awaiting {
                 retry_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
             }
@@ -427,10 +469,23 @@ async fn run(
                         }
                         cmd => cmd,
                     };
+                    let cmd = if stopped
+                        && !local_inactive
+                        && matches!(&cmd, PlayerCmd::Play)
+                        && let Some(orig) = last_load.clone()
+                    {
+                        let (load, _) = build_replay_load(&orig, &last_track_uri, &[]);
+                        load
+                    } else {
+                        cmd
+                    };
                     let takes_over = local_inactive
                         && matches!(
                             &cmd,
-                            PlayerCmd::Next | PlayerCmd::Prev | PlayerCmd::Play
+                            PlayerCmd::Next
+                                | PlayerCmd::Prev
+                                | PlayerCmd::Play
+                                | PlayerCmd::Load { .. }
                         );
                     let flow = if takes_over {
                         let initiate = pending_takeover.is_empty();
@@ -500,6 +555,7 @@ async fn run(
                             match &event {
                                 PlayerEvent::Playing { track_id, position_ms, .. }
                                 | PlayerEvent::Paused { track_id, position_ms, .. } => {
+                                    stopped = false;
                                     last_track_uri = Some(track_id.to_string());
                                     last_position_ms = *position_ms;
                                     thread_load_in_flight = false;
@@ -532,6 +588,7 @@ async fn run(
                                     }
                                 }
                                 PlayerEvent::Stopped { track_id, .. } => {
+                                    stopped = true;
                                     if last_track_uri.as_deref() == Some(track_id.to_string().as_str()) {
                                         last_track_uri = None;
                                         last_position_ms = 0;
@@ -572,29 +629,13 @@ async fn run(
                                 }
                                 PlayerEvent::SessionDisconnected { .. } => {
                                     local_inactive = true;
+                                    stopped = true;
                                     pending_takeover.clear();
                                     takeover_deadline = None;
                                 }
                                 PlayerEvent::SessionConnected { .. } => {
                                     local_inactive = false;
                                     takeover_deadline = None;
-                                    for pending in pending_takeover.drain(..) {
-                                        match pending {
-                                            PlayerCmd::Next => {
-                                                awaiting_playing = false;
-                                                let _ = built.spirc.next();
-                                            }
-                                            PlayerCmd::Prev => {
-                                                awaiting_playing = false;
-                                                let _ = built.spirc.prev();
-                                            }
-                                            PlayerCmd::Play => {
-                                                was_playing = true;
-                                                let _ = built.spirc.play();
-                                            }
-                                            _ => {}
-                                        }
-                                    }
                                 }
                                 _ => {}
                             }
