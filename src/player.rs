@@ -67,6 +67,13 @@ pub enum PlayerCmd {
     Repeat(RepeatMode),
     TransferHere(u64),
     Restart(PlayerCfg),
+    /// Apply loudness-normalisation changes to the running player in place
+    /// (no Spirc teardown, no gap in audio).
+    SetNormalisation {
+        normalisation: bool,
+        normalisation_type: String,
+        normalisation_pregain_db: f64,
+    },
     Shutdown,
 }
 
@@ -110,6 +117,7 @@ struct Built {
     spirc: Spirc,
     task: tokio::task::JoinHandle<()>,
     events: PlayerEventChannel,
+    player: std::sync::Arc<Player>,
 }
 
 pub fn spawn(
@@ -144,6 +152,14 @@ fn bitrate_cfg(kbps: u32) -> Bitrate {
         96 => Bitrate::Bitrate96,
         160 => Bitrate::Bitrate160,
         _ => Bitrate::Bitrate320,
+    }
+}
+
+fn parse_normalisation_type(kind: &str) -> NormalisationType {
+    match kind {
+        "track" => NormalisationType::Track,
+        "album" => NormalisationType::Album,
+        _ => NormalisationType::Auto,
     }
 }
 
@@ -239,11 +255,7 @@ async fn build(
         bitrate: bitrate_cfg(cfg.bitrate),
         gapless: cfg.gapless,
         normalisation: cfg.normalisation,
-        normalisation_type: match cfg.normalisation_type.as_str() {
-            "track" => NormalisationType::Track,
-            "album" => NormalisationType::Album,
-            _ => NormalisationType::Auto,
-        },
+        normalisation_type: parse_normalisation_type(&cfg.normalisation_type),
         normalisation_pregain_db: cfg.normalisation_pregain_db.clamp(-12.0, 12.0),
         position_update_interval: Some(Duration::from_millis(250)),
         ..Default::default()
@@ -276,6 +288,7 @@ async fn build(
         spirc,
         task: tokio::spawn(spirc_task),
         events,
+        player,
     })
 }
 
@@ -385,12 +398,30 @@ async fn run(
                 biased;
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { return };
-                    if let PlayerCmd::Restart(new_cfg) = cmd {
-                        cfg = new_cfg;
-                        built.task.abort();
-                        let _ = built.spirc.shutdown();
-                        continue 'outer;
-                    }
+                    let cmd = match cmd {
+                        PlayerCmd::Restart(new_cfg) => {
+                            cfg = new_cfg;
+                            built.task.abort();
+                            let _ = built.spirc.shutdown();
+                            continue 'outer;
+                        }
+                        PlayerCmd::SetNormalisation {
+                            normalisation,
+                            normalisation_type,
+                            normalisation_pregain_db,
+                        } => {
+                            cfg.normalisation = normalisation;
+                            cfg.normalisation_type = normalisation_type;
+                            cfg.normalisation_pregain_db = normalisation_pregain_db;
+                            built.player.set_normalisation(
+                                cfg.normalisation,
+                                parse_normalisation_type(&cfg.normalisation_type),
+                                cfg.normalisation_pregain_db.clamp(-12.0, 12.0),
+                            );
+                            continue;
+                        }
+                        cmd => cmd,
+                    };
                     match handle_cmd(
                         &built.spirc,
                         &handle,
@@ -709,6 +740,7 @@ async fn handle_cmd(
 ) -> Flow {
     match cmd {
         PlayerCmd::Restart(_) => Flow::Restart,
+        PlayerCmd::SetNormalisation { .. } => Flow::Continue,
         PlayerCmd::Shutdown => Flow::Shutdown,
         PlayerCmd::Restore {
             context,
