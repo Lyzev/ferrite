@@ -33,7 +33,7 @@ pub const DISC: Icon = line(
 );
 pub const GEAR: Icon = line(
     "gear",
-    r#"<path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 1.5l2.2 3.1 3.6-1 1 3.6 3.1 2.2-1.6 3.1 1.6 3.1-3.1 2.2-1 3.6-3.6-1L12 22.5l-2.2-3.1-3.6 1-1-3.6L2.1 14.6l1.6-3.1L2.1 8.4l3.1-2.2 1-3.6 3.6 1Z M12 8.8a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4Z"/>"#,
+    r#"<path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" stroke="currentColor" stroke-width="1.8"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub const PLAYLIST: Icon = line(
     "playlist",
@@ -50,6 +50,10 @@ pub const CHEVRON_RIGHT: Icon = line(
 pub const CHEVRON_UP: Icon = line(
     "chevron-up",
     r#"<path d="m18 15-6-6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+);
+pub const CHEVRON_DOWN: Icon = line(
+    "chevron-down",
+    r#"<path d="m6 9 6 6 6-6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 );
 pub const MIC: Icon = line(
     "mic",
@@ -150,4 +154,8 @@ pub const PIN_FILLED: Icon = line(
 pub const CLOCK: Icon = line(
     "clock",
     r#"<circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="1.8"/><path d="M12 6v6l4 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
+);
+pub const MORE: Icon = line(
+    "more",
+    r#"<circle cx="5" cy="12" r="1.8" fill="currentColor"/><circle cx="12" cy="12" r="1.8" fill="currentColor"/><circle cx="19" cy="12" r="1.8" fill="currentColor"/>"#,
 );

@@ -16,6 +16,16 @@ pub fn nav_row(
     t: &Theme,
     hint: Option<&'static str>,
 ) -> El {
+    let rail = el().w(3.0).h(16.0).radius(1.5).fill(if active {
+        t.accent
+    } else {
+        rune::Color::TRANSPARENT
+    });
+    let icon_slot = el().w(24.0).center().child(icon(ic, 18.0).color(if active {
+        t.accent
+    } else {
+        t.text_secondary
+    }));
     let mut row = row()
         .key(label)
         .role("tab")
@@ -27,7 +37,7 @@ pub fn nav_row(
         .w_full()
         .h(36.0)
         .px(8.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .radius(8.0)
         .fill(if active {
@@ -36,12 +46,7 @@ pub fn nav_row(
             rune::Color::TRANSPARENT
         })
         .focus_ring(2.0, 2.0, t.accent)
-        .child(el().w(3.0).h(16.0).radius(1.5).fill(if active {
-            t.accent
-        } else {
-            rune::Color::TRANSPARENT
-        }))
-        .child(icon(ic, 18.0).color(if active { t.accent } else { t.text_secondary }))
+        .child(row().gap(5.0).center_y().child(rail).child(icon_slot))
         .child(
             text(label)
                 .font(if active {
@@ -51,7 +56,9 @@ pub fn nav_row(
                 })
                 .color(if active { t.text } else { t.text_secondary }),
         );
-    if !active {
+    if active {
+        row = row.hover(t.selected_hover);
+    } else {
         row = row.hover(t.hover);
     }
     if let Some(hint) = hint {
@@ -83,7 +90,7 @@ pub fn icon_btn_state(
     disabled: bool,
 ) -> El {
     let color = if disabled {
-        t.text_faint
+        t.text_faint.alpha(0.55)
     } else if active {
         t.accent
     } else {
@@ -92,6 +99,7 @@ pub fn icon_btn_state(
     let mut b = el()
         .role("button")
         .label(label)
+        .help(label)
         .checked(active)
         .size(size, size)
         .radius(size / 2.0)
@@ -121,7 +129,7 @@ pub fn toggle_btn(
     disabled: bool,
 ) -> El {
     let color = if disabled {
-        t.text_faint
+        t.text_faint.alpha(0.55)
     } else if active {
         t.accent
     } else {
@@ -132,13 +140,14 @@ pub fn toggle_btn(
     } else if repeat_one {
         text("1").font(ty::LABEL_CAPS).color(t.accent)
     } else if active {
-        el().size(4.0, 4.0).radius(2.0).fill(t.accent)
+        el().w(10.0).h(2.0).radius(1.0).fill(t.accent)
     } else {
         el().size(4.0, 4.0)
     };
     let mut b = el()
         .role("button")
         .label(label)
+        .help(label)
         .checked(active)
         .size(42.0, 42.0)
         .radius(21.0)
@@ -170,6 +179,16 @@ pub fn toggle_btn(
 /// Settings-style row OUTSIDE the tablist: a plain button (Enter/Space both
 /// activate via press_on_return + button semantics), not a tab.
 pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &Theme) -> El {
+    let rail = el().w(3.0).h(16.0).radius(1.5).fill(if active {
+        t.accent
+    } else {
+        rune::Color::TRANSPARENT
+    });
+    let icon_slot = el().w(24.0).center().child(icon(ic, 18.0).color(if active {
+        t.accent
+    } else {
+        t.text_secondary
+    }));
     let mut row = row()
         .key(label)
         .role("button")
@@ -181,7 +200,7 @@ pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &
         .w_full()
         .h(36.0)
         .px(8.0)
-        .gap(10.0)
+        .gap(8.0)
         .center_y()
         .radius(8.0)
         .fill(if active {
@@ -190,12 +209,7 @@ pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &
             rune::Color::TRANSPARENT
         })
         .focus_ring(2.0, 2.0, t.accent)
-        .child(el().w(3.0).h(16.0).radius(1.5).fill(if active {
-            t.accent
-        } else {
-            rune::Color::TRANSPARENT
-        }))
-        .child(icon(ic, 18.0).color(if active { t.accent } else { t.text_secondary }))
+        .child(row().gap(5.0).center_y().child(rail).child(icon_slot))
         .child(
             text(label)
                 .font(if active {
@@ -205,7 +219,9 @@ pub fn nav_button_row(ic: &'static Icon, label: &'static str, active: bool, t: &
                 })
                 .color(if active { t.text } else { t.text_secondary }),
         );
-    if !active {
+    if active {
+        row = row.hover(t.selected_hover);
+    } else {
         row = row.hover(t.hover);
     }
     row
@@ -257,5 +273,5 @@ pub fn empty_block(title: &str, body: &str, t: &Theme) -> El {
 
 /// Plain sidebar-weight label for rows that are buttons themselves (back row).
 pub fn nav_row_text(label: String, t: &Theme) -> El {
-    text(label).font(ty::SIDEBAR_ACTIVE).color(t.text_secondary)
+    text(label).font(ty::SIDEBAR).color(t.text_secondary)
 }
