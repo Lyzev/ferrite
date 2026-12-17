@@ -366,116 +366,9 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(transport)
         .child(seek);
 
-    let local = s.is_local_target();
-    let queue_open = s.popover == Some(Pop::Queue);
-    let queue_btn = widgets::icon_btn_state(&icons::QUEUE, "Queue", 36.0, t, queue_open, false)
-        .key("queue-btn")
-        .fill(if queue_open {
-            t.raised
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        // Toggle lives on the trigger itself (kit-canonical wiring): a press
-        // handler on build()'s result never receives the trigger's presses.
-        // instant(): the panel mounts whole instead of fading in over ~300ms.
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            tx.instant();
-            s.toggle_popover(Pop::Queue);
-        });
-    let queue_pop = Popover::new("queue")
-        .trigger(queue_btn)
-        .title("Queue")
-        .child(crate::popovers::queue_content(s, t))
-        .open(queue_open)
-        .placement(Placement::Top)
-        .arrow(true)
-        .on_close(|s: &mut State| s.popover = None)
-        .build(&k, layer);
-
-    let devices_open = s.popover == Some(Pop::Devices);
-    let devices_btn =
-        widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
-            .key("devices-btn")
-            .fill(if devices_open {
-                t.raised
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            // instant(): panel mounts whole instead of fading in (see Queue).
-            .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                tx.instant();
-                s.toggle_popover(Pop::Devices);
-            });
-    let devices_pop = Popover::new("devices")
-        .trigger(devices_btn)
-        .title("Devices")
-        .child(crate::popovers::devices_content(s, t))
-        .open(devices_open)
-        .placement(Placement::Top)
-        .arrow(true)
-        .on_close(|s: &mut State| s.popover = None)
-        .build(&k, layer);
-
-    let pct = crate::playback::volume_pct(s.playback.volume);
-    let (vol_icon, vol_label) = if pct == 0 {
-        (&icons::VOLUME_OFF, "Unmute")
-    } else if pct <= 50 {
-        (&icons::VOLUME_LOW, "Mute")
-    } else {
-        (&icons::VOLUME, "Mute")
-    };
-    let mut vol_btn =
-        widgets::icon_btn_state(vol_icon, vol_label, 36.0, t, false, false).key("volume-mute");
-    vol_btn = vol_btn.on_press(|s: &mut State| s.toggle_mute());
-
-    let mut eq_btn = widgets::icon_btn_state(
-        &icons::SLIDERS,
-        if local {
-            "Equalizer"
-        } else {
-            "Equalizer (local playback only)"
-        },
-        36.0,
-        t,
-        s.page == Page::Eq,
-        false,
-    )
-    .key("eq-btn");
-    eq_btn = eq_btn
-        .fill(if s.page == Page::Eq {
-            t.raised
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .on_press(|s: &mut State| {
-            if s.page != Page::Eq {
-                // Same bookkeeping as a detail hop so Back from EQ restores
-                // the exact page (incl. the current detail) it was opened from.
-                if s.page == Page::Detail {
-                    // Snapshot loaded OR loading detail: a loading entry
-                    // restores its in-flight fetch on Back (no seq bump).
-                    let cur = s.detail.clone();
-                    let offset = s.detail_next_offset;
-                    let loaded = cur.is_some();
-                    s.nav_history.push((Page::Detail, cur, offset));
-                    // origin_page deliberately preserved: the history entry
-                    // (plus detail-parent derivation) is sufficient, and
-                    // overwriting it would teleport a second Back to Liked.
-                    if loaded {
-                        s.detail_seq += 1;
-                        s.detail_more_loading = false;
-                    }
-                } else {
-                    s.origin_page = Some(s.page);
-                }
-                s.status = None;
-                s.confirm_sign_out = false;
-            }
-            s.popover = None;
-            s.context_menu = None;
-            s.account_confirm_sign_out = false;
-            s.page = Page::Eq;
-        });
+    let queue_pop = queue_popover(s, t, layer);
+    let devices_pop = devices_popover(s, t, layer);
+    let eq_btn = eq_button(s, t);
 
     let lyrics_btn =
         widgets::icon_btn_state(&icons::LYRICS, "Lyrics", 36.0, t, s.lyrics.open, false)
@@ -494,68 +387,14 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(devices_pop)
         .child(eq_btn)
         .child(lyrics_btn)
-        .child(
-            row()
-                .key("volume-controls")
-                .gap(4.0)
-                .center_y()
-                .hit()
-                .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx| {
-                    if ev.phase == rune::GesturePhase::Ended {
-                        s.playback.volume_wheel_remainder = 0.0;
-                        s.flush_volume_wheel();
-                        return ev.dy.abs() > f32::EPSILON || ev.ticks.is_some();
-                    }
-                    let Some(delta) = crate::playback::wheel_volume_delta(&ev) else {
-                        return false;
-                    };
-                    s.adjust_volume_wheel(delta);
-                    if s.playback.volume_wheel_due.is_some() {
-                        tx.wake_after(crate::playback::VOLUME_WHEEL_SETTLE);
-                    }
-                    true
-                })
-                .child(vol_btn)
-                .child(
-                    rune_kit::Slider::new("volume", pct as f32)
-                        .range(0.0..=100.0)
-                        .step(1.0)
-                        .control_size(rune_kit::ControlSize::Small)
-                        .label("Volume")
-                        .hide_label()
-                        .value_text(format!("{pct}%"))
-                        .width(96.0)
-                        .on_change(|s: &mut State, v, done| {
-                            if !done && s.playback.volume_before_drag.is_none() {
-                                s.playback.volume_before_drag = Some(s.playback.volume);
-                                s.playback.volume_wheel_due = None;
-                            }
-                            s.playback.volume = v / 100.0;
-                            if done {
-                                s.playback.volume_before_drag = None;
-                                // Only the resting value becomes the unmute point --
-                                // a drag ending at 0 must not overwrite it with ~1%.
-                                if v > 0.0 {
-                                    s.playback.prev_volume = v / 100.0;
-                                }
-                                s.set_volume_percent(crate::playback::volume_pct(v / 100.0));
-                            }
-                        })
-                        .on_cancel(|s: &mut State| {
-                            let before = s.playback.volume_before_drag.take();
-                            if let Some(v) = before {
-                                s.playback.volume = v;
-                            }
-                        })
-                        .build(&k),
-                )
-                .child(
-                    text(format!("{pct}%"))
-                        .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                        .color(t.text_secondary)
-                        .w(36.0),
-                ),
-        );
+        .child(volume_controls(
+            s,
+            t,
+            "volume-controls",
+            "volume-mute",
+            "volume",
+            96.0,
+        ));
 
     row()
         .key("now-playing")
@@ -569,4 +408,200 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(left)
         .child(center)
         .child(right)
+}
+
+pub(crate) fn queue_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    let k = crate::theme::kit(t);
+    let queue_open = s.popover == Some(Pop::Queue);
+    let queue_btn = widgets::icon_btn_state(&icons::QUEUE, "Queue", 36.0, t, queue_open, false)
+        .key("queue-btn")
+        .fill(if queue_open {
+            t.raised
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        // Toggle lives on the trigger itself (kit-canonical wiring): a press
+        // handler on build()'s result never receives the trigger's presses.
+        // instant(): the panel mounts whole instead of fading in over ~300ms.
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            tx.instant();
+            s.toggle_popover(Pop::Queue);
+        });
+    Popover::new("queue")
+        .trigger(queue_btn)
+        .title("Queue")
+        .child(crate::popovers::queue_content(s, t))
+        .open(queue_open)
+        .placement(Placement::Top)
+        .arrow(true)
+        .on_close(|s: &mut State| s.popover = None)
+        .build(&k, layer)
+}
+
+pub(crate) fn devices_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    let k = crate::theme::kit(t);
+    let devices_open = s.popover == Some(Pop::Devices);
+    let devices_btn =
+        widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
+            .key("devices-btn")
+            .fill(if devices_open {
+                t.raised
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            // instant(): panel mounts whole instead of fading in (see Queue).
+            .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                tx.instant();
+                s.toggle_popover(Pop::Devices);
+            });
+    Popover::new("devices")
+        .trigger(devices_btn)
+        .title("Devices")
+        .child(crate::popovers::devices_content(s, t))
+        .open(devices_open)
+        .placement(Placement::Top)
+        .arrow(true)
+        .on_close(|s: &mut State| s.popover = None)
+        .build(&k, layer)
+}
+
+pub(crate) fn eq_button(s: &State, t: &Theme) -> El {
+    let local = s.is_local_target();
+    widgets::icon_btn_state(
+        &icons::SLIDERS,
+        if local {
+            "Equalizer"
+        } else {
+            "Equalizer (local playback only)"
+        },
+        36.0,
+        t,
+        s.page == Page::Eq,
+        false,
+    )
+    .key("eq-btn")
+    .fill(if s.page == Page::Eq {
+        t.raised
+    } else {
+        rune::Color::TRANSPARENT
+    })
+    .on_press(|s: &mut State| {
+        if s.page != Page::Eq {
+            // Same bookkeeping as a detail hop so Back from EQ restores
+            // the exact page (incl. the current detail) it was opened from.
+            if s.page == Page::Detail {
+                // Snapshot loaded OR loading detail: a loading entry
+                // restores its in-flight fetch on Back (no seq bump).
+                let cur = s.detail.clone();
+                let offset = s.detail_next_offset;
+                let loaded = cur.is_some();
+                s.nav_history.push((Page::Detail, cur, offset));
+                // origin_page deliberately preserved: the history entry
+                // (plus detail-parent derivation) is sufficient, and
+                // overwriting it would teleport a second Back to Liked.
+                if loaded {
+                    s.detail_seq += 1;
+                    s.detail_more_loading = false;
+                }
+            } else {
+                s.origin_page = Some(s.page);
+            }
+            s.status = None;
+            s.confirm_sign_out = false;
+        }
+        s.popover = None;
+        s.context_menu = None;
+        s.account_confirm_sign_out = false;
+        s.page = Page::Eq;
+        if s.lyrics.full {
+            s.leave_lyrics_full();
+        }
+    })
+}
+
+pub(crate) fn volume_controls(
+    s: &State,
+    t: &Theme,
+    controls_key: &'static str,
+    mute_key: &'static str,
+    slider_key: &'static str,
+    slider_width: f32,
+) -> El {
+    let k = crate::theme::kit(t);
+    let pct = crate::playback::volume_pct(s.playback.volume);
+    let (vol_icon, vol_label) = if pct == 0 {
+        (&icons::VOLUME_OFF, "Unmute")
+    } else if pct <= 50 {
+        (&icons::VOLUME_LOW, "Mute")
+    } else {
+        (&icons::VOLUME, "Mute")
+    };
+    let vol_btn = widgets::icon_btn_state(vol_icon, vol_label, 36.0, t, false, false)
+        .key(mute_key)
+        .on_press(|s: &mut State| {
+            s.toggle_mute();
+            s.hold_lyrics_chrome();
+        });
+    row()
+        .key(controls_key)
+        .gap(4.0)
+        .center_y()
+        .hit()
+        .on_wheel(|s: &mut State, ev: rune::WheelEvent, tx| {
+            if ev.phase == rune::GesturePhase::Ended {
+                s.playback.volume_wheel_remainder = 0.0;
+                s.flush_volume_wheel();
+                return ev.dy.abs() > f32::EPSILON || ev.ticks.is_some();
+            }
+            let Some(delta) = crate::playback::wheel_volume_delta(&ev) else {
+                return false;
+            };
+            s.adjust_volume_wheel(delta);
+            s.hold_lyrics_chrome();
+            if s.playback.volume_wheel_due.is_some() {
+                tx.wake_after(crate::playback::VOLUME_WHEEL_SETTLE);
+            }
+            true
+        })
+        .child(vol_btn)
+        .child(
+            rune_kit::Slider::new(slider_key, pct as f32)
+                .range(0.0..=100.0)
+                .step(1.0)
+                .control_size(rune_kit::ControlSize::Small)
+                .label("Volume")
+                .hide_label()
+                .value_text(format!("{pct}%"))
+                .width(slider_width)
+                .on_change(|s: &mut State, v, done| {
+                    if !done && s.playback.volume_before_drag.is_none() {
+                        s.playback.volume_before_drag = Some(s.playback.volume);
+                        s.playback.volume_wheel_due = None;
+                    }
+                    s.playback.volume = v / 100.0;
+                    s.hold_lyrics_chrome();
+                    if done {
+                        s.playback.volume_before_drag = None;
+                        // Only the resting value becomes the unmute point --
+                        // a drag ending at 0 must not overwrite it with ~1%.
+                        if v > 0.0 {
+                            s.playback.prev_volume = v / 100.0;
+                        }
+                        s.set_volume_percent(crate::playback::volume_pct(v / 100.0));
+                    }
+                })
+                .on_cancel(|s: &mut State| {
+                    let before = s.playback.volume_before_drag.take();
+                    if let Some(v) = before {
+                        s.playback.volume = v;
+                    }
+                })
+                .build(&k),
+        )
+        .child(
+            text(format!("{pct}%"))
+                .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+                .color(t.text_secondary)
+                .w(36.0),
+        )
 }
