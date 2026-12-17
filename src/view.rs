@@ -799,14 +799,20 @@ fn shell(
         const EDGE: f32 = 6.0;
         const CORNER: f32 = 12.0;
         shell_el = shell_el
-            .child(
-                el().key("window-drag")
+            .child({
+                let mut drag = el()
+                    .key("window-drag")
                     .pin(Some(CORNER), Some(EDGE), Some(CORNER), None)
                     .h(10.0)
                     .window_drag()
                     .center()
-                    .child(el().w(40.0).h(3.0).radius(1.5).fill(t.text_secondary)),
-            )
+                    .child(el().w(40.0).h(3.0).radius(1.5).fill(t.text_secondary));
+                if full_lyrics {
+                    drag = drag
+                        .live_opacity(s.lyrics_chrome_live.smooth(rune::Spring::new(0.24, 0.0)));
+                }
+                drag
+            })
             .child(
                 el().key("resize-n")
                     .pin(Some(CORNER), Some(0.0), Some(CORNER), None)
