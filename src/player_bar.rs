@@ -114,8 +114,12 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                 .center_y()
                 .child(widgets::art_el(s, tr.art(96).as_deref(), 48.0, 4.0, t))
                 .child(
+                    // Keep the metadata hug-content so the heart sits next to
+                    // short titles/artists; cap it so long text truncates in
+                    // the 344px left slot (344 - art 48 - heart 36 - gaps 24).
                     col()
-                        .grow(1.0)
+                        .w_fit()
+                        .max_w(236.0)
                         .min_w(0.0)
                         .gap(1.0)
                         .child(
@@ -127,14 +131,14 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                         )
                         .child(
                             row()
-                                .grow(1.0)
+                                .w_fit()
+                                .max_w_full()
                                 .min_w(0.0)
                                 .center_y()
                                 .child(
                                     text(artist)
                                         .font(ty::ROW_SECONDARY)
                                         .color(t.text_secondary)
-                                        .grow(1.0)
                                         .min_w(0.0)
                                         .single_line()
                                         .truncate()
