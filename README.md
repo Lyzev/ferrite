@@ -38,12 +38,12 @@ art are cached on disk and prefetched so browsing stays immediate.
   Settings → Lyrics. Timed interlude gaps render as markers. Lyrics come from LRCLIB, with
   NetEase Cloud Music and Lyrics.ovh fallbacks; cached locally.
 - Keyboard shortcuts and media keys; MPRIS player on Linux. F11 (or Settings → General)
-  toggles normal fullscreen and remembers the choice. Settings also offers a borderless
+  toggles fullscreen and remembers the choice. Settings also offers a borderless
   window mode that fills the display while remaining draggable and resizable from its
-  top handle and edges, launch at login with a startup mode (open normally, start minimized,
-  or start in the background), and run in background when the window is closed (reopen
-  Ferrite to show the hidden window again; on GNOME, the Quick Settings Background Apps list
-  only includes Flatpak apps, so local-binary builds do not appear there).
+  top handle and edges, Launch at login with a When launched at login mode (Normal,
+  Minimized, or Background), and Run in background when closed (reopen Ferrite to show
+  the hidden window again; on GNOME, the Quick Settings Background Apps list only
+  includes Flatpak apps, so local-binary builds do not appear there).
   Mouse-wheel/trackpad scrolling over the volume controls adjusts the volume.
 - Remembers the last browsing page and restores the previous local queue/track, shuffle and
   repeat state paused on launch when no other device is actively playing.
@@ -144,16 +144,22 @@ and account caches from this device.
 
 | Key | Action |
 | --- | --- |
-| `Space` | Play / pause |
-| `/` or `Ctrl+F` | Focus Search |
+| `Space` | Play / pause (or play the focused track row) |
+| `Enter` | Play the focused track row |
+| `/` | Open Search and focus its field |
+| `Ctrl+F` / `Cmd+F` | Focus the filter on Liked Songs or a playlist/album detail page; otherwise open Search |
+| `Alt+Left` | Go back from a playlist/album/artist detail page or the Equalizer page |
+| `Esc` | Exit full-window lyrics, or clear the Liked Songs/detail filter (overlays handle `Esc` first) |
+| `F11` | Toggle fullscreen |
 | `N` / `P` | Next / previous track |
 | `S` | Toggle shuffle |
 | `R` | Cycle repeat |
 | `L` | Like / unlike the current track (or the focused row) |
 | Media keys | Play/pause, next, previous, stop |
 
-Shortcuts are ignored while typing in a text field. On Linux, Ferrite publishes an MPRIS
-player so GNOME/KDE media widgets and `playerctl` can control it.
+Most shortcuts are ignored while typing in a text field; F11, media keys, and the
+filter/search shortcuts still work there. On Linux, Ferrite publishes an MPRIS player so
+GNOME/KDE media widgets and `playerctl` can control it.
 
 ## Data and cache
 

@@ -64,6 +64,7 @@ jobs:
           flatpak remote-add --user --if-not-exists flathub https://flathub.org/repo/flathub.flatpakrepo
           flatpak install --user -y flathub org.freedesktop.Platform//26.08 org.freedesktop.Sdk//26.08
       - name: Bundle (Flatpak)
+        # build.sh invokes flatpak-builder with --user to match the user runtimes above.
         run: SKIP_BUILD=1 ./flatpak/build.sh
       - name: Checksums
         run: (cd target/bundle && sha256sum ferrite-linux-x86_64.* > SHA256SUMS)

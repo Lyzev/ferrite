@@ -183,6 +183,9 @@ impl State {
     }
 
     pub(crate) fn fetch_liked(&mut self, offset: u32) {
+        if self.liked_loading {
+            return;
+        }
         if !self.liked_removals.is_empty() || !self.liked_pending_toggles.is_empty() {
             // A toggle is in flight: fetching now would race its offset/raw
             // bookkeeping. Record the intent; toggle completion drains it.
@@ -195,10 +198,11 @@ impl State {
         self.liked_loading = true;
         self.liked_seq += 1;
         let seq = self.liked_seq;
+        let session = self.session;
         let _ = rune::task::spawn("ferrite-liked", move || {
             let result = api.liked(offset);
             handle.update_if(move |s, _| {
-                if s.liked_seq != seq {
+                if s.session != session || s.liked_seq != seq {
                     return false;
                 }
                 s.liked_loading = false;
@@ -290,16 +294,20 @@ impl State {
     }
 
     pub(crate) fn fetch_playlists(&mut self, offset: u32) {
+        if self.playlists_loading {
+            return;
+        }
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
         self.playlists_loading = true;
         self.playlists_seq += 1;
         let seq = self.playlists_seq;
-        let _ = rune::task::spawn("ferrite-playlists", move || {
+        let session = self.session;
+        let spawned = rune::task::spawn("ferrite-playlists", move || {
             let result = api.my_playlists(offset);
             handle.update_if(move |s, _| {
-                if s.playlists_seq != seq {
+                if s.session != session || s.playlists_seq != seq {
                     return false;
                 }
                 s.playlists_loading = false;
@@ -319,6 +327,9 @@ impl State {
                 true
             });
         });
+        if spawned.is_err() {
+            self.playlists_loading = false;
+        }
     }
 
     pub(crate) fn ensure_albums(&mut self) {
@@ -341,16 +352,20 @@ impl State {
     }
 
     pub(crate) fn fetch_albums(&mut self, offset: u32) {
+        if self.albums_loading {
+            return;
+        }
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
         self.albums_loading = true;
         self.albums_seq += 1;
         let seq = self.albums_seq;
-        let _ = rune::task::spawn("ferrite-albums", move || {
+        let session = self.session;
+        let spawned = rune::task::spawn("ferrite-albums", move || {
             let result = api.my_albums(offset);
             handle.update_if(move |s, _| {
-                if s.albums_seq != seq {
+                if s.session != session || s.albums_seq != seq {
                     return false;
                 }
                 s.albums_loading = false;
@@ -369,6 +384,9 @@ impl State {
                 true
             });
         });
+        if spawned.is_err() {
+            self.albums_loading = false;
+        }
     }
 
     pub(crate) fn ensure_artists(&mut self) {
@@ -391,16 +409,20 @@ impl State {
     }
 
     pub(crate) fn fetch_artists(&mut self, offset: u32) {
+        if self.artists_loading {
+            return;
+        }
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
         self.artists_loading = true;
         self.artists_seq += 1;
         let seq = self.artists_seq;
-        let _ = rune::task::spawn("ferrite-artists", move || {
+        let session = self.session;
+        let spawned = rune::task::spawn("ferrite-artists", move || {
             let result = api.following_artists(offset);
             handle.update_if(move |s, _| {
-                if s.artists_seq != seq {
+                if s.session != session || s.artists_seq != seq {
                     return false;
                 }
                 s.artists_loading = false;
@@ -419,6 +441,9 @@ impl State {
                 true
             });
         });
+        if spawned.is_err() {
+            self.artists_loading = false;
+        }
     }
 
     pub(crate) fn request_like_states(&mut self, uris: Vec<String>) {
@@ -497,11 +522,6 @@ impl State {
         let mut removed: Option<(usize, TrackRow)> = None;
         let mut shifted = false;
         let offset_before = self.liked_server_offset;
-        // Counted-at-press MUST be captured before the optimistic removal
-        // below mutates `liked` -- afterwards a loaded row reads as uncounted
-        // and its ack would skip the raw decrement.
-        let counted_at_press =
-            self.liked.iter().any(|t| t.uri == uri) || self.liked_unlisted_likes.contains(&uri);
         if was && let Some(pos) = self.liked.iter().position(|t| t.uri == uri) {
             let row = self.liked.remove(pos);
             self.liked_total = self.liked_total.saturating_sub(1);
@@ -521,6 +541,10 @@ impl State {
                 self.focused_row = None;
             }
             self.enqueue_liked_save();
+        }
+        if was && removed.is_none() {
+            // Unloaded liked track: reflect the removal in the optimistic count.
+            self.liked_total = self.liked_total.saturating_sub(1);
         }
         self.like_state.insert(uri.clone(), !was);
         self.version += 1;
@@ -546,9 +570,7 @@ impl State {
                 s.liked_removals.remove(&uri);
                 if result.is_ok() {
                     if was {
-                        if counted_at_press {
-                            s.liked_raw_total = s.liked_raw_total.saturating_sub(1);
-                        }
+                        s.liked_raw_total = s.liked_raw_total.saturating_sub(1);
                         s.liked_unlisted_likes.remove(&uri);
                     } else if !s.liked.iter().any(|t| t.uri == uri)
                         && s.liked_unlisted_likes.insert(uri.clone())

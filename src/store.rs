@@ -109,7 +109,7 @@ pub struct Settings {
     pub normalisation_pregain_db: f64,
     #[serde(default)]
     pub eq: EqSettings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::eq::de_custom_presets")]
     pub custom_presets: Vec<CustomPreset>,
     /// Cached /me profile so later logins skip the profile endpoint entirely
     /// (it has its own small quota bucket and 429s long before others do).
@@ -502,12 +502,85 @@ pub fn load_refresh_token() -> Option<(String, String)> {
     }
 }
 
+/// Delete and verify removal from a credential store; retry briefly and fall
+/// back to an unreadable empty tombstone if deletion cannot be confirmed.
+fn clear_credential_store(credentials: &Credentials) -> bool {
+    for attempt in 0..3 {
+        match credentials.delete(SERVICE) {
+            Ok(_) => match credentials.read(SERVICE) {
+                Ok(None) | Err(CredentialError::Unsupported) => return true,
+                Ok(Some(_)) => {}
+                Err(e) => eprintln!("ferrite: could not verify refresh token deletion: {e}"),
+            },
+            Err(CredentialError::Unsupported) => return true,
+            Err(e) => eprintln!("ferrite: could not delete refresh token: {e}"),
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    match credentials.write(SERVICE, ACCOUNT, b"") {
+        Ok(()) => match credentials.read(SERVICE) {
+            Ok(None) | Err(CredentialError::Unsupported) => true,
+            Ok(Some(cred)) if cred.secret().is_empty() => true,
+            Ok(Some(_)) => {
+                eprintln!(
+                    "ferrite: refresh token could not be deleted or verified in the credential store"
+                );
+                false
+            }
+            Err(e) => {
+                eprintln!("ferrite: could not verify refresh token revocation: {e}");
+                false
+            }
+        },
+        Err(CredentialError::Unsupported) => true,
+        Err(e) => {
+            eprintln!("ferrite: could not delete or revoke refresh token: {e}");
+            false
+        }
+    }
+}
+
+fn remove_token_files(path: &Path) {
+    let mut paths = vec![
+        path.to_path_buf(),
+        path.with_extension("json.tmp"),
+        path.with_extension("tmp"),
+    ];
+    if let Some(dir) = path.parent()
+        && let Ok(entries) = std::fs::read_dir(dir)
+    {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("token") && name.ends_with(".tmp") {
+                paths.push(entry.path());
+            }
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => eprintln!(
+                "ferrite: could not remove token file {}: {e}",
+                path.display()
+            ),
+        }
+    }
+}
+
 pub fn clear_refresh_token() {
     let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     TOKEN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CLEAR_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let _ = Credentials::system().delete(SERVICE);
-    let _ = std::fs::remove_file(token_path());
+    if !clear_credential_store(&Credentials::system()) {
+        eprintln!("ferrite: refresh token could not be fully cleared from the credential store");
+    }
+    remove_token_files(&token_path());
 }
 
 #[cfg(unix)]
@@ -928,9 +1001,77 @@ mod startup_mode_tests {
     }
 }
 
+#[cfg(test)]
+mod settings_resilience_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_custom_preset_does_not_discard_other_settings() {
+        let raw = r#"{
+            "volume": 0.42,
+            "device_name": "Desk",
+            "eq": { "preamp_db": 1.0, "gains": [1.0, 2.0], "bypass": false },
+            "custom_presets": [
+                { "name": "Broken", "gains": "nope", "preamp_db": "bad" },
+                "not-an-object",
+                null,
+                { "gains": [1.0, 2.0] },
+                { "name": "Good", "gains": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], "preamp_db": -2.0 }
+            ]
+        }"#;
+        let settings: Settings = serde_json::from_str(raw).unwrap();
+        assert_eq!(settings.volume, 0.42);
+        assert_eq!(settings.device_name, "Desk");
+        assert_eq!(settings.eq.preamp_db, 1.0);
+        assert_eq!(settings.eq.gains[0], 1.0);
+        assert_eq!(settings.eq.gains[2], 0.0);
+        assert_eq!(settings.custom_presets.len(), 2);
+        assert_eq!(settings.custom_presets[0].name, "Broken");
+        assert_eq!(settings.custom_presets[0].gains, [0.0; 10]);
+        assert_eq!(settings.custom_presets[1].name, "Good");
+        assert_eq!(settings.custom_presets[1].preamp_db, -2.0);
+    }
+
+    #[test]
+    fn credential_store_clear_deletes_and_verifies() {
+        let credentials = Credentials::memory();
+        credentials
+            .write(SERVICE, ACCOUNT, b"client\nrefresh")
+            .unwrap();
+        assert!(credentials.read(SERVICE).unwrap().is_some());
+        assert!(clear_credential_store(&credentials));
+        assert!(credentials.read(SERVICE).unwrap().is_none());
+        assert!(clear_credential_store(&credentials));
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remove_token_files_cleans_main_and_temp_artifacts() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-token-cleanup-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "token.json",
+            "token.json.tmp",
+            "token.tmp",
+            "token-legacy.tmp",
+            "unrelated.txt",
+        ] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        remove_token_files(&dir.join("token.json"));
+        assert!(!dir.join("token.json").exists());
+        assert!(!dir.join("token.json.tmp").exists());
+        assert!(!dir.join("token.tmp").exists());
+        assert!(!dir.join("token-legacy.tmp").exists());
+        assert!(dir.join("unrelated.txt").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn private_cache_dirs_use_owner_only_permissions() {

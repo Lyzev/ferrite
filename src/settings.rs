@@ -2,6 +2,30 @@ use crate::state::State;
 use crate::theme::{Theme, ty};
 use rune::{El, ScrollSpec, col, el, icon, row, text, text_input};
 use rune_kit::ScrollBar as _;
+use std::cell::Cell;
+
+thread_local! {
+    static PREGAIN_BEFORE_DRAG: Cell<Option<f64>> = const { Cell::new(None) };
+    static TRANSITION_BEFORE_DRAG: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Space", "Play / pause (or play the focused track row)"),
+    ("Enter", "Play the focused track row"),
+    ("N / P", "Next / previous track"),
+    ("S", "Shuffle on/off"),
+    ("R", "Repeat off \u{2192} all \u{2192} one"),
+    ("L", "Like the current track or focused row"),
+    ("/", "Open Search"),
+    (
+        "Ctrl/Cmd+F",
+        "Search, or focus the filter on Liked Songs and playlists/albums",
+    ),
+    ("Alt+Left", "Back from a detail page or Equalizer"),
+    ("Esc", "Exit full-window lyrics, or clear a list filter"),
+    ("F11", "Toggle fullscreen"),
+    ("Media keys", "Always work, even while typing"),
+];
 
 pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
     let k = crate::theme::kit(t);
@@ -240,7 +264,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .gap(2.0)
                         .child(text("Fullscreen").font(ty::BODY).color(t.text))
                         .child(
-                            text("Borderless full-screen window (F11 toggles anytime)")
+                            text("Normal fullscreen window (F11 toggles it anytime)")
                                 .font(ty::ROW_SECONDARY)
                                 .color(t.text_secondary)
                                 .wrap(),
@@ -268,7 +292,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .gap(2.0)
                         .child(text("Borderless window").font(ty::BODY).color(t.text))
                         .child(
-                            text("Frameless screen-sized window you can still drag and resize (restarts Ferrite)")
+                            text("Frameless window that fills the display and keeps drag/resize handles (restarts Ferrite)")
                                 .font(ty::ROW_SECONDARY)
                                 .color(t.text_secondary)
                                 .wrap(),
@@ -408,10 +432,29 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .width(180.0)
                         .disabled(!s.settings.normalisation)
                         .on_change(|s: &mut State, v, done| {
-                            s.settings.normalisation_pregain_db = v.clamp(-12.0, 12.0) as f64;
+                            let value = v.clamp(-12.0, 12.0) as f64;
                             if done {
+                                PREGAIN_BEFORE_DRAG.with(|cell| cell.set(None));
+                                s.settings.normalisation_pregain_db = value;
                                 crate::store::save_settings(&s.settings.clone());
                                 s.apply_normalisation();
+                                s.version += 1;
+                            } else {
+                                PREGAIN_BEFORE_DRAG.with(|cell| {
+                                    if cell.get().is_none() {
+                                        cell.set(Some(s.settings.normalisation_pregain_db));
+                                    }
+                                });
+                                s.settings.normalisation_pregain_db = value;
+                            }
+                        })
+                        .on_cancel(|s: &mut State| {
+                            let before = PREGAIN_BEFORE_DRAG.with(|cell| cell.take());
+                            if let Some(before) = before {
+                                s.settings.normalisation_pregain_db = before.clamp(-12.0, 12.0);
+                                crate::store::save_settings(&s.settings.clone());
+                                s.apply_normalisation();
+                                s.version += 1;
                             }
                         })
                         .build(&k),
@@ -668,9 +711,27 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                                 .width(160.0)
                                 .disabled(!s.settings.lyrics_track_transition)
                                 .on_change(|s: &mut State, v, done| {
-                                    s.settings.lyrics_track_transition_ms =
-                                        v.round().clamp(150.0, 1500.0) as u32;
+                                    let ms = v.round().clamp(150.0, 1500.0) as u32;
                                     if done {
+                                        TRANSITION_BEFORE_DRAG.with(|cell| cell.set(None));
+                                        s.settings.lyrics_track_transition_ms = ms;
+                                        crate::store::save_settings(&s.settings.clone());
+                                        s.version += 1;
+                                    } else {
+                                        TRANSITION_BEFORE_DRAG.with(|cell| {
+                                            if cell.get().is_none() {
+                                                cell.set(Some(
+                                                    s.settings.lyrics_track_transition_ms,
+                                                ));
+                                            }
+                                        });
+                                        s.settings.lyrics_track_transition_ms = ms;
+                                    }
+                                })
+                                .on_cancel(|s: &mut State| {
+                                    let before = TRANSITION_BEFORE_DRAG.with(|cell| cell.take());
+                                    if let Some(before) = before {
+                                        s.settings.lyrics_track_transition_ms = before;
                                         crate::store::save_settings(&s.settings.clone());
                                         s.version += 1;
                                     }
@@ -820,19 +881,8 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         .border(1.0, t.border)
         .child(account_row);
 
-    let shortcuts: [(&str, &str); 9] = [
-        ("Space", "Play / pause (or play the focused track)"),
-        ("F11", "Toggle borderless fullscreen"),
-        ("/  or  Ctrl+F", "Search"),
-        ("N / P", "Next / previous track"),
-        ("S", "Shuffle on/off"),
-        ("R", "Repeat off \u{2192} all \u{2192} one"),
-        ("L", "Like the current track"),
-        ("Enter", "Play the focused track row"),
-        ("Media keys", "Always work, even while typing"),
-    ];
     let mut keys_col = col().gap(8.0);
-    for (key, desc) in shortcuts {
+    for &(key, desc) in SHORTCUTS {
         keys_col = keys_col.child(
             row()
                 .w_full()
@@ -932,5 +982,25 @@ fn product_label(product: &str) -> String {
         "premium" => "Premium account".to_string(),
         "free" => "Free account".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SHORTCUTS;
+
+    #[test]
+    fn shortcut_list_documents_back_escape_fullscreen_and_filter_search() {
+        let find = |key: &str| {
+            SHORTCUTS
+                .iter()
+                .find(|(entry, _)| *entry == key)
+                .map(|(_, desc)| *desc)
+        };
+        assert!(find("Esc").is_some_and(|d| d.contains("full-window lyrics")));
+        assert!(find("F11").is_some_and(|d| d == "Toggle fullscreen"));
+        assert!(find("Alt+Left").is_some_and(|d| d.contains("Back")));
+        assert!(find("Ctrl/Cmd+F").is_some_and(|d| d.contains("filter") && d.contains("Search")));
+        assert!(find("/").is_some_and(|d| d.contains("Search")));
     }
 }

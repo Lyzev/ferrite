@@ -22,6 +22,7 @@ mkdir -p "$BUNDLE_DIR"
 
 if command -v flatpak-builder >/dev/null 2>&1; then
     flatpak-builder \
+        --user \
         --force-clean \
         --disable-rofiles-fuse \
         --state-dir="$ROOT/target/flatpak-builder-state" \
@@ -33,6 +34,7 @@ elif flatpak info --user org.flatpak.Builder >/dev/null 2>&1; then
         --filesystem="$ROOT" \
         --command=flatpak-builder \
         org.flatpak.Builder \
+        --user \
         --force-clean \
         --disable-rofiles-fuse \
         --state-dir="$ROOT/target/flatpak-builder-state" \

@@ -148,7 +148,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                     .cursor(rune::Cursor::Pointer)
                     .hover(t.hover)
                     .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-                    .on_press(|s: &mut State| s.on_search_edit()),
+                    .on_press(|s: &mut State| s.retry_search_error()),
             );
     }
     if !s.search_ran {
@@ -206,15 +206,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                         .cursor(rune::Cursor::Pointer)
                         .hover(t.hover)
                         .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-                        .on_press(|s: &mut State| {
-                            s.search_error = None;
-                            if s.search_failed_append {
-                                s.search_failed_append = false;
-                                s.show_more_search();
-                            } else {
-                                s.on_search_edit();
-                            }
-                        }),
+                        .on_press(|s: &mut State| s.retry_search_error()),
                 ),
         );
     }
@@ -282,8 +274,8 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     let top_is_artist = filter == 0 && !r.artists.is_empty();
     let top_is_track = filter == 0 && !top_is_artist && !r.tracks.is_empty();
     // Server-consumed basis: loaded.len() loses null-dropped rows, so comparing
-    // totals to it loops forever at the tail. Consumed = offset + page limit (10).
-    let consumed = s.search_offset + 10;
+    // totals to it loops forever at the tail. Each result type tracks its own
+    // page-start offset, so consumed = offset + page limit (10) per type.
     let track_start = if top_is_track { 1 } else { 0 };
     let artist_start = if top_is_artist { 1 } else { 0 };
 
@@ -338,7 +330,8 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 false,
                 "search-tracks",
             ));
-        if filter == 0 && (total_remaining > shown as u32 || consumed < r.tracks_total) {
+        if filter == 0 && (total_remaining > shown as u32 || s.search_consumed(1) < r.tracks_total)
+        {
             sections = sections.child(see_all_button(
                 "search-seeall-tracks",
                 "See all tracks".to_string(),
@@ -364,7 +357,8 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_artists);
-        if filter == 0 && (total_remaining > shown as u32 || consumed < r.artists_total) {
+        if filter == 0 && (total_remaining > shown as u32 || s.search_consumed(3) < r.artists_total)
+        {
             sections = sections.child(see_all_button(
                 "search-seeall-artists",
                 "See all artists".to_string(),
@@ -396,7 +390,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_albums);
-        if filter == 0 && (r.albums_total > shown as u32 || consumed < r.albums_total) {
+        if filter == 0 && (r.albums_total > shown as u32 || s.search_consumed(2) < r.albums_total) {
             sections = sections.child(see_all_button(
                 "search-seeall-albums",
                 "See all albums".to_string(),
@@ -428,7 +422,9 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_playlists);
-        if filter == 0 && (r.playlists_total > shown as u32 || consumed < r.playlists_total) {
+        if filter == 0
+            && (r.playlists_total > shown as u32 || s.search_consumed(4) < r.playlists_total)
+        {
             sections = sections.child(see_all_button(
                 "search-seeall-playlists",
                 "See all playlists".to_string(),
@@ -441,6 +437,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     // Paging (Show more) only inside a single-type filter; in All view the
     // per-section "See all" buttons above are the way deeper.
 
+    let consumed = s.search_consumed(filter);
     let has_more = s.search_results_query == s.search_query
         && s.search_error.is_none()
         && match filter {

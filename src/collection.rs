@@ -36,6 +36,12 @@ fn detail_cache_exists(kind: &str, id: &str) -> bool {
         .exists()
 }
 
+/// Next raw offset after a pagination page, or `None` when the server returned
+/// an empty page (no progress -> stop auto-pagination instead of looping).
+fn next_detail_offset(current: u32, raw_count: u32) -> Option<u32> {
+    (raw_count > 0).then(|| current.saturating_add(raw_count))
+}
+
 /// Serialize a borrowed wrapper (no Detail clone on the landing path).
 fn save_detail_cache(kind: &str, id: &str, detail: &Detail, next_offset: u32) {
     #[derive(serde::Serialize)]
@@ -103,13 +109,37 @@ impl State {
         self.focused_row = None;
     }
 
+    pub fn retry_detail_more(&mut self) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let total = match detail {
+            Detail::Playlist { total, .. }
+            | Detail::Album { total, .. }
+            | Detail::Artist { total, .. } => *total,
+        };
+        if self.detail_more_loading || self.detail_loading {
+            return;
+        }
+        self.detail_error = None;
+        self.version += 1;
+        if self.detail_next_offset < total {
+            self.load_more_detail();
+        }
+    }
+
     pub fn retry_detail(&mut self) {
+        if self.detail.is_some() && self.detail_error.is_some() {
+            self.retry_detail_more();
+            return;
+        }
         // Identity from the VISIBLE detail when present (pending may be cleared
         // or stale after back/restore); fall back to the pending load identity.
         let loaded_zero = matches!(&self.detail, Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) if tracks.is_empty())
             || matches!(&self.detail, Some(Detail::Artist { albums, .. }) if albums.is_empty());
         if self.detail.is_some() && loaded_zero && self.detail_next_offset > 0 {
             // First page landed all-filtered: advance the offset, don't reload page 1.
+            self.detail_error = None;
             self.load_more_detail();
             return;
         }
@@ -140,15 +170,22 @@ impl State {
                 | Some(Detail::Album { tracks, total, .. })
                 if self.detail_next_offset < *total && (tracks.len() as u32) < *total
         );
-        if needs_more && !self.detail_more_loading && !self.detail_loading {
+        if needs_more
+            && self.detail_error.is_none()
+            && !self.detail_more_loading
+            && !self.detail_loading
+        {
             self.load_more_detail();
         }
     }
 
     pub fn back(&mut self) {
         self.detail_gen += 1;
-        // Restoring a still-loading detail (pushed by the EQ entry): keep the
-        // in-flight fetch alive (no seq bump), resume its loading state.
+        // Any Back cancels what the detail page was fetching; otherwise a
+        // late response could overwrite the page restored from history.
+        self.detail_seq += 1;
+        // Restoring a still-loading detail (pushed by the EQ entry): cancel
+        // the old in-flight fetch and resume/restart cleanly.
         if let Some((Page::Detail, None, offset)) = self.nav_history.last().cloned() {
             self.nav_history.pop();
             self.context_menu = None;
@@ -160,28 +197,37 @@ impl State {
             self.hovered_id = None;
             self.focused_row = None;
             self.page = Page::Detail;
+            let pending = self.detail_pending.clone();
+            self.detail_loading = false;
+            self.detail_more_loading = false;
             if self.detail.is_some() {
                 // Fetch landed while on EQ: keep the live detail + its offset.
-                self.detail_loading = false;
-                self.detail_more_loading = false;
+                self.detail_pending = None;
                 return;
             }
             if self.detail_error.is_some() {
                 // Fetch failed while on EQ: keep error + pending identity for Retry.
-                self.detail_loading = false;
-                self.detail_more_loading = false;
+                self.detail_pending = pending;
                 return;
             }
             self.detail = None;
             self.detail_next_offset = offset;
-            self.detail_more_loading = false;
-            self.detail_loading = self.detail_pending.is_some();
+            self.detail_pending = None;
+            // Start a fresh request with a new sequence so any queued old
+            // response is dropped while the restored page still loads.
+            if let Some((kind, id)) = pending {
+                match kind {
+                    0 => self.open_playlist(id),
+                    1 => self.open_album(id),
+                    _ => self.open_artist(id),
+                }
+            }
             return;
         }
         self.detail_error = None;
-        self.detail_seq += 1;
         self.detail_loading = false;
         self.detail_more_loading = false;
+        self.detail_pending = None;
         self.context_menu = None;
         self.popover = None;
         self.account_confirm_sign_out = false;
@@ -194,7 +240,6 @@ impl State {
             self.page = page;
             self.detail = detail;
             self.detail_next_offset = offset;
-            self.detail_pending = None;
             return;
         }
         let target = match self.origin_page {
@@ -441,7 +486,7 @@ impl State {
                         .artist(&id)
                         .and_then(|artist| {
                             api.artist_albums(&id, 0).map(|page| {
-                                let next = page.items.len() as u32;
+                                let next = page.raw_count;
                                 (
                                     Detail::Artist {
                                         artist,
@@ -673,7 +718,7 @@ impl State {
         let _ = rune::task::spawn("ferrite-artist", move || {
             let result = api.artist(&id).and_then(|artist| {
                 api.artist_albums(&id, 0).map(|page| {
-                    let raw = page.items.len() as u32;
+                    let raw = page.raw_count;
                     (artist, page.items, page.total, raw)
                 })
             });
@@ -716,7 +761,7 @@ impl State {
     }
 
     fn load_more_detail(&mut self) {
-        if self.detail_more_loading || self.detail_loading {
+        if self.detail_more_loading || self.detail_loading || self.detail_error.is_some() {
             return;
         }
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
@@ -754,7 +799,7 @@ impl State {
                     .album(&id, offset)
                     .map(|p| (p.tracks, Vec::new(), p.album.total_tracks, p.raw_count)),
                 _ => api.artist_albums(&id, offset).map(|p| {
-                    let raw = p.items.len() as u32;
+                    let raw = p.raw_count;
                     (Vec::new(), p.items, p.total, raw)
                 }),
             };
@@ -767,7 +812,11 @@ impl State {
                 s.detail_more_loading = false;
                 match result {
                     Ok((tracks, albums, total, raw)) => {
-                        s.detail_next_offset = s.detail_next_offset.saturating_add(raw);
+                        let next_offset = next_detail_offset(s.detail_next_offset, raw);
+                        let stopped_empty = next_offset.is_none();
+                        if let Some(next) = next_offset {
+                            s.detail_next_offset = next;
+                        }
                         let fresh_tracks = tracks;
                         let mut fresh_albums = albums;
                         // Belt-and-braces dedupe (raw offsets should prevent
@@ -800,6 +849,16 @@ impl State {
                             }
                             None => {}
                         }
+                        if stopped_empty {
+                            // No raw progress: stop auto-pagination and surface
+                            // an explicit Retry instead of looping forever.
+                            s.detail_error = Some(
+                                "Spotify returned an empty page for the rest of this list."
+                                    .to_string(),
+                            );
+                        } else {
+                            s.detail_error = None;
+                        }
                         let uris: Vec<String> = match &s.detail {
                             Some(Detail::Playlist { tracks, .. })
                             | Some(Detail::Album { tracks, .. }) => {
@@ -809,11 +868,18 @@ impl State {
                         };
                         s.version += 1;
                         s.request_like_states(uris);
-                        if !s.detail_filter_input.text.trim().is_empty() {
+                        if !stopped_empty
+                            && !s.detail_filter_input.text.trim().is_empty()
+                            && s.detail_error.is_none()
+                        {
                             s.load_more_detail();
                         }
                     }
-                    Err(e) => s.status = Some(e),
+                    Err(e) => {
+                        s.detail_error = Some(e.clone());
+                        s.status = Some(e);
+                        s.version += 1;
+                    }
                 }
                 true
             });
@@ -954,4 +1020,16 @@ impl State {
     }
 
     // -- likes -------------------------------------------------------------------
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_detail_offset;
+
+    #[test]
+    fn empty_raw_pages_stop_pagination_progress() {
+        assert_eq!(next_detail_offset(0, 50), Some(50));
+        assert_eq!(next_detail_offset(50, 25), Some(75));
+        assert_eq!(next_detail_offset(75, 0), None);
+    }
 }

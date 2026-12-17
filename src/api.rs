@@ -13,6 +13,8 @@ pub struct Client {
     agent: ureq::Agent,
     /// This client's credential generation (adopted on each successful save).
     epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Permanently set when this client's credential is superseded/revoked.
+    revoked: Arc<std::sync::atomic::AtomicBool>,
     save_warning: Arc<std::sync::atomic::AtomicBool>,
     /// Backoff deadline from a 429 Retry-After so workers stop hammering Spotify.
     rate_limited_until: Arc<Mutex<Option<std::time::Instant>>>,
@@ -79,6 +81,7 @@ impl Client {
             token: Arc::new(Mutex::new(token)),
             agent: http_agent(),
             epoch: Arc::new(std::sync::atomic::AtomicU64::new(store::token_generation())),
+            revoked: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             save_warning: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             rate_limited_until: Arc::new(Mutex::new(None)),
         })
@@ -94,6 +97,29 @@ impl Client {
             .swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn signed_out_error() -> String {
+        "Your sign-in ended. Please sign in again.".to_string()
+    }
+
+    fn check_current_locked(&self) -> Result<(), String> {
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || self.epoch.load(std::sync::atomic::Ordering::SeqCst) != store::token_generation()
+        {
+            self.revoked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(Self::signed_out_error());
+        }
+        Ok(())
+    }
+
+    fn check_current(&self) -> Result<(), String> {
+        let _guard = self
+            .token
+            .lock()
+            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        self.check_current_locked()
+    }
+
     /// Current access token, refreshing first if expired (or within a minute of it).
     /// Serialized by the mutex: concurrent workers wait for the one hourly refresh.
     fn access_token(&self) -> Result<String, String> {
@@ -101,10 +127,25 @@ impl Client {
             .token
             .lock()
             .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        self.check_current_locked()?;
         if guard.refresh_needed() {
             self.refresh_locked(&mut guard)?;
         }
+        self.check_current_locked()?;
         Ok(guard.access.clone())
+    }
+
+    /// Force one refresh-token validation round-trip (used at startup even when
+    /// the profile is cached so a revoked token never installs a dead client).
+    pub(crate) fn validate_refresh_token(&self) -> Result<(), String> {
+        let mut guard = self
+            .token
+            .lock()
+            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        self.check_current_locked()?;
+        self.refresh_locked(&mut guard)?;
+        self.check_current_locked()?;
+        Ok(())
     }
 
     fn refresh_locked(&self, guard: &mut Token) -> Result<(), String> {
@@ -112,20 +153,33 @@ impl Client {
         // another client's save bumps the global generation, making this
         // writer stale even if it only STARTS refreshing afterwards.
         let epoch = self.epoch.load(std::sync::atomic::Ordering::SeqCst);
-        auth::refresh(&self.agent, guard)?;
-        match store::save_refresh_token_gen(&guard.client_id.clone(), &guard.refresh.clone(), epoch)
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst)
+            || epoch != store::token_generation()
         {
+            self.revoked
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(Self::signed_out_error());
+        }
+        // Refresh into a temporary copy so a stale/revoked client never keeps a
+        // partially-updated credential in its guard.
+        let mut next = guard.clone();
+        auth::refresh(&self.agent, &mut next)?;
+        match store::save_refresh_token_gen(&next.client_id, &next.refresh, epoch) {
             store::SaveOutcome::Saved(new_gen) => {
+                *guard = next;
                 self.adopt_epoch(new_gen);
                 self.save_warning
                     .store(false, std::sync::atomic::Ordering::SeqCst);
             }
             store::SaveOutcome::Stale => {
-                // Sign-out or another login superseded this client: stop it
-                // from issuing further API calls.
-                return Err("Your sign-in ended. Please sign in again.".to_string());
+                // Sign-out or another login superseded this client: permanently
+                // poison it so it can never issue another API call.
+                self.revoked
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return Err(Self::signed_out_error());
             }
             store::SaveOutcome::Failed => {
+                *guard = next;
                 self.save_warning
                     .store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -139,6 +193,7 @@ impl Client {
         path: &str,
         body: Option<&str>,
     ) -> Result<ureq::Response, String> {
+        self.check_current()?;
         if let Some(until) = *self
             .rate_limited_until
             .lock()
@@ -148,6 +203,7 @@ impl Client {
             return Err(RATE_LIMIT_MSG.to_string());
         }
         for attempt in 0..2 {
+            self.check_current()?;
             let access = self.access_token()?;
             let url = format!("https://api.spotify.com/v1{path}");
             let mut req = match method {
@@ -158,6 +214,7 @@ impl Client {
                 _ => unreachable!(),
             }
             .set("Authorization", &format!("Bearer {access}"));
+            self.check_current()?;
             let result = if let Some(body) = body {
                 req = req.set("Content-Type", "application/json");
                 req.send_string(body)
@@ -170,9 +227,12 @@ impl Client {
             };
             match result {
                 Ok(resp) => return Ok(resp),
-                Err(ureq::Error::Status(502 | 503, _)) if attempt == 0 => {
+                Err(ureq::Error::Status(502 | 503, _))
+                    if attempt == 0 && retryable_502_503(method, path) =>
+                {
                     // Spotify's player endpoints flake with 502s; one delayed retry
-                    // (we're on a worker thread) covers most of them.
+                    // (we're on a worker thread) covers most of them. Never retry
+                    // POST mutations (next/previous/queue-add/create/playlist add).
                     std::thread::sleep(Duration::from_millis(700));
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
@@ -343,7 +403,7 @@ impl Client {
         let album: AlbumSummary = self.get(&format!("/albums/{id}"))?;
         let page: Page<RawTrack> =
             self.get(&format!("/albums/{id}/tracks?limit=50&offset={offset}"))?;
-        let raw_count = page.items.len() as u32;
+        let raw_count = page.raw_count;
         let tracks = page
             .items
             .iter()
@@ -510,8 +570,14 @@ fn album_raw(album: &AlbumSummary) -> RawAlbum {
     }
 }
 
-const RATE_LIMIT_MSG: &str =
+pub(crate) const RATE_LIMIT_MSG: &str =
     "Spotify's request limit is reached \u{2014} cached data stays available; try again later.";
+
+/// One delayed retry on 502/503 is only safe for read-only requests and
+/// idempotent player transport calls; never for POST mutations.
+fn retryable_502_503(method: &str, path: &str) -> bool {
+    method == "GET" || (matches!(method, "PUT" | "DELETE") && path.starts_with("/me/player"))
+}
 
 fn spotify_error_message(detail: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(detail)
@@ -583,7 +649,19 @@ fn parse_iso_unix(iso: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::library_uris_path;
+    use super::{library_uris_path, retryable_502_503};
+
+    #[test]
+    fn only_safe_or_player_requests_retry_502_503() {
+        assert!(retryable_502_503("GET", "/me/player"));
+        assert!(retryable_502_503("GET", "/me/playlists"));
+        assert!(retryable_502_503("PUT", "/me/player/pause"));
+        assert!(retryable_502_503("DELETE", "/me/player/queue"));
+        assert!(!retryable_502_503("POST", "/me/player/next"));
+        assert!(!retryable_502_503("POST", "/me/player/queue?uri=x"));
+        assert!(!retryable_502_503("POST", "/me/playlists"));
+        assert!(!retryable_502_503("PUT", "/me/library?uris=x"));
+    }
 
     #[test]
     fn library_uris_are_query_encoded() {

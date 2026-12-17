@@ -183,7 +183,13 @@ impl State {
 
     pub fn add_to_queue(&mut self, uri: String) {
         if self.is_local_target() {
-            self.start_local_player();
+            if self.player_tx.is_none() {
+                self.status = Some(
+                    "Local player unavailable \u{2014} play something before adding to the queue."
+                        .to_string(),
+                );
+                return;
+            }
             self.local_cmd(PlayerCmd::AddToQueue(uri));
             return;
         }
@@ -208,7 +214,11 @@ impl State {
                 Ok(()) => {
                     s.status = Some(format!("Added to {playlist_name}"));
                     s.status_set_at = Some(Instant::now());
-                    let viewing = matches!(&s.detail, Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id);
+                    let viewing = s.page == crate::state::Page::Detail
+                        && matches!(
+                            &s.detail,
+                            Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id
+                        );
                     if viewing {
                         s.open_playlist(playlist_id.clone());
                     }
@@ -232,7 +242,11 @@ impl State {
                 }
                 match result {
                 Ok(()) => {
-                    let viewing = matches!(&s.detail, Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id);
+                    let viewing = s.page == crate::state::Page::Detail
+                        && matches!(
+                            &s.detail,
+                            Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id
+                        );
                     if viewing {
                         s.open_playlist(playlist_id.clone());
                     }

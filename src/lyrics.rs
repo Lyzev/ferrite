@@ -85,16 +85,44 @@ const LYRIC_OFFSET_LIMIT_MS: i32 = 10_000;
 
 /// Effective lyric delay: positive delays line highlighting/karaoke.
 fn lyric_offset_ms(s: &State) -> i64 {
-    let track_id = s
-        .playback
+    i64::from(s.settings.lyrics_offset_ms) + per_track_lyric_offset_ms(s)
+}
+
+/// Current playback track id used for per-track lyric delay. Deliberately does
+/// not fall back to `lyrics.track_id`: when nothing is playing that id is stale
+/// from the last track (especially after the lyrics panel was closed).
+fn active_lyric_track_id(s: &State) -> Option<&str> {
+    s.playback
         .track()
         .map(|t| t.id.as_str())
-        .or(s.lyrics.track_id.as_deref());
-    let per_track = track_id
-        .and_then(|id| s.settings.lyrics_track_offsets.get(id))
-        .copied()
-        .unwrap_or(0);
-    i64::from(s.settings.lyrics_offset_ms) + i64::from(per_track)
+        .filter(|id| !id.is_empty())
+}
+
+fn per_track_offset(
+    offsets: &std::collections::HashMap<String, i32>,
+    track_id: Option<&str>,
+) -> i64 {
+    let Some(id) = track_id else {
+        return 0;
+    };
+    i64::from(offsets.get(id).copied().unwrap_or(0))
+}
+
+fn per_track_lyric_offset_ms(s: &State) -> i64 {
+    per_track_offset(&s.settings.lyrics_track_offsets, active_lyric_track_id(s))
+}
+
+/// Carry layout-only lyrics state across a per-track reset so the rendered
+/// list keeps its measured viewport padding and, when centering is on,
+/// re-centers once the new track's lines arrive.
+fn carry_lyrics_layout(prev: &LyricsState, next: &mut LyricsState, center_active: bool) {
+    next.viewport_h.set(prev.viewport_h.get());
+    next.recenter_requested = prev.recenter_requested || center_active;
+}
+
+fn retry_remaining_secs(until: Option<Instant>, now: Instant) -> Option<u64> {
+    let remaining = until?.checked_duration_since(now)?;
+    Some(((remaining.as_millis() as u64).saturating_add(999) / 1000).max(1))
 }
 
 fn shift_lyric_time(pos: u64, offset: i64) -> u64 {
@@ -224,16 +252,21 @@ impl State {
             self.lyrics_chrome_deadline = None;
             return false;
         }
-        // Keep chrome up while an overlay/popover is open or the volume slider
-        // is being dragged, so controls never fade away under the pointer.
+        // Keep chrome up while an overlay/popover is open, the volume slider
+        // is being dragged, or keyboard focus sits inside the top/bottom
+        // chrome, so controls never fade away under the pointer or focus.
+        let keyboard_in_chrome =
+            tx.focus_within("lyrics-chrome") || tx.focus_within("lyrics-chrome-bottom");
         if self.popover.is_some()
+            || self.context_menu.is_some()
             || self.lyrics_timing_open
             || self.playback.volume_before_drag.is_some()
+            || keyboard_in_chrome
         {
-            let deadline = Instant::now() + LYRIC_CHROME_HIDE_DELAY;
-            self.lyrics_chrome_deadline = Some(deadline);
+            let was_hidden = self.lyrics_chrome_live.get() < 1.0;
+            self.hold_lyrics_chrome();
             tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
-            return false;
+            return was_hidden;
         }
         let Some(deadline) = self.lyrics_chrome_deadline else {
             return false;
@@ -268,7 +301,14 @@ impl State {
 
     /// Seek to a synced lyric line (also restarts the line when already active).
     pub fn seek_lyric(&mut self, index: usize) {
-        if !self.lyrics.synced {
+        if self.lyrics.status != LyricsStatus::Ready || !self.lyrics.synced {
+            return;
+        }
+        // Never seek using lines left over from a previous track.
+        let Some(track) = self.playback.track() else {
+            return;
+        };
+        if self.lyrics.track_id.as_deref() != Some(track.id.as_str()) {
             return;
         }
         let Some(line) = self.lyrics.lines.get(index) else {
@@ -376,8 +416,14 @@ impl State {
         self.playback
             .track()
             .map(|t| t.id.clone())
-            .or_else(|| self.lyrics.track_id.clone())
             .filter(|id| !id.is_empty())
+    }
+
+    /// Replace the lyrics state while preserving viewport padding/recenter
+    /// intent across per-track resets.
+    fn replace_lyrics(&mut self, mut next: LyricsState) {
+        carry_lyrics_layout(&self.lyrics, &mut next, self.settings.lyrics_center_active);
+        self.lyrics = next;
     }
 
     fn start_lyrics_fetch(&mut self, track: TrackRow) {
@@ -401,7 +447,7 @@ impl State {
         if let Some(doc) = sources::fresh_cached_lyrics(&track_id) {
             // Fresh cache hits render immediately without a Loading flash or
             // provider round-trip.
-            self.lyrics = LyricsState {
+            self.replace_lyrics(LyricsState {
                 open,
                 full,
                 track_id: Some(track_id),
@@ -411,19 +457,19 @@ impl State {
                 source: doc.source,
                 lines: doc.lines,
                 ..Default::default()
-            };
+            });
             self.version += 1;
             return;
         }
         // Switch to the new track right away (Loading state) instead of
         // holding the previous song on screen while the provider responds.
-        self.lyrics = LyricsState {
+        self.replace_lyrics(LyricsState {
             open,
             full,
             track_id: Some(track_id.clone()),
             status: LyricsStatus::Loading,
             ..Default::default()
-        };
+        });
         let track_id_for_landing = track_id.clone();
         let _ = rune::task::spawn("ferrite-lyrics", move || {
             let outcome = sources::load_lyrics(&track_id, &title, &artist, &album, duration_ms);
@@ -473,11 +519,11 @@ impl State {
         self.lyrics_seq += 1;
         let open = self.lyrics.open;
         let full = self.lyrics.full;
-        self.lyrics = LyricsState {
+        self.replace_lyrics(LyricsState {
             open,
             full,
             ..Default::default()
-        };
+        });
     }
 
     fn update_karaoke(&self) {
@@ -562,13 +608,16 @@ impl State {
                 // its metadata asynchronously. Switch the full-window stage to
                 // the new song immediately in its waiting state so the previous
                 // song never remains on screen while metadata/lyrics load.
-                self.lyrics = LyricsState {
+                // Bump the sequence so a fetch for the previous track can't land
+                // into this placeholder state and overwrite it.
+                self.lyrics_seq += 1;
+                self.replace_lyrics(LyricsState {
                     open,
                     full,
                     track_id: Some(track.id.clone()),
                     status: LyricsStatus::Idle,
                     ..Default::default()
-                };
+                });
             }
             return LyricsPoll {
                 changed: true,
@@ -650,23 +699,42 @@ fn message(title: &str, body: &str, t: &Theme) -> El {
     out
 }
 
-fn retry_button(t: &Theme) -> El {
-    el().key("lyrics-retry")
+fn retry_button(s: &State, t: &Theme) -> El {
+    let cooldown = retry_remaining_secs(s.lyrics.cooldown_until, Instant::now());
+    let mut b = el()
+        .key("lyrics-retry")
         .role("button")
-        .label("Retry lyrics")
-        .focusable(true)
-        .press_on_return()
         .focus_ring(2.0, 2.0, t.accent)
         .h(32.0)
         .px(12.0)
         .radius(8.0)
-        .fill(t.raised)
         .border(1.0, t.border)
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-        .on_press(|s: &mut State| s.retry_lyrics())
+        .center();
+    if let Some(secs) = cooldown {
+        b = b
+            .label(format!("Retry lyrics (available in {secs}s)"))
+            .help(format!(
+                "Lyrics service is cooling down; try again in {secs}s."
+            ))
+            .disabled(true)
+            .fill(t.raised)
+            .child(
+                text(format!("Retry in {secs}s"))
+                    .font(ty::ROW_TITLE)
+                    .color(t.text_faint),
+            );
+    } else {
+        b = b
+            .label("Retry lyrics")
+            .focusable(true)
+            .press_on_return()
+            .fill(t.raised)
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.hover)
+            .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
+            .on_press(|s: &mut State| s.retry_lyrics());
+    }
+    b
 }
 
 fn delay_button(
@@ -674,35 +742,53 @@ fn delay_button(
     label: &'static str,
     per_track: bool,
     action: Option<i32>,
+    enabled: bool,
     t: &Theme,
 ) -> El {
     let mut b = el()
         .key(key)
         .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
         .focus_ring(2.0, 2.0, t.accent)
         .h(32.0)
         .px(11.0)
         .radius(8.0)
         .border(1.0, t.border)
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text(label).font(ty::ROW_TITLE).color(t.text));
-    b = if action.is_none() {
-        b.fill(t.raised)
+        .center();
+    if enabled {
+        b = b
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .cursor(rune::Cursor::Pointer)
+            .hover(t.hover)
+            .child(text(label).font(ty::ROW_TITLE).color(t.text));
+        b = if action.is_none() {
+            b.fill(t.raised)
+        } else {
+            b.fill(t.bg)
+        };
+        b = b.on_press(move |s: &mut State| match action {
+            Some(delta) => s.adjust_lyric_delay(delta, per_track),
+            None => s.reset_lyric_delay(per_track),
+        });
     } else {
-        b.fill(t.bg)
-    };
-    b.on_press(move |s: &mut State| match action {
-        Some(delta) => s.adjust_lyric_delay(delta, per_track),
-        None => s.reset_lyric_delay(per_track),
-    })
+        b = b
+            .label(format!("{label} (unavailable)"))
+            .disabled(true)
+            .fill(t.raised)
+            .child(text(label).font(ty::ROW_TITLE).color(t.text_faint));
+    }
+    b
 }
 
-fn delay_section(title: &str, value_ms: i64, per_track: bool, prefix: &str, t: &Theme) -> El {
+fn delay_section(
+    title: &str,
+    value_ms: i64,
+    per_track: bool,
+    enabled: bool,
+    prefix: &str,
+    t: &Theme,
+) -> El {
     let mut controls = row().w_full().gap(6.0).center_y();
     for (label, delta) in [
         ("-0.5s", -500),
@@ -715,6 +801,7 @@ fn delay_section(title: &str, value_ms: i64, per_track: bool, prefix: &str, t: &
             label,
             per_track,
             Some(delta),
+            enabled,
             t,
         ));
     }
@@ -723,8 +810,14 @@ fn delay_section(title: &str, value_ms: i64, per_track: bool, prefix: &str, t: &
         "Reset",
         per_track,
         None,
+        enabled,
         t,
     ));
+    let value_color = if enabled {
+        t.text_secondary
+    } else {
+        t.text_faint
+    };
     col()
         .w_full()
         .gap(8.0)
@@ -736,7 +829,7 @@ fn delay_section(title: &str, value_ms: i64, per_track: bool, prefix: &str, t: &
                 .child(
                     text(format_delay(value_ms))
                         .font(ty::BODY.features(crate::theme::TIME_FEATURES))
-                        .color(t.text_secondary),
+                        .color(value_color),
                 ),
         )
         .child(controls)
@@ -751,21 +844,33 @@ pub(crate) fn timing_open_button(t: &Theme, size: f32) -> El {
 pub(crate) fn timing_dialog(s: &State, t: &Theme, layer: &mut Vec<El>) {
     let k = crate::theme::kit(t);
     let global = i64::from(s.settings.lyrics_offset_ms);
+    let has_track = active_lyric_track_id(s).is_some();
+    let track_delay = per_track_lyric_offset_ms(s);
     let mut body = col().w_full().gap(14.0).child(delay_section(
         "This track",
-        lyric_offset_ms(s),
+        track_delay,
         true,
+        has_track,
         "lyrics-delay-track",
         t,
     ));
-    if global != 0 {
+    if has_track && global != 0 {
         body = body.child(
             text(format!(
-                "Includes the default delay {}",
-                format_delay(global)
+                "Plus the default delay {} (effective {})",
+                format_delay(global),
+                format_delay(lyric_offset_ms(s))
             ))
             .font(ty::ROW_SECONDARY)
             .color(t.text_faint),
+        );
+    }
+    if !has_track {
+        body = body.child(
+            text("Play a track to set a per-track delay.")
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_faint)
+                .wrap(),
         );
     }
     body = body
@@ -774,6 +879,7 @@ pub(crate) fn timing_dialog(s: &State, t: &Theme, layer: &mut Vec<El>) {
             "Default for all tracks",
             global,
             false,
+            true,
             "lyrics-delay-global",
             t,
         ))
@@ -873,11 +979,29 @@ fn backdrop_layer(pixels: &rune::Pixels, t: &Theme, full: bool) -> El {
         )
 }
 
-fn lyrics_source(s: &State) -> &str {
-    if s.lyrics.source.is_empty() {
-        "LRCLIB"
+fn known_lyrics_source(status: LyricsStatus, source: &str) -> Option<&str> {
+    if status != LyricsStatus::Ready {
+        return None;
+    }
+    let source = source.trim();
+    (!source.is_empty()).then_some(source)
+}
+
+fn lyrics_source(s: &State) -> Option<&str> {
+    known_lyrics_source(s.lyrics.status, &s.lyrics.source)
+}
+
+fn lyric_vertical_padding(full: bool, center_active: bool, viewport_h: f32) -> (f32, f32) {
+    let (base_pt, base_pb, line_h): (f32, f32, f32) = if full {
+        (110.0, 140.0, 38.0)
     } else {
-        s.lyrics.source.as_str()
+        (96.0, 120.0, 30.0)
+    };
+    if center_active {
+        let center_pad = ((viewport_h - line_h) * 0.5).max(0.0);
+        (base_pt.max(center_pad), base_pb.max(center_pad))
+    } else {
+        (base_pt, base_pb)
     }
 }
 
@@ -1173,7 +1297,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
             "This track isn't in LRCLIB, NetEase Cloud Music, or Lyrics.ovh.",
             t,
         )
-        .child(retry_button(t)),
+        .child(retry_button(s, t)),
         LyricsStatus::Error => {
             let msg = s
                 .lyrics
@@ -1194,26 +1318,22 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                         .color(t.text_secondary)
                         .wrap(),
                 )
-                .child(retry_button(t))
+                .child(retry_button(s, t))
         }
         LyricsStatus::Ready => {
             if s.lyrics.instrumental {
                 return message("Instrumental", "No lyrics for this track.", t);
             }
-            let (text_font, gap, base_pt, base_pb): (rune::tok::TextStyle, f32, f32, f32) = if full
-            {
-                (ty::LYRIC_FULL, 16.0, 110.0, 140.0)
+            let (text_font, gap): (rune::tok::TextStyle, f32) = if full {
+                (ty::LYRIC_FULL, 16.0)
             } else {
-                (ty::LYRIC, 10.0, 96.0, 120.0)
+                (ty::LYRIC, 10.0)
             };
-            let (pt, pb) = if s.settings.lyrics_center_active {
-                let viewport_h = s.lyrics.viewport_h.get();
-                let line_h = if full { 38.0 } else { 30.0 };
-                let center_pad = ((viewport_h - line_h) * 0.5).max(0.0);
-                (base_pt.max(center_pad), base_pb.max(center_pad))
-            } else {
-                (base_pt, base_pb)
-            };
+            let (pt, pb) = lyric_vertical_padding(
+                full,
+                s.settings.lyrics_center_active,
+                s.lyrics.viewport_h.get(),
+            );
             let mut list = col().w_full().gap(gap).pt(pt).pb(pb);
             if !full {
                 list = list.px(20.0);
@@ -1249,6 +1369,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                                 line.text
                             ))
                             .focusable(true)
+                            .press_on_return()
                             .focus_ring(2.0, 2.0, t.accent)
                             .cursor(rune::Cursor::Pointer)
                             .on_press(move |s: &mut State, tx: &mut rune::Tx| {
@@ -1331,15 +1452,22 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                     }),
             );
             if !full {
-                let mut source_row = row().w_full().justify_center().center_y().gap(2.0).child(
-                    text(format!("Lyrics via {}", lyrics_source(s)))
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_faint),
-                );
-                if clickable && !s.lyrics.lines.is_empty() {
-                    source_row = source_row.child(timing_open_button(t, 26.0));
+                let source = lyrics_source(s);
+                let show_timing = clickable && !s.lyrics.lines.is_empty();
+                if source.is_some() || show_timing {
+                    let mut source_row = row().w_full().justify_center().center_y().gap(2.0);
+                    if let Some(source) = source {
+                        source_row = source_row.child(
+                            text(format!("Lyrics via {source}"))
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_faint),
+                        );
+                    }
+                    if show_timing {
+                        source_row = source_row.child(timing_open_button(t, 26.0));
+                    }
+                    body = body.child(row().w_full().py(6.0).child(source_row));
                 }
-                body = body.child(row().w_full().py(6.0).child(source_row));
             }
             body
         }
@@ -1415,14 +1543,16 @@ pub fn panel(s: &State, t: &Theme, layer: &mut Vec<El>, window_size: (f32, f32))
                     .truncate(),
             );
         }
-        left = left.child(
-            text(format!("Lyrics via {}", lyrics_source(s)))
-                .w_full()
-                .font(ty::ROW_SECONDARY)
-                .color(t.text_secondary)
-                .single_line()
-                .truncate(),
-        );
+        if let Some(source) = lyrics_source(s) {
+            left = left.child(
+                text(format!("Lyrics via {source}"))
+                    .w_full()
+                    .font(ty::ROW_SECONDARY)
+                    .color(t.text_secondary)
+                    .single_line()
+                    .truncate(),
+            );
+        }
         let mut right = row().gap(8.0).center_y().child(left);
         if s.lyrics.status == LyricsStatus::Ready
             && s.lyrics.synced
@@ -1587,9 +1717,12 @@ pub fn resize_handle(_s: &State, t: &Theme) -> El {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_delay, karaoke_chars_safe, karaoke_unit_color, next_lyric_clock, shift_lyric_time,
-        unshift_lyric_time,
+        LyricsState, LyricsStatus, carry_lyrics_layout, format_delay, karaoke_chars_safe,
+        karaoke_unit_color, known_lyrics_source, lyric_vertical_padding, next_lyric_clock,
+        per_track_offset, retry_remaining_secs, shift_lyric_time, unshift_lyric_time,
     };
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn karaoke_chars_restrict_to_simple_scripts() {
@@ -1648,5 +1781,75 @@ mod tests {
         assert_eq!(next_lyric_clock(40_000, 12_000, true), 12_000);
         // Paused playback follows the exact reported position.
         assert_eq!(next_lyric_clock(40_000, 12_000, false), 12_000);
+    }
+
+    #[test]
+    fn lyrics_state_reset_keeps_viewport_and_recenter_intent() {
+        let mut prev = LyricsState::default();
+        prev.viewport_h.set(720.0);
+        prev.scroll_locked = true;
+        let mut next = LyricsState::default();
+        carry_lyrics_layout(&prev, &mut next, false);
+        assert_eq!(next.viewport_h.get(), 720.0);
+        assert!(!next.recenter_requested);
+        assert!(!next.scroll_locked);
+
+        let mut next = LyricsState::default();
+        carry_lyrics_layout(&prev, &mut next, true);
+        assert_eq!(next.viewport_h.get(), 720.0);
+        assert!(next.recenter_requested);
+    }
+
+    #[test]
+    fn centered_active_lyric_pads_using_measured_viewport() {
+        let side = lyric_vertical_padding(false, false, 800.0);
+        assert_eq!(side, (96.0, 120.0));
+        let centered = lyric_vertical_padding(false, true, 800.0);
+        assert_eq!(centered, (385.0, 385.0));
+        // A short/unmeasured viewport falls back to the base padding.
+        assert_eq!(lyric_vertical_padding(true, true, 0.0), (110.0, 140.0));
+        assert_eq!(lyric_vertical_padding(true, false, 800.0), (110.0, 140.0));
+    }
+
+    #[test]
+    fn lyrics_source_requires_ready_status_and_nonempty_source() {
+        assert_eq!(
+            known_lyrics_source(LyricsStatus::Ready, "LRCLIB"),
+            Some("LRCLIB")
+        );
+        assert_eq!(
+            known_lyrics_source(LyricsStatus::Ready, "  NetEase Cloud Music  "),
+            Some("NetEase Cloud Music")
+        );
+        assert_eq!(known_lyrics_source(LyricsStatus::Ready, ""), None);
+        assert_eq!(known_lyrics_source(LyricsStatus::Loading, "LRCLIB"), None);
+        assert_eq!(known_lyrics_source(LyricsStatus::Error, "LRCLIB"), None);
+    }
+
+    #[test]
+    fn retry_cooldown_is_disabled_until_deadline() {
+        let now = Instant::now();
+        assert_eq!(retry_remaining_secs(None, now), None);
+        assert_eq!(
+            retry_remaining_secs(Some(now + Duration::from_millis(1_200)), now),
+            Some(2)
+        );
+        assert_eq!(
+            retry_remaining_secs(Some(now + Duration::from_secs(5)), now),
+            Some(5)
+        );
+        assert_eq!(
+            retry_remaining_secs(Some(now - Duration::from_secs(1)), now),
+            None
+        );
+    }
+
+    #[test]
+    fn per_track_delay_requires_a_playing_track_id() {
+        let mut offsets = HashMap::new();
+        offsets.insert("track-a".to_string(), 250);
+        assert_eq!(per_track_offset(&offsets, Some("track-a")), 250);
+        assert_eq!(per_track_offset(&offsets, Some("track-b")), 0);
+        assert_eq!(per_track_offset(&offsets, None), 0);
     }
 }
