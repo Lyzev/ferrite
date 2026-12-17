@@ -25,6 +25,12 @@ pub struct Settings {
     /// Frameless window that still supports dragging and resizing.
     #[serde(default)]
     pub borderless: bool,
+    /// Register Ferrite to start automatically at login / system startup.
+    #[serde(default)]
+    pub launch_at_login: bool,
+    /// Keep Ferrite running in the system tray when the window is closed.
+    #[serde(default)]
+    pub run_in_background: bool,
     /// Persistent Spotify Connect device id (stable across launches so phones remember us).
     #[serde(default)]
     pub device_id: Option<String>,
@@ -134,6 +140,8 @@ impl Default for Settings {
             force_dark: false,
             fullscreen: false,
             borderless: false,
+            launch_at_login: false,
+            run_in_background: false,
             device_id: None,
             volume: default_volume(),
             bitrate: default_bitrate(),

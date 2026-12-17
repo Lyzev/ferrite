@@ -80,7 +80,9 @@ fn main() {
         .full_screen(startup_fullscreen)
         .color_scheme(rune::ColorScheme::System)
         .media_keys()
-        .on_key_capture(keys::handle_key_capture);
+        .on_key_capture(keys::handle_key_capture)
+        .keep_running()
+        .on_close(state::on_close);
     let handle = app.handle();
     let init_handle = handle.clone();
     app.init(move || State::new(init_handle))

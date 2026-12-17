@@ -125,6 +125,62 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                     col()
                         .grow(1.0)
                         .gap(2.0)
+                        .child(text("Launch at login").font(ty::BODY).color(t.text))
+                        .child(
+                            text("Start Ferrite automatically when you sign in")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    rune_kit::Switch::new(s.settings.launch_at_login)
+                        .flat()
+                        .label("Launch at login")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_launch_at_login(!s.settings.launch_at_login);
+                        })
+                        .build(&k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text("Run in background when closed")
+                                .font(ty::BODY)
+                                .color(t.text),
+                        )
+                        .child(
+                            text("Keep playing and hide to the system tray when the window is closed")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    rune_kit::Switch::new(s.settings.run_in_background)
+                        .flat()
+                        .label("Run in background when closed")
+                        .hide_label()
+                        .on_toggle(|s: &mut State| {
+                            s.set_run_in_background(!s.settings.run_in_background);
+                        })
+                        .build(&k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
                         .child(text("Fullscreen").font(ty::BODY).color(t.text))
                         .child(
                             text("Borderless full-screen window (F11 toggles anytime)")
