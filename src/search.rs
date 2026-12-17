@@ -74,6 +74,80 @@ fn section_head(title: &str, shown: usize, total: u32, t: &Theme) -> El {
     head
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TopResult {
+    None,
+    Artist,
+    Track,
+}
+
+/// In the All view, the top result is the first artist, else the first track.
+fn top_result_kind(filter: u8, results: &crate::model::SearchResults) -> TopResult {
+    if filter != 0 {
+        TopResult::None
+    } else if !results.artists.is_empty() {
+        TopResult::Artist
+    } else if !results.tracks.is_empty() {
+        TopResult::Track
+    } else {
+        TopResult::None
+    }
+}
+
+/// In All view each section shows a preview; a single-type filter shows all loaded rows.
+fn preview_cap(filter: u8, total_len: usize, preview: usize) -> usize {
+    if filter == 0 {
+        total_len.min(preview)
+    } else {
+        total_len
+    }
+}
+
+/// Show an All-view "See all" button when rows remain either in loaded results or
+/// un-fetched pages (server-consumed count below total).
+fn see_all_visible(
+    filter: u8,
+    total_remaining: u32,
+    shown: usize,
+    consumed: u32,
+    total: u32,
+) -> bool {
+    filter == 0 && (total_remaining > shown as u32 || consumed < total)
+}
+
+/// Whether a single-type filter should offer "Show more results".
+fn search_has_more(
+    query_matches: bool,
+    has_error: bool,
+    filter: u8,
+    consumed: u32,
+    results: &crate::model::SearchResults,
+) -> bool {
+    query_matches
+        && !has_error
+        && match filter {
+            1 => consumed < results.tracks_total,
+            2 => consumed < results.albums_total,
+            3 => consumed < results.artists_total,
+            4 => consumed < results.playlists_total,
+            _ => false,
+        }
+}
+
+/// Empty-state title/plural label when the active type has no results.
+fn search_filter_empty(
+    filter: u8,
+    results: &crate::model::SearchResults,
+) -> Option<(&'static str, &'static str)> {
+    match filter {
+        1 if results.tracks.is_empty() => Some(("No tracks found", "tracks")),
+        2 if results.albums.is_empty() => Some(("No albums found", "albums")),
+        3 if results.artists.is_empty() => Some(("No artists found", "artists")),
+        4 if results.playlists.is_empty() => Some(("No playlists found", "playlists")),
+        _ => None,
+    }
+}
+
 pub fn search_page(s: &State, t: &Theme) -> El {
     let query = s.search_input.text.trim().to_string();
     let mut field_row = row().w_full().gap(8.0).center_y().child(
@@ -234,20 +308,8 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         ));
     }
 
-    let filter_empty = match filter {
-        1 => r.tracks.is_empty(),
-        2 => r.albums.is_empty(),
-        3 => r.artists.is_empty(),
-        4 => r.playlists.is_empty(),
-        _ => false,
-    };
-    if filter_empty {
-        let (title, label) = match filter {
-            1 => ("No tracks found", "tracks"),
-            2 => ("No albums found", "albums"),
-            3 => ("No artists found", "artists"),
-            _ => ("No playlists found", "playlists"),
-        };
+    let filter_empty = search_filter_empty(filter, r);
+    if let Some((title, label)) = filter_empty {
         return body.child(widgets::empty_block(
             title,
             &format!("No {label} matched \u{201c}{query}\u{201d}."),
@@ -263,16 +325,10 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         });
-    let cap = |total_len: usize, preview: usize| {
-        if filter == 0 {
-            total_len.min(preview)
-        } else {
-            total_len
-        }
-    };
     // The Top result item is excluded from its own section below (no duplicates).
-    let top_is_artist = filter == 0 && !r.artists.is_empty();
-    let top_is_track = filter == 0 && !top_is_artist && !r.tracks.is_empty();
+    let top_kind = top_result_kind(filter, r);
+    let top_is_artist = top_kind == TopResult::Artist;
+    let top_is_track = top_kind == TopResult::Track;
     // Server-consumed basis: loaded.len() loses null-dropped rows, so comparing
     // totals to it loops forever at the tail. Each result type tracks its own
     // page-start offset, so consumed = offset + page limit (10) per type.
@@ -315,7 +371,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
 
     if (filter == 0 || filter == 1) && r.tracks.len() > track_start {
         let remaining = r.tracks.len() - track_start;
-        let shown = cap(remaining, 5);
+        let shown = preview_cap(filter, remaining, 5);
         let total_remaining = r.tracks_total.saturating_sub(track_start as u32);
         sections = sections
             .child(section_head("Tracks", shown, total_remaining, t))
@@ -330,8 +386,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 false,
                 "search-tracks",
             ));
-        if filter == 0 && (total_remaining > shown as u32 || s.search_consumed(1) < r.tracks_total)
-        {
+        if see_all_visible(
+            filter,
+            total_remaining,
+            shown,
+            s.search_consumed(1),
+            r.tracks_total,
+        ) {
             sections = sections.child(see_all_button(
                 "search-seeall-tracks",
                 "See all tracks".to_string(),
@@ -342,7 +403,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
     if (filter == 0 || filter == 3) && r.artists.len() > artist_start {
         let remaining = r.artists.len() - artist_start;
-        let shown = cap(remaining, 3);
+        let shown = preview_cap(filter, remaining, 3);
         let total_remaining = r.artists_total.saturating_sub(artist_start as u32);
         let mut col_artists =
             col()
@@ -357,8 +418,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_artists);
-        if filter == 0 && (total_remaining > shown as u32 || s.search_consumed(3) < r.artists_total)
-        {
+        if see_all_visible(
+            filter,
+            total_remaining,
+            shown,
+            s.search_consumed(3),
+            r.artists_total,
+        ) {
             sections = sections.child(see_all_button(
                 "search-seeall-artists",
                 "See all artists".to_string(),
@@ -368,7 +434,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         }
     }
     if (filter == 0 || filter == 2) && !r.albums.is_empty() {
-        let shown = cap(r.albums.len(), 3);
+        let shown = preview_cap(filter, r.albums.len(), 3);
         let mut col_albums =
             col()
                 .w_full()
@@ -390,7 +456,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_albums);
-        if filter == 0 && (r.albums_total > shown as u32 || s.search_consumed(2) < r.albums_total) {
+        if see_all_visible(
+            filter,
+            r.albums_total,
+            shown,
+            s.search_consumed(2),
+            r.albums_total,
+        ) {
             sections = sections.child(see_all_button(
                 "search-seeall-albums",
                 "See all albums".to_string(),
@@ -400,7 +472,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         }
     }
     if (filter == 0 || filter == 4) && !r.playlists.is_empty() {
-        let shown = cap(r.playlists.len(), 3);
+        let shown = preview_cap(filter, r.playlists.len(), 3);
         let mut col_playlists =
             col()
                 .w_full()
@@ -422,9 +494,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             );
         }
         sections = sections.child(col_playlists);
-        if filter == 0
-            && (r.playlists_total > shown as u32 || s.search_consumed(4) < r.playlists_total)
-        {
+        if see_all_visible(
+            filter,
+            r.playlists_total,
+            shown,
+            s.search_consumed(4),
+            r.playlists_total,
+        ) {
             sections = sections.child(see_all_button(
                 "search-seeall-playlists",
                 "See all playlists".to_string(),
@@ -438,15 +514,13 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     // per-section "See all" buttons above are the way deeper.
 
     let consumed = s.search_consumed(filter);
-    let has_more = s.search_results_query == s.search_query
-        && s.search_error.is_none()
-        && match filter {
-            1 => consumed < r.tracks_total,
-            2 => consumed < r.albums_total,
-            3 => consumed < r.artists_total,
-            4 => consumed < r.playlists_total,
-            _ => false,
-        };
+    let has_more = search_has_more(
+        s.search_results_query == s.search_query,
+        s.search_error.is_some(),
+        filter,
+        consumed,
+        r,
+    );
     if has_more {
         let mut more = el()
             .key("search-more")
@@ -479,4 +553,143 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
 
     body.child(sections.scroll_bar_styled(crate::theme::scroll_style(t)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        TopResult, preview_cap, search_filter_empty, search_has_more, see_all_visible,
+        top_result_kind,
+    };
+    use crate::model::{ArtistSummary, SearchResults, TrackRow};
+
+    fn track(id: &str) -> TrackRow {
+        TrackRow {
+            id: id.to_string(),
+            uri: format!("spotify:track:{id}"),
+            title: id.to_string(),
+            artist: String::new(),
+            album_title: String::new(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms: 0,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        }
+    }
+
+    fn artist(id: &str) -> ArtistSummary {
+        ArtistSummary {
+            id: id.to_string(),
+            name: id.to_string(),
+            images: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preview_cap_limits_only_all_view() {
+        assert_eq!(preview_cap(0, 10, 5), 5);
+        assert_eq!(preview_cap(0, 2, 5), 2);
+        assert_eq!(preview_cap(0, 0, 5), 0);
+        assert_eq!(preview_cap(1, 10, 5), 10);
+        assert_eq!(preview_cap(2, 10, 3), 10);
+        assert_eq!(preview_cap(4, 0, 3), 0);
+    }
+
+    #[test]
+    fn top_result_prefers_artist_and_only_applies_to_all_view() {
+        let mut results = SearchResults::default();
+        assert_eq!(top_result_kind(0, &results), TopResult::None);
+        results.tracks.push(track("t1"));
+        assert_eq!(top_result_kind(0, &results), TopResult::Track);
+        assert_eq!(top_result_kind(1, &results), TopResult::None);
+        results.artists.push(artist("a1"));
+        assert_eq!(top_result_kind(0, &results), TopResult::Artist);
+        assert_eq!(top_result_kind(3, &results), TopResult::None);
+    }
+
+    #[test]
+    fn see_all_button_visibility_tracks_loaded_and_consumed_edges() {
+        // Only All view shows the per-section button.
+        assert!(!see_all_visible(1, 10, 1, 0, 10));
+        assert!(!see_all_visible(0, 10, 10, 10, 5));
+        // More loaded rows than previewed.
+        assert!(see_all_visible(0, 10, 5, 10, 10));
+        // Loaded rows fit preview but server has more un-fetched pages.
+        assert!(see_all_visible(0, 3, 3, 10, 20));
+        // Fully consumed and previewed -> hidden.
+        assert!(!see_all_visible(0, 3, 3, 20, 20));
+        assert!(!see_all_visible(0, 3, 3, 21, 20));
+        // Tail edge: total_remaining can be less than shown when top row excluded.
+        assert!(see_all_visible(0, 0, 1, 0, 1));
+        assert!(see_all_visible(0, u32::MAX, 0, 10, u32::MAX));
+    }
+
+    #[test]
+    fn search_has_more_enforces_filter_query_and_consumed_edges() {
+        let mut results = SearchResults::default();
+        assert!(!search_has_more(true, false, 1, 0, &results));
+        results.tracks_total = 10;
+        results.albums_total = 20;
+        results.artists_total = 30;
+        results.playlists_total = 40;
+        assert!(search_has_more(true, false, 1, 0, &results));
+        assert!(search_has_more(true, false, 1, 9, &results));
+        assert!(!search_has_more(true, false, 1, 10, &results));
+        assert!(!search_has_more(true, false, 1, 11, &results));
+        assert!(search_has_more(true, false, 2, 19, &results));
+        assert!(search_has_more(true, false, 3, 29, &results));
+        assert!(search_has_more(true, false, 4, 39, &results));
+        // All/filter-none has no single-type pager.
+        assert!(!search_has_more(true, false, 0, 0, &results));
+        assert!(!search_has_more(true, false, 5, 0, &results));
+        // Stale query or surfaced error suppresses Show more.
+        assert!(!search_has_more(false, false, 1, 0, &results));
+        assert!(!search_has_more(true, true, 1, 0, &results));
+        // Saturated consumed cannot wrap around to "more".
+        assert!(search_has_more(
+            true,
+            false,
+            1,
+            u32::MAX - 1,
+            &SearchResults {
+                tracks_total: u32::MAX,
+                ..SearchResults::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn filter_empty_state_matches_active_type_only() {
+        let empty = SearchResults::default();
+        assert_eq!(search_filter_empty(0, &empty), None);
+        assert_eq!(
+            search_filter_empty(1, &empty),
+            Some(("No tracks found", "tracks"))
+        );
+        assert_eq!(
+            search_filter_empty(2, &empty),
+            Some(("No albums found", "albums"))
+        );
+        assert_eq!(
+            search_filter_empty(3, &empty),
+            Some(("No artists found", "artists"))
+        );
+        assert_eq!(
+            search_filter_empty(4, &empty),
+            Some(("No playlists found", "playlists"))
+        );
+        assert_eq!(search_filter_empty(9, &empty), None);
+
+        let with_track = SearchResults {
+            tracks: vec![track("t1")],
+            ..SearchResults::default()
+        };
+        assert_eq!(search_filter_empty(1, &with_track), None);
+        // Other empty types still report their own empty state.
+        assert_eq!(
+            search_filter_empty(2, &with_track),
+            Some(("No albums found", "albums"))
+        );
+    }
 }
