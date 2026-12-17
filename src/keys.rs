@@ -227,4 +227,52 @@ mod tests {
         assert!(!plain_shortcut_mods(&text_event("n", Mods::CMD)));
         assert!(!plain_shortcut_mods(&text_event("n", Mods::LOGO)));
     }
+
+    #[test]
+    fn plain_shortcut_mods_exhaustive_over_all_modifier_combinations() {
+        for bits in 0u8..32 {
+            let mods = Mods {
+                shift: bits & 1 != 0,
+                ctrl: bits & 2 != 0,
+                alt: bits & 4 != 0,
+                cmd: bits & 8 != 0,
+                logo: bits & 16 != 0,
+            };
+            let expected = bits & !1 == 0;
+            assert_eq!(
+                plain_shortcut_mods(&text_event("n", mods)),
+                expected,
+                "bits {bits:05b}"
+            );
+            assert_eq!(
+                plain_shortcut_mods(&text_event(" ", mods)),
+                expected,
+                "space bits {bits:05b}"
+            );
+            assert_eq!(
+                plain_shortcut_mods(&KeyEvent {
+                    key: Key::Escape,
+                    mods,
+                }),
+                expected,
+                "escape bits {bits:05b}"
+            );
+            assert_eq!(
+                plain_shortcut_mods(&KeyEvent {
+                    key: Key::Left,
+                    mods,
+                }),
+                expected,
+                "left bits {bits:05b}"
+            );
+        }
+        assert!(plain_shortcut_mods(&KeyEvent {
+            key: Key::Function(11),
+            mods: Mods::SHIFT,
+        }));
+        assert!(!plain_shortcut_mods(&KeyEvent {
+            key: Key::Function(11),
+            mods: Mods::SHIFT | Mods::ALT,
+        }));
+    }
 }

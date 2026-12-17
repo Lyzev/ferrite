@@ -987,7 +987,7 @@ fn product_label(product: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::SHORTCUTS;
+    use super::{SHORTCUTS, product_label};
 
     #[test]
     fn shortcut_list_documents_back_escape_fullscreen_and_filter_search() {
@@ -1002,5 +1002,63 @@ mod tests {
         assert!(find("Alt+Left").is_some_and(|d| d.contains("Back")));
         assert!(find("Ctrl/Cmd+F").is_some_and(|d| d.contains("filter") && d.contains("Search")));
         assert!(find("/").is_some_and(|d| d.contains("Search")));
+    }
+
+    #[test]
+    fn shortcut_list_entries_are_unique_and_trimmed() {
+        use std::collections::HashSet;
+
+        let mut keys = HashSet::new();
+        for &(key, desc) in SHORTCUTS {
+            assert!(!key.is_empty(), "empty shortcut key");
+            assert_eq!(key.trim(), key, "untrimmed shortcut key {key:?}");
+            assert!(!desc.is_empty(), "empty description for {key:?}");
+            assert_eq!(desc.trim(), desc, "untrimmed description for {key:?}");
+            assert!(keys.insert(key), "duplicate shortcut key {key:?}");
+        }
+        let required = [
+            "Space",
+            "Enter",
+            "N / P",
+            "S",
+            "R",
+            "L",
+            "/",
+            "Ctrl/Cmd+F",
+            "Alt+Left",
+            "Esc",
+            "F11",
+            "Media keys",
+        ];
+        for key in required {
+            assert!(keys.contains(key), "missing shortcut {key:?}");
+        }
+    }
+
+    #[test]
+    fn product_label_maps_known_products_and_preserves_unknowns() {
+        assert_eq!(product_label(""), "Spotify account");
+        assert_eq!(product_label("premium"), "Premium account");
+        assert_eq!(product_label("free"), "Free account");
+
+        for other in [
+            "Premium",
+            "FREE",
+            "premium ",
+            " premium",
+            "open",
+            "premium\u{00a0}",
+            "\u{e9}premium",
+            "unknown-product",
+        ] {
+            assert_eq!(product_label(other), other, "input {other:?}");
+        }
+
+        for known in ["premium", "free", ""] {
+            let prefixed = format!("x{known}");
+            assert_eq!(product_label(&prefixed), prefixed);
+            let suffixed = format!("{known}x");
+            assert_eq!(product_label(&suffixed), suffixed);
+        }
     }
 }
