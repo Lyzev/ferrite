@@ -115,6 +115,19 @@ impl State {
         self.restart_at = Some(self.restart_at.map_or(at, |old| old.max(at)));
     }
 
+    /// Apply loudness-normalisation changes to the live local player without
+    /// rebuilding it, so toggling the setting never interrupts playback.
+    pub fn apply_normalisation(&mut self) {
+        if self.player_tx.is_none() {
+            return;
+        }
+        self.local_cmd(PlayerCmd::SetNormalisation {
+            normalisation: self.settings.normalisation,
+            normalisation_type: self.settings.normalisation_type.clone(),
+            normalisation_pregain_db: self.settings.normalisation_pregain_db,
+        });
+    }
+
     pub fn restart_player_with_settings(&mut self) {
         // While playing on a remote device the local thread is paused/idle:
         // rebuilding it now could resurrect local playback. Settings persist

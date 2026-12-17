@@ -178,10 +178,10 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 }
                 s.settings.normalisation_type = kind.to_string();
                 crate::store::save_settings(&s.settings.clone());
-                // While normalization is off the choice just persists for
-                // next time; no audible change, so no player rebuild.
+                // Live update the running player (a no-op while normalization
+                // is off; the choice just persists for next time).
                 if s.settings.normalisation {
-                    s.schedule_player_restart();
+                    s.apply_normalisation();
                 }
             })
     };
@@ -227,7 +227,7 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                     s.settings.normalisation_pregain_db = v.clamp(-12.0, 12.0) as f64;
                     if done {
                         crate::store::save_settings(&s.settings.clone());
-                        s.schedule_player_restart();
+                        s.apply_normalisation();
                     }
                 })
                 .build(&k),
@@ -238,7 +238,6 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
                 .color(t.text_secondary)
                 .w(56.0),
         );
-    let local = s.is_local_target();
     let audio = col()
         .gap(12.0)
         .padding(16.0)
@@ -308,16 +307,14 @@ pub fn settings_page(s: &State, t: &Theme) -> El {
             |s: &mut State| {
                 s.settings.normalisation = !s.settings.normalisation;
                 crate::store::save_settings(&s.settings.clone());
-                s.schedule_player_restart();
+                s.apply_normalisation();
             },
         ))
         .child(type_row)
         .child(slider_row)
         .child(
-            text(if local && (s.playback.is_playing() || s.playback.play_pending == Some(true)) {
-                "Applies to local playback; the player rebuilds and playback resumes at the current position (brief interruption)."
-            } else if local {
-                "Applies to local playback; the player rebuilds once and stays paused at the current position."
+            text(if s.is_local_target() {
+                "Applies to local playback immediately, without interrupting the current track."
             } else {
                 "Applies when playing on this computer; you\u{2019}re currently on another device, so nothing audible changes here."
             })

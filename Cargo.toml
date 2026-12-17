@@ -28,6 +28,12 @@ async-io = "2"
 
 # Cargo does not inherit patches from dependencies: copy Rune's block verbatim,
 # same git URL and rev as the `rune` dependency above. Bump all revs together.
+[patch."https://github.com/librespot-org/librespot"]
+# Local copy of librespot-playback with a tiny patch: expose live updates of
+# loudness-normalisation settings on an existing Player, so toggling them no
+# longer tears down Spirc (which caused seconds of silence on every change).
+librespot-playback = { path = "vendor/librespot-playback" }
+
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
 sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "644175a1bf67b195dac92748c28f3b40f967ab30" }
