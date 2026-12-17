@@ -32,6 +32,7 @@ impl State {
                     | PlayerEvt::Volume(_)
                     | PlayerEvt::QueueChanged(_)
                     | PlayerEvt::Failed(..)
+                    | PlayerEvt::SessionInactive
             )
         {
             return;
@@ -40,6 +41,13 @@ impl State {
             PlayerEvt::TrackStarted(uri, seq) => {
                 if seq != self.playback.load_seq {
                     return;
+                }
+                if self
+                    .status
+                    .as_deref()
+                    .is_some_and(|st| st.starts_with("Playback moved"))
+                {
+                    self.status = None;
                 }
                 let restore_controls = self.playback.restore_controls.take();
                 let wanted_opt = self.playback.pending_wanted_context.clone();
@@ -291,6 +299,12 @@ impl State {
                 } else {
                     self.queue_loading = false;
                 }
+            }
+            PlayerEvt::SessionInactive => {
+                self.status = Some(
+                    "Playback moved to another device \u{2014} press play or skip to take back over on this computer."
+                        .to_string(),
+                );
             }
             PlayerEvt::Ready => {
                 self.playback.player_built = true;

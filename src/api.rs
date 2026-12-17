@@ -463,8 +463,7 @@ impl Client {
         if uris.is_empty() {
             return Ok(Vec::new());
         }
-        let joined = uris.join(",");
-        self.get(&format!("/me/library/contains?uris={joined}"))
+        self.get(&library_uris_path("/me/library/contains", uris))
     }
 
     pub fn add_to_playlist(&self, playlist_id: &str, uris: &[String]) -> Result<(), String> {
@@ -490,14 +489,17 @@ impl Client {
     }
 
     pub fn library_save(&self, uris: &[String]) -> Result<(), String> {
-        let body = serde_json::json!({ "uris": uris }).to_string();
-        self.send("PUT", "/me/library", Some(body))
+        self.send("PUT", &library_uris_path("/me/library", uris), None)
     }
 
     pub fn library_remove(&self, uris: &[String]) -> Result<(), String> {
-        let body = serde_json::json!({ "uris": uris }).to_string();
-        self.send("DELETE", "/me/library", Some(body))
+        self.send("DELETE", &library_uris_path("/me/library", uris), None)
     }
+}
+
+/// Library save/remove/contains all take `uris` as a comma-separated query parameter.
+fn library_uris_path(path: &str, uris: &[String]) -> String {
+    format!("{path}?uris={}", auth::form_encode(&uris.join(",")))
 }
 
 fn album_raw(album: &AlbumSummary) -> RawAlbum {
@@ -577,4 +579,21 @@ fn parse_iso_unix(iso: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::library_uris_path;
+
+    #[test]
+    fn library_uris_are_query_encoded() {
+        let uris = vec![
+            "spotify:track:7a3LWj5xSFhFRYmztS8wgK".to_string(),
+            "spotify:track:4cOdK2wGLETKBW3PvgPWqT".to_string(),
+        ];
+        assert_eq!(
+            library_uris_path("/me/library", &uris),
+            "/me/library?uris=spotify%3Atrack%3A7a3LWj5xSFhFRYmztS8wgK%2Cspotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT"
+        );
+    }
 }
