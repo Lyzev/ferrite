@@ -172,6 +172,7 @@ pub struct State {
     pub device_name_input: TextEdit,
     pub search_input: TextEdit,
     pub liked_filter_input: TextEdit,
+    pub detail_filter_input: TextEdit,
     pub eq_name_input: TextEdit,
     pub show_create_playlist: bool,
     pub new_playlist_name: TextEdit,
@@ -189,6 +190,7 @@ pub struct State {
     /// every row (and its strings) just to hand closures an owned snapshot.
     pub track_snap: std::cell::RefCell<TrackSnap>,
     pub liked_filter_snap: std::cell::RefCell<LikedFilterSnap>,
+    pub detail_filter_snap: std::cell::RefCell<LikedFilterSnap>,
     pub liked_snap: std::cell::RefCell<LikedSnap>,
     /// Bumped at every Liked-list mutation; snapshot-cache key (the global
     /// `version` also bumps on unrelated changes and would re-clone needlessly).
@@ -253,6 +255,8 @@ pub struct State {
     pub focused_row: Option<FocusedRow>,
     pub version: u64,
     pub art: ArtStore,
+    /// Decoded Ferrite app icon for the sidebar/login logo.
+    pub app_icon: Option<rune::Image>,
     api: Option<Arc<Client>>,
     handle: Option<AppHandle<State>>,
     pub(crate) seq: u64,
@@ -352,6 +356,7 @@ impl State {
             client_id_input: TextEdit::new(&client_id),
             search_input: TextEdit::new(""),
             liked_filter_input: TextEdit::new(""),
+            detail_filter_input: TextEdit::new(""),
             eq_name_input: TextEdit::new(""),
             show_create_playlist: false,
             new_playlist_name: TextEdit::new(""),
@@ -366,6 +371,7 @@ impl State {
             liked: Vec::new(),
             track_snap: std::cell::RefCell::new(None),
             liked_filter_snap: std::cell::RefCell::new(None),
+            detail_filter_snap: std::cell::RefCell::new(None),
             liked_snap: std::cell::RefCell::new(None),
             liked_gen: 0,
             detail_gen: 0,
@@ -415,6 +421,7 @@ impl State {
             focused_row: None,
             version: 0,
             art: ArtStore::default(),
+            app_icon: None,
             settings,
             api: None,
             handle: Some(handle),
@@ -490,7 +497,10 @@ impl State {
 
     pub fn attach_setup(&mut self, waker: rune::Waker) {
         self.search.set_waker(waker.clone());
-        self.art.attach_cache(rune::ImageCache::new(waker));
+        let cache = rune::ImageCache::new(waker);
+        self.app_icon =
+            Some(cache.load_scaled(include_bytes!("../assets/ferrite.png").to_vec(), 56.0, 2.0));
+        self.art.attach_cache(cache);
         let _ = rune::task::spawn("ferrite-cache-prune", store::prune_cache);
     }
 
@@ -619,6 +629,36 @@ impl State {
             }
         };
         *self.liked_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
+        data
+    }
+
+    pub fn detail_filtered_indices(
+        &self,
+        tracks: &[TrackRow],
+        query: &str,
+    ) -> std::sync::Arc<[u32]> {
+        let key = (
+            query.to_string(),
+            self.detail_gen,
+            tracks.as_ptr() as usize,
+            tracks.len(),
+        );
+        if let Some((q, v, p, l, data)) = &*self.detail_filter_snap.borrow()
+            && q == &key.0
+            && *v == key.1
+            && *p == key.2
+            && *l == key.3
+        {
+            return data.clone();
+        }
+        let data: std::sync::Arc<[u32]> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| crate::model::track_matches_query(t, query))
+            .map(|(i, _)| i as u32)
+            .collect::<Vec<_>>()
+            .into();
+        *self.detail_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
         data
     }
 
@@ -942,6 +982,8 @@ impl State {
         self.liked_total = 0;
         self.search_input = TextEdit::new("");
         self.liked_filter_input = TextEdit::new("");
+        self.detail_filter_input = TextEdit::new("");
+        self.detail_filter_snap.borrow_mut().take();
         self.home_recent_expanded = false;
         self.home_top_expanded = false;
         self.home_artists_expanded = false;

@@ -33,6 +33,20 @@ pub fn root(s: &State, cx: &mut Cx<State>) -> El {
     rune_kit::root(body, layer)
 }
 
+fn app_icon_el(s: &State, size: f32, t: &Theme) -> El {
+    let radius = size * 0.21875;
+    let mut e = el().size(size, size).radius(radius).clip_rounded(radius);
+    if let Some(img) = &s.app_icon {
+        e = e.pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+    } else {
+        e = e
+            .fill(t.accent)
+            .center()
+            .child(icon(&icons::MUSIC, size * 0.55).color(t.accent_ink));
+    }
+    e
+}
+
 fn login_screen(s: &State, t: &Theme) -> El {
     let k = theme::kit(t);
     let mut field = text_input(&s.client_id_input, ty::BODY)
@@ -120,14 +134,7 @@ fn login_screen(s: &State, t: &Theme) -> El {
         .radius(12.0)
         .fill(t.bar)
         .border(1.0, t.border)
-        .child(
-            el()
-                .size(56.0, 56.0)
-                .radius(14.0)
-                .fill(t.accent)
-                .center()
-                .child(icon(&icons::MUSIC, 30.0).color(t.accent_ink)),
-        )
+        .child(app_icon_el(s, 56.0, t))
         .child(text("Ferrite").font(ty::PAGE_TITLE).color(t.text))
         .child(text("Your Spotify library and playback, natively.").font(ty::BODY).color(t.text_secondary))
         .child(widgets::section_title("Spotify Client ID", t))
@@ -488,13 +495,7 @@ fn shell(
                 .radius(8.0)
                 .cursor(rune::Cursor::Pointer)
                 .hover(t.hover)
-                .child(
-                    el().size(28.0, 28.0)
-                        .radius(8.0)
-                        .fill(t.accent)
-                        .center()
-                        .child(icon(&icons::MUSIC, 16.0).color(t.accent_ink)),
-                )
+                .child(app_icon_el(s, 28.0, t))
                 .child(text("Ferrite").font(ty::SECTION).color(t.text))
                 .on_press(|s: &mut State| s.open_page(Page::Home)),
         )

@@ -96,6 +96,8 @@ impl State {
         self.detail_error = None;
         self.detail_is_artist = is_artist;
         self.detail_more_loading = false;
+        self.detail_filter_input = rune::TextEdit::new("");
+        self.detail_filter_snap.borrow_mut().take();
         self.selected_id = None;
         self.hovered_id = None;
         self.focused_row = None;
@@ -122,6 +124,24 @@ impl State {
             0 => self.open_playlist(id),
             1 => self.open_album(id),
             _ => self.open_artist(id),
+        }
+    }
+
+    /// Detail search filter edits: filter loaded tracks immediately, and pull
+    /// the remaining pages so a query covers the whole playlist/album.
+    pub fn on_detail_filter_change(&mut self) {
+        self.version += 1;
+        if self.detail_filter_input.text.trim().is_empty() {
+            return;
+        }
+        let needs_more = matches!(
+            &self.detail,
+            Some(Detail::Playlist { tracks, total, .. })
+                | Some(Detail::Album { tracks, total, .. })
+                if self.detail_next_offset < *total && (tracks.len() as u32) < *total
+        );
+        if needs_more && !self.detail_more_loading && !self.detail_loading {
+            self.load_more_detail();
         }
     }
 
@@ -789,6 +809,9 @@ impl State {
                         };
                         s.version += 1;
                         s.request_like_states(uris);
+                        if !s.detail_filter_input.text.trim().is_empty() {
+                            s.load_more_detail();
+                        }
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -815,6 +838,30 @@ impl State {
                 if let Some(url) = self.liked[idx as usize].art(64) {
                     self.art.request(&url, 40.0, &handle);
                 }
+            }
+            return false;
+        }
+        if kind == ListKind::DetailTracks && !self.detail_filter_input.text.trim().is_empty() {
+            let query = self.detail_filter_input.text.trim().to_lowercase();
+            let indices = match &self.detail {
+                Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) => {
+                    self.detail_filtered_indices(tracks, &query)
+                }
+                _ => return false,
+            };
+            let urls: Vec<String> = match &self.detail {
+                Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) => {
+                    let end = range.end.min(indices.len());
+                    let start = range.start.min(end);
+                    indices[start..end]
+                        .iter()
+                        .filter_map(|&i| tracks[i as usize].art(64))
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            for url in urls {
+                self.art.request(&url, 40.0, &handle);
             }
             return false;
         }

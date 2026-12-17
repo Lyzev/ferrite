@@ -170,6 +170,55 @@ fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, bo
     }
 }
 
+fn detail_filter_bar(s: &State, t: &Theme, placeholder: &'static str) -> El {
+    let has_query = !s.detail_filter_input.text.is_empty();
+    let input = rune::text_input(&s.detail_filter_input, ty::BODY)
+        .key("detail-filter")
+        .label(placeholder)
+        .single_line()
+        .placeholder(placeholder, t.text_faint)
+        .color(t.text)
+        .w(300.0)
+        .h(38.0)
+        .padding(10.0)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .on_edit(|s: &mut State| &mut s.detail_filter_input)
+        .on_input_change(|s: &mut State, _tx| s.on_detail_filter_change());
+    let mut bar = row().w_full().center_y().gap(6.0).child(input);
+    if has_query {
+        bar = bar.child(
+            widgets::icon_btn(&crate::icons::X, "Clear search", 32.0, t, false)
+                .key("detail-filter-clear")
+                .on_press(|s: &mut State| {
+                    s.detail_filter_input = rune::TextEdit::new("");
+                    s.version += 1;
+                }),
+        );
+    }
+    bar
+}
+
+fn detail_filter_empty(s: &State, t: &Theme, raw_query: &str, noun: &str, total: u32) -> El {
+    if s.detail_more_loading || s.detail_next_offset < total {
+        return text(format!(
+            "No matches in loaded {}s \u{00b7} loading rest\u{2026}",
+            noun
+        ))
+        .font(ty::BODY)
+        .color(t.text_secondary);
+    }
+    widgets::empty_block(
+        "No matches",
+        &format!(
+            "Nothing in this {} matches \u{201c}{raw_query}\u{201d}.",
+            noun
+        ),
+        t,
+    )
+}
+
 pub fn detail_page(s: &State, t: &Theme) -> El {
     let Some(detail) = &s.detail else {
         if s.detail_loading {
@@ -217,7 +266,28 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             tracks,
         } => {
             let ctx = format!("spotify:playlist:{id}");
-            let meta = meta_line(&[owner.clone(), plural(*total, "track", "tracks")]);
+            let raw_query = s.detail_filter_input.text.trim().to_string();
+            let query = raw_query.to_lowercase();
+            let snapshot = s.track_snapshot(tracks);
+            let filtered = if query.is_empty() {
+                None
+            } else {
+                Some(s.detail_filtered_indices(&snapshot, &query))
+            };
+            let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
+            let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
+            let count_meta = if query.is_empty() {
+                plural(*total, "track", "tracks")
+            } else if loading_rest {
+                format!(
+                    "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
+                    tracks.len(),
+                    *total
+                )
+            } else {
+                format!("{shown} of {} tracks", *total)
+            };
+            let meta = meta_line(&[owner.clone(), count_meta]);
             let mut body = col()
                 .w_full()
                 .h_full()
@@ -245,17 +315,24 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     "This playlist is empty.",
                 ));
             } else {
-                body = body
-                    .child(tracklist::column_header(t, true))
-                    .child(tracklist::tracklist(
-                        s,
-                        ListKind::DetailTracks,
-                        &s.track_snapshot(tracks),
-                        None,
-                        &ctx,
-                        t,
-                        true,
-                    ));
+                body = body.child(detail_filter_bar(s, t, "Search in playlist"));
+                if !query.is_empty() && shown == 0 {
+                    body = body
+                        .child(tracklist::column_header(t, true))
+                        .child(detail_filter_empty(s, t, &raw_query, "playlist", *total));
+                } else {
+                    body =
+                        body.child(tracklist::column_header(t, true))
+                            .child(tracklist::tracklist(
+                                s,
+                                ListKind::DetailTracks,
+                                &snapshot,
+                                filtered.as_ref(),
+                                &ctx,
+                                t,
+                                true,
+                            ));
+                }
             }
             body
         }
@@ -269,11 +346,28 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             } else {
                 album.uri.clone()
             };
-            let meta = meta_line(&[
-                album.artist(),
-                album.year().to_string(),
-                plural(*total, "track", "tracks"),
-            ]);
+            let raw_query = s.detail_filter_input.text.trim().to_string();
+            let query = raw_query.to_lowercase();
+            let snapshot = s.track_snapshot(tracks);
+            let filtered = if query.is_empty() {
+                None
+            } else {
+                Some(s.detail_filtered_indices(&snapshot, &query))
+            };
+            let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
+            let loading_rest = !query.is_empty() && s.detail_next_offset < *total;
+            let count_meta = if query.is_empty() {
+                plural(*total, "track", "tracks")
+            } else if loading_rest {
+                format!(
+                    "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
+                    tracks.len(),
+                    *total
+                )
+            } else {
+                format!("{shown} of {} tracks", *total)
+            };
+            let meta = meta_line(&[album.artist(), album.year().to_string(), count_meta]);
             let mut body = col()
                 .w_full()
                 .h_full()
@@ -301,17 +395,24 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     "This album has no tracks listed.",
                 ));
             } else {
-                body = body
-                    .child(tracklist::column_header(t, false))
-                    .child(tracklist::tracklist(
-                        s,
-                        ListKind::DetailTracks,
-                        &s.track_snapshot(tracks),
-                        None,
-                        &ctx,
-                        t,
-                        false,
-                    ));
+                body = body.child(detail_filter_bar(s, t, "Search in album"));
+                if !query.is_empty() && shown == 0 {
+                    body = body
+                        .child(tracklist::column_header(t, false))
+                        .child(detail_filter_empty(s, t, &raw_query, "album", *total));
+                } else {
+                    body =
+                        body.child(tracklist::column_header(t, false))
+                            .child(tracklist::tracklist(
+                                s,
+                                ListKind::DetailTracks,
+                                &snapshot,
+                                filtered.as_ref(),
+                                &ctx,
+                                t,
+                                false,
+                            ));
+                }
             }
             body
         }
