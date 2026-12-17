@@ -2,12 +2,12 @@
 
 pub(crate) use crate::lyrics_sources::LyricLine;
 use crate::lyrics_sources::{self as sources, FetchOutcome};
-use crate::model::{RepeatMode, TrackRow, fmt_duration};
+use crate::model::TrackRow;
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::{icons, store, widgets};
 use rune::{El, ScrollSpec, Spring, Transition, col, el, icon, row, text};
-use rune_kit::{Loader, ScrollBar as _};
+use rune_kit::ScrollBar as _;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1364,249 +1364,17 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
     }
 }
 
-fn full_chrome_transport(s: &State, t: &Theme, k: &rune_kit::Kit) -> El {
-    let has_track = s.playback.track().is_some();
-    let playing = s.playback.is_playing();
-    let pending = s.playback.play_pending;
-    let snapshot = s.playback.snapshot.as_ref();
-    let shuffle_on = snapshot.map(|snap| snap.shuffle).unwrap_or(false);
-    let repeat_mode = snapshot.map(|snap| snap.repeat).unwrap_or(RepeatMode::Off);
-
-    let play_btn = if !has_track && pending.is_none() {
-        el().key("lyrics-play-pause")
-            .role("button")
-            .label("Play")
-            .checked(false)
-            .size(44.0, 44.0)
-            .radius(22.0)
-            .fill(t.hover)
-            .center()
-            .disabled(true)
-            .child(icon(&icons::PLAY, 22.0).color(t.text_faint))
-    } else if let Some(want) = pending {
-        el().key("lyrics-play-pause")
-            .role("button")
-            .label(if want { "Loading" } else { "Pausing" })
-            .checked(want)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .size(44.0, 44.0)
-            .radius(22.0)
-            .fill(t.accent)
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.accent)
-            .child(
-                Loader::new()
-                    .size(22.0)
-                    .essential(true)
-                    .color(t.accent_ink)
-                    .build(k),
-            )
-            .on_press(|s: &mut State| s.toggle_play())
-    } else {
-        el().key("lyrics-play-pause")
-            .role("button")
-            .label(if playing { "Pause" } else { "Play" })
-            .checked(playing)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .size(44.0, 44.0)
-            .radius(22.0)
-            .fill(t.accent)
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.accent)
-            .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 22.0).color(t.accent_ink),
-            )
-            .on_press(|s: &mut State| s.toggle_play())
-    };
-
-    let mut shuffle_btn = widgets::toggle_btn(
-        &icons::SHUFFLE,
-        if shuffle_on { "Shuffle on" } else { "Shuffle" },
-        t,
-        shuffle_on,
-        false,
-        !has_track,
-    )
-    .key("lyrics-shuffle");
-    if has_track {
-        shuffle_btn = shuffle_btn.on_press(|s: &mut State| s.toggle_shuffle());
-    }
-    let mut prev_btn =
-        widgets::icon_btn_state(&icons::PREV, "Previous", 42.0, t, false, !has_track)
-            .key("lyrics-prev");
-    if has_track {
-        prev_btn = prev_btn.on_press(|s: &mut State| s.prev_track());
-    }
-    let mut next_btn = widgets::icon_btn_state(&icons::NEXT, "Next", 42.0, t, false, !has_track)
-        .key("lyrics-next");
-    if has_track {
-        next_btn = next_btn.on_press(|s: &mut State| s.next_track());
-    }
-    let mut repeat_btn = widgets::toggle_btn(
-        &icons::REPEAT,
-        match repeat_mode {
-            RepeatMode::Off => "Repeat off",
-            RepeatMode::Context => "Repeat all",
-            RepeatMode::Track => "Repeat one",
-        },
-        t,
-        repeat_mode != RepeatMode::Off,
-        repeat_mode == RepeatMode::Track,
-        !has_track,
-    )
-    .key("lyrics-repeat");
-    if has_track {
-        repeat_btn = repeat_btn.on_press(|s: &mut State| s.cycle_repeat());
-    }
-
-    let duration_ms = snapshot.map(|snap| snap.duration_ms).unwrap_or(0);
-    let progress_ms = s.playback.display_ms.min(if duration_ms == 0 {
-        s.playback.display_ms
-    } else {
-        duration_ms
-    });
-    let shown_ms = s
-        .playback
-        .seek_preview
-        .unwrap_or(progress_ms)
-        .min(if duration_ms == 0 {
-            s.playback.seek_preview.unwrap_or(progress_ms)
-        } else {
-            duration_ms
-        });
-    let time_color = if duration_ms == 0 {
-        t.text_faint
-    } else {
-        t.text_secondary
-    };
-    let left_clock = if duration_ms == 0 && has_track {
-        "0:00".to_string()
-    } else {
-        fmt_duration(shown_ms)
-    };
-    let right_clock = if duration_ms == 0 && has_track {
-        "--:--".to_string()
-    } else {
-        fmt_duration(duration_ms)
-    };
-    let seek = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            row().w(48.0).justify_end().child(
-                text(left_clock)
-                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                    .color(time_color),
-            ),
-        )
-        .child(
-            rune_kit::Slider::new(
-                "lyrics-seek",
-                if duration_ms == 0 {
-                    0.0
-                } else {
-                    (shown_ms / 1000) as f32
-                },
-            )
-            .range(0.0..=(duration_ms.max(1000) / 1000) as f32)
-            .step(1.0)
-            .control_size(rune_kit::ControlSize::Small)
-            .label("Seek")
-            .hide_label()
-            .disabled(duration_ms == 0)
-            .value_text(fmt_duration(shown_ms))
-            .fill()
-            .on_change(|s: &mut State, v, done| {
-                if done {
-                    s.seek_ms((v * 1000.0) as u64);
-                } else {
-                    s.playback.seek_preview = Some((v * 1000.0) as u64);
-                }
-            })
-            .on_cancel(|s: &mut State| {
-                s.playback.seek_preview = None;
-            })
-            .build(k),
-        )
-        .child(
-            row().w(48.0).justify_end().child(
-                text(right_clock)
-                    .font(ty::TIME.features(crate::theme::TIME_FEATURES))
-                    .color(time_color),
-            ),
-        );
-
-    col()
-        .w_full()
-        .gap(6.0)
-        .child(
-            row()
-                .w_full()
-                .justify_center()
-                .center_y()
-                .gap(8.0)
-                .child(shuffle_btn)
-                .child(prev_btn)
-                .child(play_btn)
-                .child(next_btn)
-                .child(repeat_btn),
-        )
-        .child(seek)
-}
-
 fn full_bottom_chrome(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
-    let k = crate::theme::kit(t);
-    let queue_pop = crate::player_bar::queue_popover(s, t, layer);
-    let devices_pop = crate::player_bar::devices_popover(s, t, layer);
-    let eq_btn = crate::player_bar::eq_button(s, t);
-    let volume = crate::player_bar::volume_controls(
-        s,
-        t,
-        "lyrics-volume-controls",
-        "lyrics-volume-mute",
-        "lyrics-volume",
-        120.0,
-    );
-    let extras = row()
-        .w_full()
-        .center_y()
-        .gap(4.0)
-        .child(queue_pop)
-        .child(devices_pop)
-        .child(eq_btn)
-        .child(el().grow(1.0))
-        .child(volume);
     col()
         .key("lyrics-chrome-bottom")
         .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .w_full()
-        .fill(t.bg.alpha(0.93))
         .live_opacity(s.lyrics_chrome_live.smooth(Spring::new(0.24, 0.0)))
         .live_offset(
             s.lyrics_chrome_bottom_offset_live
                 .smooth(Spring::new(0.30, -0.05)),
         )
-        .child(el().w_full().h(1.0).fill(t.border))
-        .child(
-            row().w_full().justify_center().child(
-                col()
-                    .w_full()
-                    .max_w(760.0)
-                    .px(24.0)
-                    .pt(10.0)
-                    .pb(14.0)
-                    .gap(6.0)
-                    .child(full_chrome_transport(s, t, &k))
-                    .child(extras),
-            ),
-        )
+        .child(crate::player_bar::bar(s, t, layer))
 }
 
 fn full_song_transition(s: &State) -> (Transition, f32, bool) {
