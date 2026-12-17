@@ -22,6 +22,9 @@ pub struct Settings {
     /// Open the window full screen (borderless on Windows/Linux) on launch.
     #[serde(default)]
     pub fullscreen: bool,
+    /// Frameless window that still supports dragging and resizing.
+    #[serde(default)]
+    pub borderless: bool,
     /// Persistent Spotify Connect device id (stable across launches so phones remember us).
     #[serde(default)]
     pub device_id: Option<String>,
@@ -130,6 +133,7 @@ impl Default for Settings {
             device_name: default_device_name(),
             force_dark: false,
             fullscreen: false,
+            borderless: false,
             device_id: None,
             volume: default_volume(),
             bitrate: default_bitrate(),

@@ -142,6 +142,32 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         })
                         .build(&k),
                 ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text("Borderless window").font(ty::BODY).color(t.text))
+                        .child(
+                            text("Frameless screen-sized window you can still drag and resize (restarts Ferrite)")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary),
+                        ),
+                )
+                .child(
+                    rune_kit::Switch::new(s.settings.borderless)
+                        .flat()
+                        .label("Borderless window")
+                        .hide_label()
+                        .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                            s.set_borderless_window(!s.settings.borderless, tx);
+                        })
+                        .build(&k),
+                ),
         );
 
     let bitrate_btn = |kbps: u32, label: &'static str| {
