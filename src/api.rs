@@ -245,11 +245,7 @@ impl Client {
                     return Err("NO_DEVICE".to_string());
                 }
                 Err(ureq::Error::Status(429, resp)) => {
-                    let wait = resp
-                        .header("Retry-After")
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                        .map(|s| s.clamp(1, 3600))
-                        .unwrap_or(60);
+                    let wait = retry_after_secs(resp.header("Retry-After"));
                     *self
                         .rate_limited_until
                         .lock()
@@ -496,10 +492,7 @@ impl Client {
             #[serde(default)]
             playlists: Page<PlaylistSummary>,
         }
-        let wrap: Wrap = self.get(&format!(
-            "/search?q={}&type=track,album,artist,playlist&limit=10&offset={offset}",
-            crate::auth::form_encode(query)
-        ))?;
+        let wrap: Wrap = self.get(&search_path(query, offset))?;
         Ok(SearchResults {
             tracks: wrap
                 .tracks
@@ -562,6 +555,21 @@ fn library_uris_path(path: &str, uris: &[String]) -> String {
     format!("{path}?uris={}", auth::form_encode(&uris.join(",")))
 }
 
+fn search_path(query: &str, offset: u32) -> String {
+    format!(
+        "/search?q={}&type=track,album,artist,playlist&limit=10&offset={offset}",
+        crate::auth::form_encode(query)
+    )
+}
+
+/// Parse a 429 `Retry-After` header (seconds): clamp to 1..=3600, default 60.
+fn retry_after_secs(header: Option<&str>) -> u64 {
+    header
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|s| s.clamp(1, 3600))
+        .unwrap_or(60)
+}
+
 fn album_raw(album: &AlbumSummary) -> RawAlbum {
     RawAlbum {
         id: album.id.clone(),
@@ -610,10 +618,13 @@ fn friendly_status(code: u16, detail: &str) -> String {
 /// "2h ago" from Spotify's ISO-8601 `played_at`; empty when unparseable (row just
 /// shows its artist line as usual).
 fn relative_time(iso: &str) -> String {
+    relative_time_at(iso, crate::store::now_unix() as i64)
+}
+
+fn relative_time_at(iso: &str, now: i64) -> String {
     let Some(then) = parse_iso_unix(iso) else {
         return String::new();
     };
-    let now = crate::store::now_unix() as i64;
     let delta = now - then;
     if delta < 60 {
         "just now".to_string()
@@ -649,7 +660,10 @@ fn parse_iso_unix(iso: &str) -> Option<i64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{library_uris_path, retryable_502_503};
+    use super::{
+        Client, friendly_status, library_uris_path, parse_iso_unix, relative_time_at,
+        retry_after_secs, retryable_502_503, search_path, spotify_error_message,
+    };
 
     #[test]
     fn only_safe_or_player_requests_retry_502_503() {
@@ -661,6 +675,11 @@ mod tests {
         assert!(!retryable_502_503("POST", "/me/player/queue?uri=x"));
         assert!(!retryable_502_503("POST", "/me/playlists"));
         assert!(!retryable_502_503("PUT", "/me/library?uris=x"));
+        assert!(!retryable_502_503("DELETE", "/me/library?uris=x"));
+        assert!(retryable_502_503("GET", "/me/library"));
+        assert!(!retryable_502_503("PUT", "/playlists/p/items"));
+        assert!(!retryable_502_503("DELETE", "/playlists/p/items"));
+        assert!(!retryable_502_503("post", "/me/player/pause"));
     }
 
     #[test]
@@ -673,5 +692,129 @@ mod tests {
             library_uris_path("/me/library", &uris),
             "/me/library?uris=spotify%3Atrack%3A7a3LWj5xSFhFRYmztS8wgK%2Cspotify%3Atrack%3A4cOdK2wGLETKBW3PvgPWqT"
         );
+        assert_eq!(
+            library_uris_path("/me/library/contains", &[]),
+            "/me/library/contains?uris="
+        );
+        assert_eq!(
+            library_uris_path("/me/library", &["a b&c=d".to_string()]),
+            "/me/library?uris=a%20b%26c%3Dd"
+        );
+    }
+
+    #[test]
+    fn search_path_encodes_query_and_carries_offset() {
+        assert_eq!(
+            search_path("hello world & more", 20),
+            "/search?q=hello%20world%20%26%20more&type=track,album,artist,playlist&limit=10&offset=20"
+        );
+        assert_eq!(
+            search_path("a/b?c=d", 0),
+            "/search?q=a%2Fb%3Fc%3Dd&type=track,album,artist,playlist&limit=10&offset=0"
+        );
+        assert!(search_path("", u32::MAX).contains("offset=4294967295"));
+    }
+
+    #[test]
+    fn with_device_encodes_only_when_present() {
+        assert_eq!(Client::with_device("/me/player", None), "/me/player");
+        assert_eq!(
+            Client::with_device("/me/player", Some("dev 1&x=2")),
+            "/me/player?device_id=dev%201%26x%3D2"
+        );
+    }
+
+    #[test]
+    fn retry_after_header_parsing_clamps_and_defaults() {
+        assert_eq!(retry_after_secs(None), 60);
+        assert_eq!(retry_after_secs(Some("")), 60);
+        assert_eq!(retry_after_secs(Some("not-a-number")), 60);
+        assert_eq!(retry_after_secs(Some("-5")), 60);
+        assert_eq!(retry_after_secs(Some("0")), 1);
+        assert_eq!(retry_after_secs(Some("30")), 30);
+        assert_eq!(retry_after_secs(Some(" 30 ")), 30);
+        assert_eq!(retry_after_secs(Some("3601")), 3600);
+        assert_eq!(retry_after_secs(Some("999999999999999999999")), 60);
+    }
+
+    #[test]
+    fn spotify_error_and_friendly_status_map_known_cases() {
+        assert_eq!(spotify_error_message("{}"), None);
+        assert_eq!(spotify_error_message("not json"), None);
+        assert_eq!(
+            spotify_error_message(r#"{"error":{"message":"nope"}}"#),
+            Some("nope".to_string())
+        );
+        assert_eq!(spotify_error_message(r#"{"error":{"message":5}}"#), None);
+
+        assert_eq!(
+            friendly_status(401, ""),
+            "Session expired \u{2014} sign in again."
+        );
+        assert!(
+            friendly_status(403, r#"{"error":{"message":"Missing SCOPE"}}"#).contains("permission")
+        );
+        assert_eq!(
+            friendly_status(403, r#"{"error":{"message":"Premium required"}}"#),
+            "Spotify Premium is required for this request."
+        );
+        assert_eq!(
+            friendly_status(403, r#"{"error":{"message":"Blocked"}}"#),
+            "Spotify refused that request: Blocked"
+        );
+        assert!(friendly_status(403, "not json").contains("Spotify refused that request"));
+        assert_eq!(
+            friendly_status(404, ""),
+            "That item may have been removed or is no longer available."
+        );
+        assert_eq!(friendly_status(429, ""), super::RATE_LIMIT_MSG);
+        assert_eq!(
+            friendly_status(500, ""),
+            "Spotify returned an error. Try again in a moment."
+        );
+    }
+
+    #[test]
+    fn iso_timestamps_parse_and_relative_time_boundaries_hold() {
+        assert_eq!(parse_iso_unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_iso_unix("2000-01-01T00:00:00Z"), Some(946_684_800));
+        assert_eq!(parse_iso_unix("2020-01-02T03:04:05Z"), Some(1_577_934_245));
+        assert_eq!(parse_iso_unix("2024-02-29T12:34:56Z"), Some(1_709_210_096));
+        assert_eq!(parse_iso_unix("2024-01-02"), None);
+        assert_eq!(parse_iso_unix("garbage"), None);
+        assert_eq!(parse_iso_unix(""), None);
+
+        let now = 1_709_210_096;
+        assert_eq!(relative_time_at("2024-02-29T12:34:56Z", now), "just now");
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 59),
+            "just now"
+        );
+        assert_eq!(relative_time_at("2024-02-29T12:34:56Z", now + 60), "1m ago");
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 3599),
+            "59m ago"
+        );
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 3600),
+            "1h ago"
+        );
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 86_399),
+            "23h ago"
+        );
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 86_400),
+            "1d ago"
+        );
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 2_591_999),
+            "29d ago"
+        );
+        assert_eq!(
+            relative_time_at("2024-02-29T12:34:56Z", now + 2_592_000),
+            "2024-02-29"
+        );
+        assert_eq!(relative_time_at("garbage", now), "");
     }
 }

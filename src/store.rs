@@ -268,15 +268,18 @@ fn settings_path() -> PathBuf {
 }
 
 pub fn load_settings() -> Settings {
-    let path = settings_path();
-    let mut settings: Settings = match std::fs::read_to_string(&path) {
+    load_settings_from_path(&settings_path())
+}
+
+fn load_settings_from_path(path: &Path) -> Settings {
+    let mut settings: Settings = match std::fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str(&raw) {
             Ok(parsed) => parsed,
             Err(_) => {
                 // Keep the unreadable file for recovery instead of overwriting it
                 // with defaults on the next save.
                 let backup = path.with_extension("json.corrupt");
-                let _ = std::fs::rename(&path, &backup);
+                let _ = std::fs::rename(path, &backup);
                 eprintln!(
                     "ferrite: settings.json was unreadable; preserved as {}",
                     backup.display()
@@ -286,7 +289,12 @@ pub fn load_settings() -> Settings {
         },
         Err(_) => Settings::default(),
     };
-    // Normalize hand-edited values so the UI and player agree on what's set.
+    normalize_settings(&mut settings);
+    settings
+}
+
+/// Normalize hand-edited values so the UI and player agree on what's set.
+fn normalize_settings(settings: &mut Settings) {
     if !matches!(
         settings.normalisation_type.as_str(),
         "auto" | "track" | "album"
@@ -325,8 +333,7 @@ pub fn load_settings() -> Settings {
     }
     settings.lyrics_track_transition_ms = settings.lyrics_track_transition_ms.clamp(150, 1500);
     settings.lyrics_offset_ms = settings.lyrics_offset_ms.clamp(-10_000, 10_000);
-    settings.lyrics_track_offsets = settings
-        .lyrics_track_offsets
+    settings.lyrics_track_offsets = std::mem::take(&mut settings.lyrics_track_offsets)
         .into_iter()
         .filter_map(|(id, offset)| {
             let offset = offset.clamp(-10_000, 10_000);
@@ -334,13 +341,11 @@ pub fn load_settings() -> Settings {
         })
         .collect();
     settings.eq = settings.eq.sanitized();
-    settings.custom_presets = settings
-        .custom_presets
+    settings.custom_presets = std::mem::take(&mut settings.custom_presets)
         .into_iter()
         .map(CustomPreset::sanitized)
         .filter(|p| !p.name.trim().is_empty())
         .collect();
-    settings
 }
 
 #[cfg(unix)]
@@ -363,12 +368,15 @@ fn ensure_config_dir(dir: &std::path::Path) {
 }
 
 pub fn save_settings(settings: &Settings) {
-    let dir = config_dir();
-    ensure_config_dir(&dir);
+    save_settings_to(&config_dir(), settings);
+}
+
+fn save_settings_to(dir: &Path, settings: &Settings) {
+    ensure_config_dir(dir);
     let tmp = dir.join("settings.json.tmp");
     if let Ok(raw) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(&tmp, raw);
-        let _ = std::fs::rename(&tmp, settings_path());
+        let _ = std::fs::rename(&tmp, dir.join("settings.json"));
     }
 }
 
@@ -492,14 +500,16 @@ pub fn load_refresh_token() -> Option<(String, String)> {
     match Credentials::system().read(SERVICE) {
         Ok(Some(cred)) => decode_token(cred.secret()),
         // No stored credential (or no store at all): fall back to the file copy.
-        Ok(None) | Err(CredentialError::Unsupported) => std::fs::read(token_path())
-            .ok()
-            .and_then(|b| decode_token(&b)),
+        Ok(None) | Err(CredentialError::Unsupported) => load_token_file(&token_path()),
         Err(e) => {
             eprintln!("ferrite: could not read refresh token: {e}");
             None
         }
     }
+}
+
+fn load_token_file(path: &Path) -> Option<(String, String)> {
+    std::fs::read(path).ok().and_then(|b| decode_token(&b))
 }
 
 /// Delete and verify removal from a credential store; retry briefly and fall
@@ -689,11 +699,14 @@ fn enqueue_cache_write(name: String, raw: String) {
 }
 
 fn write_cache_raw_unlocked(name: &str, raw: &str) {
-    let dir = cache_dir();
-    ensure_private_dir(&dir);
+    write_cache_raw_in(&cache_dir(), name, raw);
+}
+
+fn write_cache_raw_in(dir: &Path, name: &str, raw: &str) {
+    ensure_private_dir(dir);
     let tmp = dir.join(format!("{name}.json.tmp"));
     if std::fs::write(&tmp, raw).is_ok() {
-        let _ = std::fs::rename(tmp, cached_path(name));
+        let _ = std::fs::rename(tmp, dir.join(format!("{name}.json")));
     }
 }
 
@@ -710,8 +723,11 @@ pub fn save_cached_slice<T: Serialize>(
 }
 
 pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedList<T>> {
-    let path = cached_path(name);
-    let raw = std::fs::read_to_string(&path).ok()?;
+    load_json_file(&cached_path(name))
+}
+
+fn load_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&raw) {
         Ok(value) => Some(value),
         Err(_) => {
@@ -741,15 +757,7 @@ pub fn save_cached_slice_if_current<T: Serialize>(
 }
 
 pub fn load_json_cache<T: serde::de::DeserializeOwned>(name: &str) -> Option<T> {
-    let path = cached_path(name);
-    let raw = std::fs::read_to_string(&path).ok()?;
-    match serde_json::from_str(&raw) {
-        Ok(value) => Some(value),
-        Err(_) => {
-            let _ = std::fs::remove_file(path);
-            None
-        }
-    }
+    load_json_file(&cached_path(name))
 }
 
 /// Small durable cache writes (lyrics fallback, playback session): synchronous
@@ -1043,6 +1051,182 @@ mod settings_resilience_tests {
         assert!(credentials.read(SERVICE).unwrap().is_none());
         assert!(clear_credential_store(&credentials));
     }
+
+    #[test]
+    fn normalize_settings_clamps_and_sanitizes_hand_edited_values() {
+        let mut s = Settings {
+            normalisation_type: "loud".to_string(),
+            normalisation_pregain_db: f64::NAN,
+            startup_mode: "bogus".to_string(),
+            volume: f32::INFINITY,
+            bitrate: 128,
+            device_name: "   ".to_string(),
+            lyrics_width: 10.0,
+            lyrics_track_transition_style: "spin".to_string(),
+            lyrics_track_transition_ms: 5,
+            lyrics_offset_ms: -50_000,
+            ..Settings::default()
+        };
+        s.lyrics_track_offsets.insert(String::new(), 500);
+        s.lyrics_track_offsets.insert("zero".to_string(), 0);
+        s.lyrics_track_offsets
+            .insert("too-high".to_string(), 50_000);
+        s.lyrics_track_offsets
+            .insert("too-low".to_string(), -50_000);
+        s.lyrics_track_offsets.insert("ok".to_string(), -42);
+
+        normalize_settings(&mut s);
+
+        assert_eq!(s.normalisation_type, "auto");
+        assert_eq!(s.normalisation_pregain_db, 0.0);
+        assert_eq!(s.startup_mode, "normal");
+        assert_eq!(s.volume, 0.8);
+        assert_eq!(s.bitrate, 320);
+        assert_eq!(s.device_name, "Ferrite");
+        assert_eq!(s.lyrics_width, 240.0);
+        assert_eq!(s.lyrics_track_transition_style, "fade");
+        assert_eq!(s.lyrics_track_transition_ms, 150);
+        assert_eq!(s.lyrics_offset_ms, -10_000);
+        assert_eq!(s.lyrics_track_offsets.len(), 3);
+        assert_eq!(s.lyrics_track_offsets.get("too-high"), Some(&10_000));
+        assert_eq!(s.lyrics_track_offsets.get("too-low"), Some(&-10_000));
+        assert_eq!(s.lyrics_track_offsets.get("ok"), Some(&-42));
+        assert!(!s.lyrics_track_offsets.contains_key(""));
+
+        s.normalisation_type = "album".to_string();
+        s.normalisation_pregain_db = 99.0;
+        s.startup_mode = "background".to_string();
+        s.volume = 2.0;
+        s.bitrate = 96;
+        s.device_name = "Desk".to_string();
+        s.lyrics_width = 999.0;
+        s.lyrics_track_transition_style = "blur".to_string();
+        s.lyrics_track_transition_ms = 9999;
+        s.lyrics_offset_ms = 99_999;
+        normalize_settings(&mut s);
+        assert_eq!(s.normalisation_type, "album");
+        assert_eq!(s.normalisation_pregain_db, 12.0);
+        assert_eq!(s.startup_mode, "background");
+        assert_eq!(s.volume, 1.0);
+        assert_eq!(s.bitrate, 96);
+        assert_eq!(s.device_name, "Desk");
+        assert_eq!(s.lyrics_width, 640.0);
+        assert_eq!(s.lyrics_track_transition_style, "blur");
+        assert_eq!(s.lyrics_track_transition_ms, 1500);
+        assert_eq!(s.lyrics_offset_ms, 10_000);
+
+        s.volume = f32::NAN;
+        s.normalisation_pregain_db = f64::INFINITY;
+        s.lyrics_width = f32::NEG_INFINITY;
+        normalize_settings(&mut s);
+        assert_eq!(s.volume, 0.8);
+        assert_eq!(s.normalisation_pregain_db, 0.0);
+        assert_eq!(s.lyrics_width, 300.0);
+    }
+
+    #[test]
+    fn settings_load_from_path_handles_missing_corrupt_and_partial_files() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-settings-load-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+
+        // Missing file -> defaults.
+        assert_eq!(load_settings_from_path(&path).bitrate, 320);
+
+        // Partial JSON -> serde defaults, then normalization of supplied values.
+        std::fs::write(
+            &path,
+            r#"{"volume": 7.5, "bitrate": 123, "startup_mode": "nope"}"#,
+        )
+        .unwrap();
+        let partial = load_settings_from_path(&path);
+        assert_eq!(partial.volume, 1.0);
+        assert_eq!(partial.bitrate, 320);
+        assert_eq!(partial.startup_mode, "normal");
+        assert_eq!(partial.device_name, "Ferrite");
+        assert!(partial.gapless);
+
+        // Corrupt file -> defaults and the original is preserved for recovery.
+        std::fs::write(&path, b"{ not json").unwrap();
+        let corrupt = load_settings_from_path(&path);
+        assert_eq!(corrupt.bitrate, 320);
+        assert!(!path.exists());
+        let backup = path.with_extension("json.corrupt");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"{ not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_save_to_path_is_atomic_and_overwrites() {
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-settings-save-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings {
+            volume: 0.25,
+            device_name: "First".to_string(),
+            ..Settings::default()
+        };
+        save_settings_to(&dir, &settings);
+        assert!(!dir.join("settings.json.tmp").exists());
+        let loaded = load_settings_from_path(&dir.join("settings.json"));
+        assert_eq!(loaded.device_name, "First");
+        assert_eq!(loaded.volume, 0.25);
+
+        settings.volume = 0.75;
+        settings.device_name = "Second".to_string();
+        save_settings_to(&dir, &settings);
+        assert!(!dir.join("settings.json.tmp").exists());
+        let loaded = load_settings_from_path(&dir.join("settings.json"));
+        assert_eq!(loaded.device_name, "Second");
+        assert_eq!(loaded.volume, 0.75);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn token_encoding_round_trips_and_rejects_malformed_bytes() {
+        assert_eq!(
+            decode_token(&encode_token("client-1", "refresh-token")),
+            Some(("client-1".to_string(), "refresh-token".to_string()))
+        );
+        // Trailing whitespace/newlines on the refresh token are trimmed.
+        assert_eq!(
+            decode_token(b"client-2\nrefresh-2 \r\n"),
+            Some(("client-2".to_string(), "refresh-2".to_string()))
+        );
+        // Empty refresh is representable; missing separator and bad UTF-8 are not.
+        assert_eq!(
+            decode_token(b"client-3\n"),
+            Some(("client-3".to_string(), String::new()))
+        );
+        assert_eq!(decode_token(b"no-separator"), None);
+        assert_eq!(decode_token(&[0xff, 0xfe, b'\n', b'x']), None);
+    }
+
+    #[test]
+    fn token_file_fallback_reads_valid_and_ignores_malformed_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-token-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token.json");
+        assert_eq!(load_token_file(&path), None);
+        std::fs::write(&path, b"bad").unwrap();
+        assert_eq!(load_token_file(&path), None);
+        std::fs::write(&path, b"client\nrefresh\n").unwrap();
+        assert_eq!(
+            load_token_file(&path),
+            Some(("client".to_string(), "refresh".to_string()))
+        );
+        // A directory at the token path is treated as unreadable, not a panic.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(load_token_file(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -1166,6 +1350,149 @@ mod tests {
         assert!(base.join("img/c.bin").exists());
         assert!(base.join("librespot/credentials.json").exists());
         assert!(base.join("playback-session.json").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn token_file_overwrites_atomically_without_leaving_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-token-overwrite-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("token.json");
+        write_token_file(&path, b"first\none").unwrap();
+        write_token_file(&path, b"second\ntwo").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second\ntwo");
+        assert!(!dir.join("token.json.tmp").exists());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_write_is_atomic_private_and_json_load_removes_corrupt_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("ferrite-cache-write-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        write_cache_raw_in(&dir, "detail-x", r#"{"n":1}"#);
+        assert!(!dir.join("detail-x.json.tmp").exists());
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let value: serde_json::Value =
+            load_json_file(&dir.join("detail-x.json")).expect("valid cache");
+        assert_eq!(value["n"], 1);
+
+        write_cache_raw_in(&dir, "detail-x", r#"{"n":2}"#);
+        assert!(!dir.join("detail-x.json.tmp").exists());
+        let value: serde_json::Value =
+            load_json_file(&dir.join("detail-x.json")).expect("overwritten cache");
+        assert_eq!(value["n"], 2);
+
+        std::fs::write(dir.join("broken.json"), b"{ nope").unwrap();
+        assert_eq!(
+            load_json_file::<serde_json::Value>(&dir.join("broken.json")),
+            None
+        );
+        assert!(!dir.join("broken.json").exists());
+        assert_eq!(
+            load_json_file::<serde_json::Value>(&dir.join("missing.json")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_prefixed_files_respects_boundaries_and_ignores_other_entries() {
+        let base = std::env::temp_dir().join(format!(
+            "ferrite-prune-boundary-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let now = 1_800_000_000u64;
+        let at = |days_old: u64| {
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(now - days_old * 24 * 60 * 60)
+        };
+        let max_age = 10 * 24 * 60 * 60;
+        write_at(&base.join("lyrics-exact.json"), b"x", at(10));
+        write_at(
+            &base.join("lyrics-old.json"),
+            b"x",
+            at(10) - std::time::Duration::from_secs(1),
+        );
+        write_at(&base.join("lyrics-a.json"), b"x", at(1));
+        write_at(&base.join("lyrics-b.json"), b"x", at(2));
+        write_at(&base.join("lyrics-note.txt"), b"x", at(100));
+        write_at(&base.join("other.json"), b"x", at(100));
+        std::fs::create_dir_all(base.join("lyrics-dir.json")).unwrap();
+
+        // Age boundary: exactly max_age is retained; one second older is removed.
+        prune_prefixed_files(&base, "lyrics-", now, max_age, 10);
+        assert!(base.join("lyrics-exact.json").exists());
+        assert!(!base.join("lyrics-old.json").exists());
+        assert!(base.join("lyrics-a.json").exists());
+        assert!(base.join("lyrics-b.json").exists());
+        assert!(base.join("lyrics-note.txt").exists());
+        assert!(base.join("other.json").exists());
+        assert!(base.join("lyrics-dir.json").is_dir());
+
+        // File cap keeps only the newest eligible file (a is 1d old, b is 2d).
+        prune_prefixed_files(&base, "lyrics-", now, max_age, 1);
+        assert!(!base.join("lyrics-exact.json").exists());
+        assert!(!base.join("lyrics-b.json").exists());
+        assert!(base.join("lyrics-a.json").exists());
+        assert!(base.join("lyrics-note.txt").exists());
+        assert!(base.join("other.json").exists());
+        assert!(base.join("lyrics-dir.json").is_dir());
+
+        // max_files=0 removes every eligible json file (directories untouched).
+        prune_prefixed_files(&base, "lyrics-", now, max_age, 0);
+        assert!(!base.join("lyrics-a.json").exists());
+        assert!(base.join("lyrics-note.txt").exists());
+        assert!(base.join("other.json").exists());
+        assert!(base.join("lyrics-dir.json").is_dir());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prune_images_respects_byte_budget_and_age_boundaries() {
+        let base =
+            std::env::temp_dir().join(format!("ferrite-prune-image-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let now = 1_800_000_000u64;
+        let age = |days: u64| {
+            std::time::UNIX_EPOCH
+                + std::time::Duration::from_secs(now.saturating_sub(days * 24 * 60 * 60))
+        };
+        let max_age = 10 * 24 * 60 * 60;
+        write_at(&base.join("exact.bin"), &[0u8; 4], age(10));
+        write_at(
+            &base.join("old.bin"),
+            &[0u8; 4],
+            age(10) - std::time::Duration::from_secs(1),
+        );
+        write_at(&base.join("new.bin"), &[0u8; 4], age(1));
+        write_at(&base.join("ignored.txt"), &[0u8; 100], age(100));
+        std::fs::create_dir_all(base.join("dir.bin")).unwrap();
+
+        // Exactly max_bytes (8) and exactly max_age are retained.
+        prune_images(&base, now, 8, max_age);
+        assert!(base.join("exact.bin").exists());
+        assert!(!base.join("old.bin").exists());
+        assert!(base.join("new.bin").exists());
+        assert!(base.join("ignored.txt").exists());
+        assert!(base.join("dir.bin").is_dir());
+
+        // Shrinking the budget evicts the oldest remaining file first.
+        prune_images(&base, now, 4, max_age);
+        assert!(!base.join("exact.bin").exists());
+        assert!(base.join("new.bin").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

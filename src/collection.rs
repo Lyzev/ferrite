@@ -42,6 +42,32 @@ fn next_detail_offset(current: u32, raw_count: u32) -> Option<u32> {
     (raw_count > 0).then(|| current.saturating_add(raw_count))
 }
 
+/// Slice of filtered-index rows intersecting a virtualized visible range.
+/// Out-of-bounds or reversed ranges clamp to an empty slice.
+fn visible_filtered_indices(indices: &[u32], range: Range<usize>) -> &[u32] {
+    let end = range.end.min(indices.len());
+    let start = range.start.min(end);
+    &indices[start..end]
+}
+
+/// Candidate ids for detail prefetch, skipping already-attempted/in-flight rows.
+fn eligible_prefetch_ids(
+    ids: impl IntoIterator<Item = String>,
+    done: &std::collections::HashSet<String>,
+    in_flight: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    ids.into_iter()
+        .filter(|id| !done.contains(id) && !in_flight.contains(id))
+        .collect()
+}
+
+/// Append freshly fetched artist albums, dropping ids already loaded.
+fn append_unique_albums(cur: &mut Vec<AlbumSummary>, mut fresh: Vec<AlbumSummary>) {
+    let seen: std::collections::HashSet<&str> = cur.iter().map(|x| x.id.as_str()).collect();
+    fresh.retain(|x| !seen.contains(x.id.as_str()));
+    cur.extend(fresh);
+}
+
 /// Serialize a borrowed wrapper (no Detail clone on the landing path).
 fn save_detail_cache(kind: &str, id: &str, detail: &Detail, next_offset: u32) {
     #[derive(serde::Serialize)]
@@ -361,17 +387,11 @@ impl State {
             _ => return,
         };
         let tag = prefetch_tag(kind);
-        let mut to_queue = Vec::new();
-        {
+        let to_queue = {
             let pre = self.prefetch.lock().unwrap_or_else(|e| e.into_inner());
             let k = kind as usize;
-            for id in ids {
-                if pre.done[k].contains(&id) || pre.in_flight[k].contains(&id) {
-                    continue;
-                }
-                to_queue.push(id);
-            }
-        }
+            eligible_prefetch_ids(ids, &pre.done[k], &pre.in_flight[k])
+        };
         // Filesystem stats outside the lock, only for never-seen visible rows.
         let mut warm = Vec::new();
         let mut cold = Vec::new();
@@ -818,7 +838,7 @@ impl State {
                             s.detail_next_offset = next;
                         }
                         let fresh_tracks = tracks;
-                        let mut fresh_albums = albums;
+                        let fresh_albums = albums;
                         // Belt-and-braces dedupe (raw offsets should prevent
                         // overlap, but a shifted server page must not duplicate).
                         match &mut s.detail {
@@ -841,10 +861,7 @@ impl State {
                                 total: t,
                                 ..
                             }) => {
-                                let seen: std::collections::HashSet<&str> =
-                                    cur.iter().map(|x| x.id.as_str()).collect();
-                                fresh_albums.retain(|x| !seen.contains(x.id.as_str()));
-                                cur.extend(fresh_albums);
+                                append_unique_albums(cur, fresh_albums);
                                 *t = total;
                             }
                             None => {}
@@ -898,9 +915,7 @@ impl State {
         if kind == ListKind::Liked && !self.liked_filter_input.text.trim().is_empty() {
             let query = self.liked_filter_input.text.trim().to_lowercase();
             let indices = self.liked_filtered_indices(&query);
-            let end = range.end.min(indices.len());
-            let start = range.start.min(end);
-            for &idx in &indices[start..end] {
+            for &idx in visible_filtered_indices(&indices, range) {
                 if let Some(url) = self.liked[idx as usize].art(64) {
                     self.art.request(&url, 40.0, &handle);
                 }
@@ -917,9 +932,7 @@ impl State {
             };
             let urls: Vec<String> = match &self.detail {
                 Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) => {
-                    let end = range.end.min(indices.len());
-                    let start = range.start.min(end);
-                    indices[start..end]
+                    visible_filtered_indices(&indices, range)
                         .iter()
                         .filter_map(|&i| tracks[i as usize].art(64))
                         .collect()
@@ -1024,12 +1037,95 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::next_detail_offset;
+    use super::{
+        append_unique_albums, detail_cache_name, eligible_prefetch_ids, next_detail_offset,
+        prefetch_tag, visible_filtered_indices,
+    };
+    use crate::model::AlbumSummary;
+    use std::collections::HashSet;
+
+    fn album(id: &str) -> AlbumSummary {
+        serde_json::from_value(serde_json::json!({ "id": id, "name": id })).unwrap()
+    }
 
     #[test]
     fn empty_raw_pages_stop_pagination_progress() {
         assert_eq!(next_detail_offset(0, 50), Some(50));
         assert_eq!(next_detail_offset(50, 25), Some(75));
         assert_eq!(next_detail_offset(75, 0), None);
+        assert_eq!(next_detail_offset(0, 0), None);
+        assert_eq!(
+            next_detail_offset(u32::MAX - 2, 5),
+            Some(u32::MAX),
+            "offset addition saturates instead of wrapping"
+        );
+        assert_eq!(next_detail_offset(u32::MAX, 1), Some(u32::MAX));
+    }
+
+    #[test]
+    fn detail_cache_names_are_deterministic_safe_and_kind_scoped() {
+        let name = detail_cache_name("playlist", "../a/b:c");
+        assert!(name.starts_with("detail-playlist-"));
+        assert_eq!(name.len(), "detail-playlist-".len() + 24);
+        assert!(
+            name.rsplit('-')
+                .next()
+                .unwrap()
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        assert_eq!(name, detail_cache_name("playlist", "../a/b:c"));
+        assert_ne!(name, detail_cache_name("playlist", "../a/b:d"));
+        assert_ne!(name, detail_cache_name("album", "../a/b:c"));
+        assert!(!name.contains('/') && !name.contains('\\') && !name.contains(".."));
+    }
+
+    #[test]
+    fn prefetch_tags_cover_all_known_kinds() {
+        assert_eq!(prefetch_tag(0), "playlist");
+        assert_eq!(prefetch_tag(1), "album");
+        assert_eq!(prefetch_tag(2), "artist");
+        assert_eq!(prefetch_tag(9), "artist");
+    }
+
+    #[test]
+    fn visible_filtered_indices_clamp_and_handle_reversed_ranges() {
+        let indices = [2u32, 5, 7, 9];
+        assert_eq!(visible_filtered_indices(&indices, 0..4), &indices);
+        assert_eq!(visible_filtered_indices(&indices, 1..3), &[5, 7]);
+        assert_eq!(visible_filtered_indices(&indices, 2..99), &[7, 9]);
+        assert_eq!(visible_filtered_indices(&indices, 99..100), &[] as &[u32]);
+        let (reversed_start, reversed_end) = (3usize, 1usize);
+        assert_eq!(
+            visible_filtered_indices(&indices, reversed_start..reversed_end),
+            &[] as &[u32]
+        );
+        assert_eq!(visible_filtered_indices(&[], 0..5), &[] as &[u32]);
+    }
+
+    #[test]
+    fn prefetch_candidates_skip_done_and_in_flight_in_order() {
+        let done: HashSet<String> = ["done".to_string()].into_iter().collect();
+        let in_flight: HashSet<String> = ["busy".to_string()].into_iter().collect();
+        let ids = ["a", "done", "busy", "b", "a"]
+            .into_iter()
+            .map(String::from);
+        assert_eq!(
+            eligible_prefetch_ids(ids, &done, &in_flight),
+            vec!["a".to_string(), "b".to_string(), "a".to_string()]
+        );
+        assert!(eligible_prefetch_ids(Vec::new(), &done, &in_flight).is_empty());
+    }
+
+    #[test]
+    fn append_unique_albums_dedupes_against_existing_and_preserves_order() {
+        let mut cur = vec![album("a"), album("b")];
+        append_unique_albums(
+            &mut cur,
+            vec![album("b"), album("c"), album("a"), album("d"), album("c")],
+        );
+        let ids: Vec<&str> = cur.iter().map(|a| a.id.as_str()).collect();
+        // The fresh page itself is assumed server-deduped; existing ids are filtered.
+        assert_eq!(ids, ["a", "b", "c", "d", "c"]);
     }
 }

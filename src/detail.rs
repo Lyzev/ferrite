@@ -160,21 +160,53 @@ fn detail_more_retry_button(t: &Theme) -> El {
         .on_press(|s: &mut State| s.retry_detail_more())
 }
 
+fn detail_more_failed_state(has_error: bool, next_offset: u32, total: u32) -> bool {
+    has_error && next_offset < total
+}
+
 fn detail_more_failed(s: &State, total: u32) -> bool {
-    s.detail_error.is_some() && s.detail_next_offset < total
+    detail_more_failed_state(s.detail_error.is_some(), s.detail_next_offset, total)
+}
+
+fn detail_more_loading_state(
+    more_loading: bool,
+    has_error: bool,
+    next_offset: u32,
+    total: u32,
+) -> bool {
+    more_loading && !has_error && next_offset < total
 }
 
 fn detail_more_loading(s: &State, total: u32) -> bool {
-    s.detail_more_loading && s.detail_error.is_none() && s.detail_next_offset < total
+    detail_more_loading_state(
+        s.detail_more_loading,
+        s.detail_error.is_some(),
+        s.detail_next_offset,
+        total,
+    )
+}
+
+fn detail_more_retryable_state(
+    next_offset: u32,
+    total: u32,
+    has_error: bool,
+    query_active: bool,
+    more_loading: bool,
+    detail_loading: bool,
+) -> bool {
+    next_offset < total
+        && (has_error || (query_active && !more_loading && !detail_loading && next_offset > 0))
 }
 
 fn detail_more_retryable(s: &State, total: u32, query_active: bool) -> bool {
-    s.detail_next_offset < total
-        && (s.detail_error.is_some()
-            || (query_active
-                && !s.detail_more_loading
-                && !s.detail_loading
-                && s.detail_next_offset > 0))
+    detail_more_retryable_state(
+        s.detail_next_offset,
+        total,
+        s.detail_error.is_some(),
+        query_active,
+        s.detail_more_loading,
+        s.detail_loading,
+    )
 }
 
 /// Empty-but-total>0 means the fetch lost rows: offer a retry instead of a
@@ -700,6 +732,10 @@ fn album_group_label(group: &str) -> &'static str {
     }
 }
 
+fn collapse_description(desc: &str) -> String {
+    desc.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn detail_header(
     s: &State,
@@ -745,7 +781,7 @@ fn detail_header(
     if let Some(desc) = description {
         // Playlist descriptions arrive with arbitrary spacing; collapse it so the
         // text reads as one left-aligned block under the title, not scattered columns.
-        let collapsed = desc.split_whitespace().collect::<Vec<_>>().join(" ");
+        let collapsed = collapse_description(&desc);
         if !collapsed.is_empty() {
             texts = texts.child(el().h(8.0)).child(
                 text(collapsed)
@@ -774,4 +810,108 @@ fn detail_header(
             .child(actions);
     }
     row().key("detail-header").gap(20.0).child(art).child(texts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        album_group_label, collapse_description, detail_more_failed_state,
+        detail_more_loading_state, detail_more_retryable_state, meta_line, plural,
+    };
+
+    #[test]
+    fn plural_uses_singular_only_for_one() {
+        assert_eq!(plural(0, "track", "tracks"), "0 tracks");
+        assert_eq!(plural(1, "track", "tracks"), "1 track");
+        assert_eq!(plural(2, "track", "tracks"), "2 tracks");
+        assert_eq!(plural(1, "release", "releases"), "1 release");
+        assert_eq!(plural(u32::MAX, "track", "tracks"), "4294967295 tracks");
+    }
+
+    #[test]
+    fn meta_line_drops_blank_parts_and_keeps_order() {
+        assert_eq!(meta_line(&[]), "");
+        assert_eq!(
+            meta_line(&[
+                String::new(),
+                "  ".to_string(),
+                "By Owner".to_string(),
+                "10 tracks".to_string(),
+            ]),
+            "By Owner \u{2022} 10 tracks"
+        );
+        assert_eq!(
+            meta_line(&["Artist".to_string(), "  ".to_string(), "2024".to_string()]),
+            "Artist \u{2022} 2024"
+        );
+    }
+
+    #[test]
+    fn album_group_labels_map_known_groups_and_fall_back() {
+        assert_eq!(album_group_label("single"), "Single");
+        assert_eq!(album_group_label("ep"), "EP");
+        assert_eq!(album_group_label("compilation"), "Compilation");
+        assert_eq!(album_group_label("album"), "Album");
+        assert_eq!(album_group_label(""), "Album");
+        assert_eq!(album_group_label("Single"), "Album");
+        assert_eq!(album_group_label("appears_on"), "Album");
+    }
+
+    #[test]
+    fn description_whitespace_is_collapsed() {
+        assert_eq!(collapse_description("  hello \n\t world  "), "hello world");
+        assert_eq!(collapse_description(""), "");
+        assert_eq!(collapse_description(" \n\t "), "");
+        assert_eq!(collapse_description("one"), "one");
+    }
+
+    #[test]
+    fn detail_more_failed_and_loading_respect_totals_and_errors() {
+        assert!(detail_more_failed_state(true, 0, 50));
+        assert!(detail_more_failed_state(true, 49, 50));
+        assert!(!detail_more_failed_state(true, 50, 50));
+        assert!(!detail_more_failed_state(true, 51, 50));
+        assert!(!detail_more_failed_state(false, 0, 50));
+
+        assert!(detail_more_loading_state(true, false, 0, 50));
+        assert!(!detail_more_loading_state(true, true, 0, 50));
+        assert!(!detail_more_loading_state(false, false, 0, 50));
+        assert!(!detail_more_loading_state(true, false, 50, 50));
+        assert!(!detail_more_loading_state(true, false, 60, 50));
+    }
+
+    #[test]
+    fn detail_more_retryable_covers_error_query_and_offset_edges() {
+        // Error retry is available whenever more rows remain.
+        assert!(detail_more_retryable_state(
+            0, 50, true, false, false, false
+        ));
+        assert!(detail_more_retryable_state(25, 50, true, true, true, true));
+        assert!(!detail_more_retryable_state(
+            50, 50, true, true, false, false
+        ));
+        assert!(!detail_more_retryable_state(
+            60, 50, true, true, false, false
+        ));
+
+        // Active query without error requires a positive offset and idle state.
+        assert!(detail_more_retryable_state(
+            10, 50, false, true, false, false
+        ));
+        assert!(!detail_more_retryable_state(
+            0, 50, false, true, false, false
+        ));
+        assert!(!detail_more_retryable_state(
+            10, 50, false, false, false, false
+        ));
+        assert!(!detail_more_retryable_state(
+            10, 50, false, true, true, false
+        ));
+        assert!(!detail_more_retryable_state(
+            10, 50, false, true, false, true
+        ));
+        assert!(!detail_more_retryable_state(
+            50, 50, false, true, false, false
+        ));
+    }
 }
