@@ -21,7 +21,7 @@ pub const CONTEXT_SEARCH_TRACKS: &str = "ferrite:list:search-tracks";
 
 type NoDeviceFallback = Box<dyn FnOnce(&mut State) + Send>;
 
-#[derive(Clone, PartialEq, Default)]
+#[derive(Clone, PartialEq, Default, Debug)]
 pub enum Target {
     #[default]
     Local,
@@ -154,6 +154,126 @@ fn clear_timeout_state(timed_out_desired: &mut Option<bool>, status: &mut Option
     if status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
         *status = None;
     }
+}
+
+fn clear_timeout_state_if_confirmed(
+    timed_out_desired: &mut Option<bool>,
+    status: &mut Option<String>,
+    confirmed_playing: bool,
+) {
+    if *timed_out_desired == Some(confirmed_playing) {
+        clear_timeout_state(timed_out_desired, status);
+    }
+}
+
+fn settle_load_state(
+    playback: &mut PlaybackState,
+    target: &mut Target,
+    restore: bool,
+    keep_wanted: bool,
+) {
+    if restore {
+        if let Some(prev) = playback.pending_prev_context.take() {
+            playback.context_uri = prev;
+        }
+        if let Some(prev_target) = playback.pending_prev_target.take() {
+            *target = prev_target;
+        }
+    } else {
+        playback.pending_prev_context = None;
+        playback.pending_prev_target = None;
+    }
+    if !keep_wanted {
+        playback.pending_wanted_context = None;
+        playback.load_in_flight = false;
+    }
+}
+
+fn timeout_pending_state(
+    playback: &mut PlaybackState,
+    target: &mut Target,
+    status: &mut Option<String>,
+) {
+    playback.timed_out_desired = playback.play_pending;
+    playback.play_pending = None;
+    playback.play_pending_since = None;
+    settle_load_state(playback, target, true, true);
+    *status = Some(PENDING_TIMEOUT_MSG.to_string());
+}
+
+fn supersede_pending_state(
+    playback: &mut PlaybackState,
+    status: &mut Option<String>,
+    desired: bool,
+) {
+    // A timed-out load still in flight keeps its wanted stamp: the timeout
+    // message invites a transport retry press, and that press must not
+    // destroy the context the loader's late confirmation will stamp.
+    // (Load sites overwrite wanted right after superseding, so preserving
+    // here only affects transport presses; thread FIFO keeps Load first.)
+    let keep_wanted = playback.load_in_flight && playback.timed_out_desired.is_some();
+    playback.timed_out_desired = None;
+    if !keep_wanted {
+        playback.pending_wanted_context = None;
+    }
+    if status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
+        *status = None;
+    }
+    playback.play_pending = Some(desired);
+    playback.play_pending_since = Some(Instant::now());
+    playback.cmd_seq += 1;
+}
+
+fn invalidate_pending_state(
+    playback: &mut PlaybackState,
+    status: &mut Option<String>,
+    keep_load_seq: bool,
+) {
+    clear_timeout_state(&mut playback.timed_out_desired, status);
+    playback.play_pending = None;
+    playback.play_pending_since = None;
+    playback.cmd_seq += 1;
+    if !keep_load_seq {
+        playback.load_seq += 1;
+    }
+    playback.pending_prev_context = None;
+    playback.pending_prev_target = None;
+    playback.pending_wanted_context = None;
+    playback.load_in_flight = false;
+}
+
+fn saved_repeat_mode(repeat_context: bool, repeat_track: bool) -> RepeatMode {
+    if repeat_track {
+        RepeatMode::Track
+    } else if repeat_context {
+        RepeatMode::Context
+    } else {
+        RepeatMode::Off
+    }
+}
+
+fn restore_volume_pct(prev_volume: f32) -> u32 {
+    if prev_volume > 0.0 {
+        volume_pct(prev_volume).max(1)
+    } else {
+        50
+    }
+}
+
+fn next_repeat_mode(current: Option<RepeatMode>) -> RepeatMode {
+    match current {
+        Some(RepeatMode::Off) => RepeatMode::Context,
+        Some(RepeatMode::Context) => RepeatMode::Track,
+        _ => RepeatMode::Off,
+    }
+}
+
+fn toggled_shuffle(current: Option<bool>) -> bool {
+    current.map(|on| !on).unwrap_or(true)
+}
+
+fn clamped_volume_percent(percent: u32) -> u32 {
+    percent.min(100)
 }
 
 const LOCAL_UNAVAILABLE_MSG: &str = "Local player unavailable \u{2014} try again in a moment.";
@@ -437,13 +557,7 @@ impl State {
             tracks: saved.tracks.clone(),
         });
         self.playback.session_saved_at = Some(Instant::now());
-        let saved_repeat = if saved.repeat_track {
-            RepeatMode::Track
-        } else if saved.repeat_context {
-            RepeatMode::Context
-        } else {
-            RepeatMode::Off
-        };
+        let saved_repeat = saved_repeat_mode(saved.repeat_context, saved.repeat_track);
         self.playback.restore_controls = Some((saved.shuffle, saved_repeat));
         let load_context = if saved.tracks.is_some() {
             None
@@ -481,16 +595,12 @@ impl State {
             && since.elapsed() > Duration::from_secs(10)
             && !waiting_for_build
         {
-            self.playback.timed_out_desired = self.playback.play_pending;
-            self.playback.play_pending = None;
-            self.playback.play_pending_since = None;
-            self.settle_load_keep(true, true);
+            timeout_pending_state(&mut self.playback, &mut self.target, &mut self.status);
             if self.player_tx.is_some() {
                 // Don't let the timed-out load start playing later under the
                 // restored identity.
                 self.local_cmd(PlayerCmd::Pause);
             }
-            self.status = Some(PENDING_TIMEOUT_MSG.to_string());
             changed = true;
         }
         if self.playback.is_playing()
@@ -823,21 +933,7 @@ impl State {
     /// keep_wanted: timeout restore preserves the wanted-context stamp so a
     /// late TrackStarted still stamps the load's own context, not the origin's.
     pub(crate) fn settle_load_keep(&mut self, restore: bool, keep_wanted: bool) {
-        if restore {
-            if let Some(prev) = self.playback.pending_prev_context.take() {
-                self.playback.context_uri = prev;
-            }
-            if let Some(prev_target) = self.playback.pending_prev_target.take() {
-                self.target = prev_target;
-            }
-        } else {
-            self.playback.pending_prev_context = None;
-            self.playback.pending_prev_target = None;
-        }
-        if !keep_wanted {
-            self.playback.pending_wanted_context = None;
-            self.playback.load_in_flight = false;
-        }
+        settle_load_state(&mut self.playback, &mut self.target, restore, keep_wanted);
     }
 
     /// Every new play/pause command supersedes any timed-out command: drop the
@@ -846,22 +942,13 @@ impl State {
     /// Transferring devices invalidates any in-flight command state: pending
     /// spinner, rollback pair, and seqs (late local events become stale).
     pub(crate) fn invalidate_pending(&mut self) {
-        self.clear_timed_out();
-        self.playback.play_pending = None;
-        self.playback.play_pending_since = None;
-        self.playback.cmd_seq += 1;
-        self.playback.load_seq += 1;
-        self.settle_load(false);
+        invalidate_pending_state(&mut self.playback, &mut self.status, false);
     }
 
     /// Like invalidate_pending, but keep load_seq so the still-running local
     /// player thread's events (stamped with its existing seq) stay valid.
     fn invalidate_pending_keep_local_seq(&mut self) {
-        self.clear_timed_out();
-        self.playback.play_pending = None;
-        self.playback.play_pending_since = None;
-        self.playback.cmd_seq += 1;
-        self.settle_load(false);
+        invalidate_pending_state(&mut self.playback, &mut self.status, true);
     }
 
     /// Discard any in-flight /me/player poll result and clear its loading gate
@@ -881,28 +968,15 @@ impl State {
     /// when it matches the desired state. (Playing/TrackStarted uses
     /// clear_timed_out because it resolves either timeout direction.)
     pub(crate) fn clear_timed_out_if_confirmed(&mut self, confirmed_playing: bool) {
-        if self.playback.timed_out_desired == Some(confirmed_playing) {
-            clear_timeout_state(&mut self.playback.timed_out_desired, &mut self.status);
-        }
+        clear_timeout_state_if_confirmed(
+            &mut self.playback.timed_out_desired,
+            &mut self.status,
+            confirmed_playing,
+        );
     }
 
     pub(crate) fn supersede_pending(&mut self, desired: bool) {
-        // A timed-out load still in flight keeps its wanted stamp: the timeout
-        // message invites a transport retry press, and that press must not
-        // destroy the context the loader's late confirmation will stamp.
-        // (Load sites overwrite wanted right after superseding, so preserving
-        // here only affects transport presses; thread FIFO keeps Load first.)
-        let keep_wanted = self.playback.load_in_flight && self.playback.timed_out_desired.is_some();
-        self.playback.timed_out_desired = None;
-        if !keep_wanted {
-            self.playback.pending_wanted_context = None;
-        }
-        if self.status.as_deref() == Some(PENDING_TIMEOUT_MSG) {
-            self.status = None;
-        }
-        self.playback.play_pending = Some(desired);
-        self.playback.play_pending_since = Some(Instant::now());
-        self.playback.cmd_seq += 1;
+        supersede_pending_state(&mut self.playback, &mut self.status, desired);
     }
 
     /// After a start attempt: if the local player thread couldn't start, fail the
@@ -1295,7 +1369,7 @@ impl State {
     }
 
     fn apply_volume_percent(&mut self, percent: u32) {
-        let percent = percent.min(100);
+        let percent = clamped_volume_percent(percent);
         self.playback.volume = percent as f32 / 100.0;
         self.settings.volume = self.playback.volume;
         store::save_settings(&self.settings.clone());
@@ -1366,12 +1440,7 @@ impl State {
         if self.playback.track().is_none() {
             return;
         }
-        let on = self
-            .playback
-            .snapshot
-            .as_ref()
-            .map(|s| !s.shuffle)
-            .unwrap_or(true);
+        let on = toggled_shuffle(self.playback.snapshot.as_ref().map(|s| s.shuffle));
         self.set_shuffle_direct(on);
     }
 
@@ -1399,11 +1468,7 @@ impl State {
         if self.playback.track().is_none() {
             return;
         }
-        let next = match self.playback.snapshot.as_ref().map(|s| s.repeat) {
-            Some(RepeatMode::Off) => RepeatMode::Context,
-            Some(RepeatMode::Context) => RepeatMode::Track,
-            _ => RepeatMode::Off,
-        };
+        let next = next_repeat_mode(self.playback.snapshot.as_ref().map(|s| s.repeat));
         self.set_repeat_mode(next);
     }
 
@@ -1515,11 +1580,7 @@ impl State {
             self.playback.prev_volume = self.playback.volume;
             self.set_volume_percent(0);
         } else {
-            let restore_pct = if self.playback.prev_volume > 0.0 {
-                volume_pct(self.playback.prev_volume).max(1)
-            } else {
-                50
-            };
+            let restore_pct = restore_volume_pct(self.playback.prev_volume);
             self.set_volume_percent(restore_pct);
         }
     }
@@ -1530,10 +1591,14 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{
-        PENDING_TIMEOUT_MSG, clear_timeout_state, liked_uris_and_offset, next_wheel_volume,
-        wheel_volume_delta,
+        PENDING_TIMEOUT_MSG, PlaybackState, SavedSession, Target, clamped_volume_percent,
+        clear_timeout_state, clear_timeout_state_if_confirmed, invalidate_pending_state,
+        liked_uris_and_offset, next_repeat_mode, next_wheel_volume, restore_volume_pct,
+        same_context, saved_repeat_mode, settle_load_state, supersede_pending_state,
+        timeout_pending_state, toggled_shuffle, volume_pct, wheel_volume_delta,
     };
-    use crate::model::TrackRow;
+    use crate::model::{Device, PlayerSnapshot, RepeatMode, TrackRow};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn confirmed_playing_clears_any_timeout_direction() {
@@ -1621,5 +1686,476 @@ mod tests {
         assert!((rem + 0.2).abs() < 1e-5);
         assert_eq!(next_wheel_volume(99, 0.8, 5.0), (100, 0.0));
         assert_eq!(next_wheel_volume(1, -0.8, -5.0), (0, 0.0));
+        // Clamping at either end drops any fractional carry.
+        assert_eq!(next_wheel_volume(0, 0.6, -5.0), (0, 0.0));
+        assert_eq!(next_wheel_volume(100, -0.6, 5.0), (100, 0.0));
+        let (pct, rem) = next_wheel_volume(50, 0.0, -0.4);
+        assert_eq!(pct, 50);
+        assert!((rem + 0.4).abs() < 1e-5);
+        let (pct, rem) = next_wheel_volume(pct, rem, -0.4);
+        assert_eq!(pct, 49);
+        assert!((rem - 0.2).abs() < 1e-5);
+        let (pct, rem) = next_wheel_volume(50, 0.3, 0.0);
+        assert_eq!(pct, 50);
+        assert!((rem - 0.3).abs() < 1e-5);
+    }
+
+    #[test]
+    fn context_canonicalization_treats_collection_spellings_as_liked() {
+        assert!(same_context(
+            "spotify:collection:liked",
+            "spotify:user:abc:collection"
+        ));
+        assert!(same_context(
+            "spotify:user:abc:collection",
+            "spotify:user:xyz:collection"
+        ));
+        assert!(same_context(
+            "spotify:collection:liked",
+            "spotify:collection:liked"
+        ));
+        assert!(!same_context(
+            "spotify:collection:liked",
+            "spotify:playlist:liked"
+        ));
+        assert!(same_context("spotify:playlist:a", "spotify:playlist:a"));
+        assert!(!same_context("spotify:playlist:a", "spotify:playlist:b"));
+        assert!(!same_context("", "spotify:collection:liked"));
+        assert!(same_context("", ""));
+    }
+
+    #[test]
+    fn timeout_pending_restores_origin_but_keeps_wanted_and_in_flight() {
+        for desired in [true, false] {
+            let mut playback = PlaybackState {
+                context_uri: Some("spotify:album:new".to_string()),
+                pending_prev_context: Some(Some("spotify:playlist:prev".to_string())),
+                pending_prev_target: Some(Target::Remote("phone".to_string())),
+                pending_wanted_context: Some(Some("spotify:album:new".to_string())),
+                load_in_flight: true,
+                play_pending: Some(desired),
+                play_pending_since: Some(Instant::now()),
+                ..Default::default()
+            };
+            let mut target = Target::Local;
+            let mut status = None;
+
+            timeout_pending_state(&mut playback, &mut target, &mut status);
+
+            assert_eq!(playback.timed_out_desired, Some(desired));
+            assert_eq!(playback.play_pending, None);
+            assert!(playback.play_pending_since.is_none());
+            assert_eq!(
+                playback.context_uri.as_deref(),
+                Some("spotify:playlist:prev")
+            );
+            assert!(target == Target::Remote("phone".to_string()));
+            assert_eq!(playback.pending_prev_context, None);
+            assert_eq!(playback.pending_prev_target, None);
+            assert_eq!(
+                playback.pending_wanted_context,
+                Some(Some("spotify:album:new".to_string()))
+            );
+            assert!(playback.load_in_flight);
+            assert_eq!(status.as_deref(), Some(PENDING_TIMEOUT_MSG));
+        }
+    }
+
+    #[test]
+    fn settle_load_restore_discard_and_keep_wanted_transitions() {
+        let mut playback = PlaybackState {
+            context_uri: Some("new".to_string()),
+            pending_prev_context: Some(None),
+            pending_prev_target: Some(Target::Remote("dev".to_string())),
+            pending_wanted_context: Some(Some("new".to_string())),
+            load_in_flight: true,
+            ..Default::default()
+        };
+        let mut target = Target::Local;
+
+        settle_load_state(&mut playback, &mut target, true, true);
+
+        assert_eq!(playback.context_uri, None);
+        assert!(target == Target::Remote("dev".to_string()));
+        assert_eq!(playback.pending_prev_context, None);
+        assert_eq!(playback.pending_prev_target, None);
+        assert_eq!(
+            playback.pending_wanted_context,
+            Some(Some("new".to_string()))
+        );
+        assert!(playback.load_in_flight);
+
+        playback.context_uri = Some("current".to_string());
+        playback.pending_prev_context = Some(Some("old".to_string()));
+        playback.pending_prev_target = Some(Target::Local);
+        playback.pending_wanted_context = Some(Some("wanted".to_string()));
+        playback.load_in_flight = true;
+        target = Target::Remote("x".to_string());
+
+        settle_load_state(&mut playback, &mut target, false, false);
+
+        assert_eq!(playback.context_uri.as_deref(), Some("current"));
+        assert!(target == Target::Remote("x".to_string()));
+        assert_eq!(playback.pending_prev_context, None);
+        assert_eq!(playback.pending_prev_target, None);
+        assert_eq!(playback.pending_wanted_context, None);
+        assert!(!playback.load_in_flight);
+    }
+
+    #[test]
+    fn confirmed_timeout_clears_only_matching_direction_and_timeout_status() {
+        let mut desired = Some(false);
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+        clear_timeout_state_if_confirmed(&mut desired, &mut status, true);
+        assert_eq!(desired, Some(false));
+        assert_eq!(status.as_deref(), Some(PENDING_TIMEOUT_MSG));
+
+        clear_timeout_state_if_confirmed(&mut desired, &mut status, false);
+        assert_eq!(desired, None);
+        assert_eq!(status, None);
+
+        let mut desired = Some(true);
+        let mut status = Some("Other status".to_string());
+        clear_timeout_state_if_confirmed(&mut desired, &mut status, true);
+        assert_eq!(desired, None);
+        assert_eq!(status.as_deref(), Some("Other status"));
+    }
+
+    #[test]
+    fn supersede_pending_drops_or_preserves_wanted_context() {
+        let mut playback = PlaybackState {
+            cmd_seq: 3,
+            load_in_flight: true,
+            pending_wanted_context: Some(Some("wanted".to_string())),
+            play_pending: Some(false),
+            ..Default::default()
+        };
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+
+        supersede_pending_state(&mut playback, &mut status, true);
+
+        assert_eq!(playback.play_pending, Some(true));
+        assert!(playback.play_pending_since.is_some());
+        assert_eq!(playback.cmd_seq, 4);
+        assert_eq!(playback.timed_out_desired, None);
+        assert_eq!(playback.pending_wanted_context, None);
+        assert_eq!(status, None);
+
+        let mut playback = PlaybackState {
+            load_in_flight: true,
+            timed_out_desired: Some(false),
+            pending_wanted_context: Some(None),
+            ..Default::default()
+        };
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+        supersede_pending_state(&mut playback, &mut status, false);
+        assert_eq!(playback.play_pending, Some(false));
+        assert_eq!(playback.timed_out_desired, None);
+        assert_eq!(playback.pending_wanted_context, Some(None));
+        assert_eq!(status, None);
+
+        let mut playback = PlaybackState::default();
+        let mut status = Some("Keep me".to_string());
+        supersede_pending_state(&mut playback, &mut status, true);
+        assert_eq!(status.as_deref(), Some("Keep me"));
+    }
+
+    #[test]
+    fn invalidate_pending_bumps_seqs_and_optionally_keeps_load_seq() {
+        let mut playback = PlaybackState {
+            cmd_seq: 5,
+            load_seq: 7,
+            timed_out_desired: Some(true),
+            play_pending: Some(true),
+            play_pending_since: Some(Instant::now()),
+            pending_prev_context: Some(Some("prev".to_string())),
+            pending_prev_target: Some(Target::Remote("dev".to_string())),
+            pending_wanted_context: Some(Some("wanted".to_string())),
+            load_in_flight: true,
+            ..Default::default()
+        };
+        let mut status = Some(PENDING_TIMEOUT_MSG.to_string());
+
+        invalidate_pending_state(&mut playback, &mut status, false);
+        assert_eq!(playback.cmd_seq, 6);
+        assert_eq!(playback.load_seq, 8);
+        assert_eq!(playback.timed_out_desired, None);
+        assert_eq!(playback.play_pending, None);
+        assert!(playback.play_pending_since.is_none());
+        assert_eq!(playback.pending_prev_context, None);
+        assert_eq!(playback.pending_prev_target, None);
+        assert_eq!(playback.pending_wanted_context, None);
+        assert!(!playback.load_in_flight);
+        assert_eq!(status, None);
+
+        playback.cmd_seq = 10;
+        playback.load_seq = 20;
+        playback.play_pending = Some(false);
+        let mut status = Some("Other".to_string());
+        invalidate_pending_state(&mut playback, &mut status, true);
+        assert_eq!(playback.cmd_seq, 11);
+        assert_eq!(playback.load_seq, 20);
+        assert_eq!(playback.play_pending, None);
+        assert_eq!(status.as_deref(), Some("Other"));
+    }
+
+    #[test]
+    fn saved_session_defaults_roundtrip_and_repeat_mapping() {
+        let defaults: SavedSession = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.ui_context, None);
+        assert_eq!(defaults.tracks, None);
+        assert_eq!(defaults.current_uri, None);
+        assert_eq!(defaults.position_ms, 0);
+        assert!(!defaults.shuffle);
+        assert!(!defaults.repeat_context);
+        assert!(!defaults.repeat_track);
+
+        let saved = SavedSession {
+            ui_context: Some("spotify:playlist:p".to_string()),
+            tracks: Some(vec!["spotify:track:a".to_string()]),
+            current_uri: Some("spotify:track:a".to_string()),
+            position_ms: 1234,
+            shuffle: true,
+            repeat_context: true,
+            repeat_track: false,
+        };
+        let json = serde_json::to_string(&saved).unwrap();
+        let back: SavedSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui_context.as_deref(), Some("spotify:playlist:p"));
+        assert_eq!(back.tracks, Some(vec!["spotify:track:a".to_string()]));
+        assert_eq!(back.current_uri.as_deref(), Some("spotify:track:a"));
+        assert_eq!(back.position_ms, 1234);
+        assert!(back.shuffle);
+        assert!(back.repeat_context);
+        assert!(!back.repeat_track);
+
+        assert!(saved_repeat_mode(false, false) == RepeatMode::Off);
+        assert!(saved_repeat_mode(true, false) == RepeatMode::Context);
+        assert!(saved_repeat_mode(false, true) == RepeatMode::Track);
+        assert!(saved_repeat_mode(true, true) == RepeatMode::Track);
+    }
+
+    #[test]
+    fn volume_boundaries_round_clamp_and_restore() {
+        assert_eq!(volume_pct(-0.2), 0);
+        assert_eq!(volume_pct(0.0), 0);
+        assert_eq!(volume_pct(0.004), 0);
+        assert_eq!(volume_pct(0.005), 1);
+        assert_eq!(volume_pct(0.125), 13);
+        assert_eq!(volume_pct(0.994), 99);
+        assert_eq!(volume_pct(0.995), 100);
+        assert_eq!(volume_pct(1.0), 100);
+        assert_eq!(volume_pct(1.5), 100);
+
+        assert_eq!(clamped_volume_percent(0), 0);
+        assert_eq!(clamped_volume_percent(50), 50);
+        assert_eq!(clamped_volume_percent(100), 100);
+        assert_eq!(clamped_volume_percent(101), 100);
+        assert_eq!(clamped_volume_percent(u32::MAX), 100);
+
+        assert_eq!(restore_volume_pct(0.001), 1);
+        assert_eq!(restore_volume_pct(0.004), 1);
+        assert_eq!(restore_volume_pct(0.5), 50);
+        assert_eq!(restore_volume_pct(1.0), 100);
+        assert_eq!(restore_volume_pct(0.0), 50);
+        assert_eq!(restore_volume_pct(-0.1), 50);
+        assert_eq!(restore_volume_pct(f32::NAN), 50);
+    }
+
+    #[test]
+    fn wheel_delta_ignores_non_finite_ticks_and_tiny_motion() {
+        let nan_ticks = rune::WheelEvent::new(0.0, 24.0).ticks(Some(f32::NAN));
+        assert_eq!(wheel_volume_delta(&nan_ticks), Some(1.0));
+        let inf_ticks = rune::WheelEvent::new(0.0, 0.0).ticks(Some(f32::INFINITY));
+        assert_eq!(wheel_volume_delta(&inf_ticks), None);
+        let diagonal_ticks = rune::WheelEvent::new(24.0, 0.0).ticks(Some(1.0));
+        assert_eq!(wheel_volume_delta(&diagonal_ticks), Some(5.0));
+        let trackpad_down = rune::WheelEvent::new(0.0, -12.0).precise(true);
+        assert_eq!(wheel_volume_delta(&trackpad_down), Some(-0.5));
+        let tiny = rune::WheelEvent::new(0.0, 1e-9).precise(true);
+        assert_eq!(wheel_volume_delta(&tiny), None);
+    }
+
+    #[test]
+    fn liked_uris_skip_empty_entries_without_reordering() {
+        let rows = vec![
+            row(""),
+            row("spotify:track:a"),
+            row("spotify:track:b"),
+            row("spotify:track:c"),
+        ];
+        let (uris, offset) = liked_uris_and_offset(&rows, Some("spotify:track:c"));
+        assert_eq!(
+            uris,
+            vec![
+                "spotify:track:a".to_string(),
+                "spotify:track:b".to_string(),
+                "spotify:track:c".to_string()
+            ]
+        );
+        assert_eq!(offset.as_deref(), Some("spotify:track:c"));
+        let (uris, offset) = liked_uris_and_offset(&rows, Some(""));
+        assert_eq!(uris.len(), 3);
+        assert_eq!(offset, None);
+        let empty_rows = vec![row("")];
+        assert_eq!(
+            liked_uris_and_offset(&empty_rows, Some("")),
+            (Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn shuffle_and_repeat_helpers_cycle_boundaries() {
+        assert!(next_repeat_mode(None) == RepeatMode::Off);
+        assert!(next_repeat_mode(Some(RepeatMode::Off)) == RepeatMode::Context);
+        assert!(next_repeat_mode(Some(RepeatMode::Context)) == RepeatMode::Track);
+        assert!(next_repeat_mode(Some(RepeatMode::Track)) == RepeatMode::Off);
+
+        assert!(toggled_shuffle(None));
+        assert!(!toggled_shuffle(Some(true)));
+        assert!(toggled_shuffle(Some(false)));
+    }
+
+    fn snapshot(
+        uri: &str,
+        context: Option<&str>,
+        playing: bool,
+        progress_ms: u64,
+        duration_ms: u64,
+        device_volume: Option<u32>,
+    ) -> PlayerSnapshot {
+        PlayerSnapshot {
+            context_uri: context.map(str::to_string),
+            track: Some(row(uri)),
+            is_playing: playing,
+            progress_ms,
+            duration_ms,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            device: Some(Device {
+                id: "dev".to_string(),
+                name: "Ferrite".to_string(),
+                kind: "Speaker".to_string(),
+                volume_percent: device_volume,
+            }),
+        }
+    }
+
+    #[test]
+    fn show_updates_anchors_context_pending_confirmation_and_volume_lock() {
+        let mut playback = PlaybackState {
+            stopped: true,
+            seek_preview: Some(42),
+            ..Default::default()
+        };
+        playback.show(snapshot(
+            "spotify:track:a",
+            Some("spotify:album:x"),
+            false,
+            1500,
+            3000,
+            Some(40),
+        ));
+        assert_eq!(playback.context_uri.as_deref(), Some("spotify:album:x"));
+        assert_eq!(playback.display_ms, 1500);
+        assert_eq!(playback.anchor_ms, 1500);
+        assert!(playback.anchor_at.is_some());
+        assert_eq!(playback.device_id.as_deref(), Some("dev"));
+        assert!((playback.volume - 0.40).abs() < 1e-6);
+        assert!(!playback.stopped);
+        assert_eq!(playback.seek_preview, None);
+        assert_eq!(
+            playback.track().map(|t| t.uri.as_str()),
+            Some("spotify:track:a")
+        );
+        assert!(!playback.is_playing());
+
+        playback.seek_preview = Some(777);
+        playback.volume_wheel_due = Some(Instant::now());
+        playback.show(snapshot(
+            "spotify:track:a",
+            Some("spotify:album:x"),
+            true,
+            200,
+            3000,
+            Some(90),
+        ));
+        assert_eq!(playback.seek_preview, Some(777));
+        assert!((playback.volume - 0.40).abs() < 1e-6);
+        assert!(playback.is_playing());
+
+        playback.volume_wheel_due = None;
+        playback.show(snapshot("spotify:track:a", None, true, 300, 3000, Some(55)));
+        assert_eq!(playback.context_uri, None);
+        assert!((playback.volume - 0.55).abs() < 1e-6);
+
+        playback.play_pending = Some(true);
+        playback.play_pending_since = Some(Instant::now());
+        playback.pending_prev_context = Some(Some("prev".to_string()));
+        playback.pending_prev_target = Some(Target::Remote("phone".to_string()));
+        playback.pending_wanted_context = Some(Some("wanted".to_string()));
+        playback.load_in_flight = true;
+        playback.show(snapshot(
+            "spotify:track:b",
+            Some("wanted"),
+            false,
+            0,
+            100,
+            None,
+        ));
+        assert_eq!(playback.play_pending, Some(true));
+        assert!(playback.load_in_flight);
+        playback.show(snapshot(
+            "spotify:track:b",
+            Some("wanted"),
+            true,
+            0,
+            100,
+            None,
+        ));
+        assert_eq!(playback.play_pending, None);
+        assert!(playback.play_pending_since.is_none());
+        assert_eq!(playback.pending_prev_context, None);
+        assert_eq!(playback.pending_prev_target, None);
+        assert_eq!(playback.pending_wanted_context, None);
+        assert!(!playback.load_in_flight);
+
+        playback.play_pending = Some(false);
+        playback.play_pending_since = Some(Instant::now());
+        playback.show(snapshot(
+            "spotify:track:b",
+            Some("wanted"),
+            false,
+            0,
+            100,
+            None,
+        ));
+        assert_eq!(playback.play_pending, None);
+    }
+
+    #[test]
+    fn current_position_interpolates_and_clamps_to_duration() {
+        let mut playback = PlaybackState::default();
+        playback.show(snapshot("spotify:track:a", None, false, 1200, 1000, None));
+        assert_eq!(playback.current_position_ms(), 1000);
+
+        let mut playback = PlaybackState::default();
+        playback.show(snapshot("spotify:track:a", None, true, 500, 1000, None));
+        playback.anchor_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(playback.current_position_ms(), 1000);
+
+        let mut playback = PlaybackState::default();
+        playback.show(snapshot("spotify:track:a", None, false, 750, 0, None));
+        assert_eq!(playback.current_position_ms(), 750);
+
+        let mut playback = PlaybackState::default();
+        playback.show(snapshot("spotify:track:a", None, true, 100, 5000, None));
+        playback.anchor_at = Some(Instant::now());
+        let pos = playback.current_position_ms();
+        assert!((100..1000).contains(&pos));
+
+        playback.anchor_at = None;
+        playback.display_ms = 234;
+        assert_eq!(playback.current_position_ms(), 234);
     }
 }

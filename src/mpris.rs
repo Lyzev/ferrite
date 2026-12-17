@@ -80,6 +80,18 @@ fn track_path_matches(current_track_id: &str, path: &str) -> bool {
     !current_track_id.is_empty() && track_path(current_track_id) == path
 }
 
+fn seek_target_ms(current_ms: u64, offset_us: i64) -> u64 {
+    (current_ms as i64).saturating_add(offset_us / 1000).max(0) as u64
+}
+
+fn position_ms_from_micros(position_us: i64) -> u64 {
+    (position_us / 1000).max(0) as u64
+}
+
+fn volume_percent_from_unit(value: f64) -> u32 {
+    (value.clamp(0.0, 1.0) * 100.0) as u32
+}
+
 fn metadata_map(snap: &MprisSnapshot) -> HashMap<String, OwnedValue> {
     let mut m: HashMap<String, OwnedValue> = HashMap::new();
     let mut put = |k: &str, v: Value<'_>| {
@@ -199,9 +211,7 @@ impl PlayerIface {
         self.update(|s, _| s.prev_track());
     }
     fn seek(&self, offset: i64) {
-        let pos = (self.snapshot().position_ms() as i64)
-            .saturating_add(offset / 1000)
-            .max(0) as u64;
+        let pos = seek_target_ms(self.snapshot().position_ms(), offset);
         self.update(move |s, _| s.seek_ms(pos));
     }
     fn set_position(&self, track_id: ObjectPath<'_>, position: i64) -> zbus::fdo::Result<()> {
@@ -212,7 +222,7 @@ impl PlayerIface {
                 "{path} is not the current track"
             )));
         }
-        let pos = (position / 1000).max(0) as u64;
+        let pos = position_ms_from_micros(position);
         self.update(move |s, _| s.seek_ms(pos));
         Ok(())
     }
@@ -285,7 +295,7 @@ impl PlayerIface {
     }
     #[zbus(property)]
     fn set_volume(&self, value: f64) {
-        let pct = (value.clamp(0.0, 1.0) * 100.0) as u32;
+        let pct = volume_percent_from_unit(value);
         self.update(move |s, _| s.set_volume_percent(pct));
     }
 
@@ -434,6 +444,7 @@ async fn serve(handle: AppHandle<State>, snap: SharedSnapshot) -> zbus::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn metadata_uses_standard_mpris_art_key() {
@@ -473,5 +484,152 @@ mod tests {
         assert_eq!(snap.playback_status(), "Stopped");
         snap.playing = true;
         assert_eq!(snap.playback_status(), "Stopped");
+    }
+
+    #[test]
+    fn playback_status_edges_for_empty_track_and_playing() {
+        assert_eq!(MprisSnapshot::default().playback_status(), "Stopped");
+        let empty_playing = MprisSnapshot {
+            track_id: String::new(),
+            playing: true,
+            ..Default::default()
+        };
+        assert_eq!(empty_playing.playback_status(), "Stopped");
+        let playing = MprisSnapshot {
+            track_id: "abc".to_string(),
+            playing: true,
+            ..Default::default()
+        };
+        assert_eq!(playing.playback_status(), "Playing");
+        let stopped = MprisSnapshot {
+            playing: false,
+            stopped: true,
+            ..Default::default()
+        };
+        assert_eq!(stopped.playback_status(), "Stopped");
+    }
+
+    #[test]
+    fn track_path_edges_and_metadata_omit_empty_track_or_art() {
+        assert_eq!(track_path(""), "/com/ferrite/track/");
+        assert_eq!(track_path("abc"), "/com/ferrite/track/abc");
+        assert!(!track_path_matches("abc", "/com/ferrite/track/"));
+        assert!(!track_path_matches("abc", "com/ferrite/track/abc"));
+
+        assert!(metadata_map(&MprisSnapshot::default()).is_empty());
+        let title_only = MprisSnapshot {
+            title: "Only title".to_string(),
+            ..Default::default()
+        };
+        assert!(metadata_map(&title_only).is_empty());
+
+        let no_art = MprisSnapshot {
+            title: "Track".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            track_id: "abc".to_string(),
+            duration_ms: 0,
+            art_url: String::new(),
+            ..Default::default()
+        };
+        let meta = metadata_map(&no_art);
+        assert!(!meta.contains_key("mpris:artUrl"));
+        for key in [
+            "mpris:trackid",
+            "mpris:length",
+            "xesam:title",
+            "xesam:artist",
+            "xesam:album",
+            "xesam:url",
+        ] {
+            assert!(meta.contains_key(key), "missing {key}");
+        }
+    }
+
+    #[test]
+    fn position_interpolation_and_clamping_edges() {
+        let mut snap = MprisSnapshot {
+            anchor_ms: 500,
+            duration_ms: 1000,
+            playing: false,
+            anchor_at: Some(Instant::now() - Duration::from_secs(5)),
+            ..Default::default()
+        };
+        assert_eq!(snap.position_ms(), 500);
+
+        snap.playing = true;
+        snap.anchor_ms = 500;
+        snap.anchor_at = Some(Instant::now() - Duration::from_secs(5));
+        assert_eq!(snap.position_ms(), 1000);
+
+        snap.duration_ms = 0;
+        snap.anchor_ms = 500;
+        snap.anchor_at = Some(Instant::now() - Duration::from_secs(5));
+        assert!(snap.position_ms() >= 5500);
+
+        snap.playing = false;
+        assert_eq!(snap.position_ms(), 500);
+
+        let paused_over = MprisSnapshot {
+            anchor_ms: 2000,
+            duration_ms: 1500,
+            playing: false,
+            ..Default::default()
+        };
+        assert_eq!(paused_over.position_ms(), 1500);
+
+        let fresh = MprisSnapshot {
+            anchor_ms: 700,
+            duration_ms: 1000,
+            playing: true,
+            anchor_at: Some(Instant::now()),
+            ..Default::default()
+        };
+        let pos = fresh.position_ms();
+        assert!((700..1000).contains(&pos));
+    }
+
+    #[test]
+    fn seek_and_volume_unit_conversions_clamp_edges() {
+        assert_eq!(seek_target_ms(1000, 500_000), 1500);
+        assert_eq!(seek_target_ms(1000, -500_000), 500);
+        assert_eq!(seek_target_ms(1000, -2_000_000), 0);
+        assert_eq!(seek_target_ms(1000, 1500), 1001);
+        assert_eq!(seek_target_ms(0, -999), 0);
+        assert_eq!(seek_target_ms(i64::MAX as u64, i64::MAX), i64::MAX as u64);
+
+        assert_eq!(position_ms_from_micros(-1), 0);
+        assert_eq!(position_ms_from_micros(-999), 0);
+        assert_eq!(position_ms_from_micros(999), 0);
+        assert_eq!(position_ms_from_micros(1000), 1);
+        assert_eq!(position_ms_from_micros(1_999_999), 1999);
+
+        assert_eq!(volume_percent_from_unit(-0.5), 0);
+        assert_eq!(volume_percent_from_unit(0.0), 0);
+        assert_eq!(volume_percent_from_unit(0.999), 99);
+        assert_eq!(volume_percent_from_unit(1.0), 100);
+        assert_eq!(volume_percent_from_unit(2.0), 100);
+        assert_eq!(volume_percent_from_unit(f64::NAN), 0);
+    }
+
+    #[test]
+    fn fingerprint_tracks_metadata_and_state_changes() {
+        let base = MprisSnapshot {
+            track_id: "t".to_string(),
+            title: "Title".to_string(),
+            volume: 0.5,
+            ..Default::default()
+        };
+        let fp = base.fingerprint();
+        assert!(fp.contains("0.500"));
+        let mut paused = base.clone();
+        paused.playing = true;
+        assert_ne!(paused.fingerprint(), fp);
+        let mut retitled = base.clone();
+        retitled.title = "Other".to_string();
+        assert_ne!(retitled.fingerprint(), fp);
+        let mut sub_milli = base.clone();
+        sub_milli.volume = 0.5004;
+        assert_eq!(sub_milli.fingerprint(), fp);
     }
 }

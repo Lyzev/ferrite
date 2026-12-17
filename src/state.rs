@@ -979,11 +979,7 @@ impl State {
 
     /// Persist a local pin/unpin for a playlist (newest pin first).
     pub fn toggle_playlist_pin(&mut self, id: &str) {
-        if let Some(pos) = self.settings.pinned_playlists.iter().position(|p| p == id) {
-            self.settings.pinned_playlists.remove(pos);
-        } else {
-            self.settings.pinned_playlists.insert(0, id.to_string());
-        }
+        toggle_pin_state(&mut self.settings.pinned_playlists, id);
         store::save_settings(&self.settings);
         self.warm_pinned_playlist_art();
         self.version += 1;
@@ -992,28 +988,7 @@ impl State {
     /// Display order for the Playlists page: pinned playlists first (in pin
     /// order), then the rest in server order. Values index `self.playlists`.
     pub fn ordered_playlist_indices(&self) -> Vec<usize> {
-        let index: std::collections::HashMap<&str, usize> = self
-            .playlists
-            .iter()
-            .enumerate()
-            .map(|(i, p)| (p.id.as_str(), i))
-            .collect();
-        let mut taken = vec![false; self.playlists.len()];
-        let mut out = Vec::with_capacity(self.playlists.len());
-        for id in &self.settings.pinned_playlists {
-            if let Some(&i) = index.get(id.as_str())
-                && !taken[i]
-            {
-                taken[i] = true;
-                out.push(i);
-            }
-        }
-        for (i, &is_taken) in taken.iter().enumerate() {
-            if !is_taken {
-                out.push(i);
-            }
-        }
-        out
+        compute_playlist_order(&self.settings.pinned_playlists, &self.playlists)
     }
 
     pub fn open_page(&mut self, page: Page) {
@@ -1350,6 +1325,38 @@ impl State {
     }
 }
 
+fn toggle_pin_state(pinned: &mut Vec<String>, id: &str) {
+    if let Some(pos) = pinned.iter().position(|p| p == id) {
+        pinned.remove(pos);
+    } else {
+        pinned.insert(0, id.to_string());
+    }
+}
+
+fn compute_playlist_order(pinned: &[String], playlists: &[PlaylistSummary]) -> Vec<usize> {
+    let index: HashMap<&str, usize> = playlists
+        .iter()
+        .enumerate()
+        .map(|(i, p)| (p.id.as_str(), i))
+        .collect();
+    let mut taken = vec![false; playlists.len()];
+    let mut out = Vec::with_capacity(playlists.len());
+    for id in pinned {
+        if let Some(&i) = index.get(id.as_str())
+            && !taken[i]
+        {
+            taken[i] = true;
+            out.push(i);
+        }
+    }
+    for (i, &is_taken) in taken.iter().enumerate() {
+        if !is_taken {
+            out.push(i);
+        }
+    }
+    out
+}
+
 const SEARCH_PAGE_SIZE: u32 = 10;
 
 fn search_slot(filter: u8) -> Option<usize> {
@@ -1684,10 +1691,23 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        login_item_options, next_search_page_offset, playback_after_sign_out,
-        search_consumed_from_offset, search_slot,
+        Page, compute_playlist_order, login_item_options, next_search_page_offset,
+        playback_after_sign_out, search_consumed_from_offset, search_slot, search_total_for,
+        toggle_pin_state,
     };
+    use crate::model::{PlaylistSummary, RawUser, SearchResults, TrackCount};
     use crate::store::{Settings, StartupMode};
+
+    fn playlist(id: &str) -> PlaylistSummary {
+        PlaylistSummary {
+            id: id.to_string(),
+            name: String::new(),
+            owner: RawUser::default(),
+            images: Vec::new(),
+            tracks: TrackCount::default(),
+            items: TrackCount::default(),
+        }
+    }
 
     #[test]
     fn sign_out_playback_preserves_settings_volume_and_clears_snapshot() {
@@ -1758,5 +1778,101 @@ mod tests {
             login_item_options(&background).launch_args(),
             ["--background".to_string()].as_slice()
         );
+    }
+
+    #[test]
+    fn saved_page_parsing_roundtrips_only_savable_pages() {
+        let pages = [
+            (Page::Home, "home"),
+            (Page::Liked, "liked"),
+            (Page::Playlists, "playlists"),
+            (Page::Albums, "albums"),
+            (Page::Artists, "artists"),
+            (Page::Search, "search"),
+        ];
+        for (page, key) in pages {
+            assert_eq!(page.saved_key(), Some(key));
+            assert!(Page::from_saved(key) == Some(page));
+        }
+        for page in [Page::Settings, Page::Eq, Page::Detail] {
+            assert_eq!(page.saved_key(), None);
+        }
+        for raw in ["", "Home", "detail", "settings", "eq", "unknown"] {
+            assert!(Page::from_saved(raw).is_none());
+        }
+    }
+
+    #[test]
+    fn search_offsets_saturate_and_totals_cover_all_kinds() {
+        assert_eq!(search_consumed_from_offset(0), 10);
+        assert_eq!(search_consumed_from_offset(u32::MAX), u32::MAX);
+        let offsets = [u32::MAX; 4];
+        assert_eq!(next_search_page_offset(&offsets, 1), Some((1, u32::MAX)));
+        assert_eq!(next_search_page_offset(&offsets, 4), Some((4, u32::MAX)));
+        assert_eq!(next_search_page_offset(&offsets, 5), None);
+
+        let results = SearchResults {
+            tracks_total: 11,
+            albums_total: 22,
+            artists_total: 33,
+            playlists_total: 44,
+            ..Default::default()
+        };
+        assert_eq!(search_total_for(&results, 1), 11);
+        assert_eq!(search_total_for(&results, 2), 22);
+        assert_eq!(search_total_for(&results, 3), 33);
+        assert_eq!(search_total_for(&results, 4), 44);
+        assert_eq!(search_total_for(&results, 0), 0);
+        assert_eq!(search_total_for(&results, 5), 0);
+    }
+
+    #[test]
+    fn playlist_pin_toggle_and_ordering_skip_unknown_and_duplicate_ids() {
+        let mut pins = Vec::new();
+        toggle_pin_state(&mut pins, "a");
+        assert_eq!(pins, vec!["a".to_string()]);
+        toggle_pin_state(&mut pins, "b");
+        assert_eq!(pins, vec!["b".to_string(), "a".to_string()]);
+        toggle_pin_state(&mut pins, "c");
+        assert_eq!(
+            pins,
+            vec!["c".to_string(), "b".to_string(), "a".to_string()]
+        );
+        toggle_pin_state(&mut pins, "b");
+        assert_eq!(pins, vec!["c".to_string(), "a".to_string()]);
+        toggle_pin_state(&mut pins, "b");
+        assert_eq!(
+            pins,
+            vec!["b".to_string(), "c".to_string(), "a".to_string()]
+        );
+
+        let playlists = vec![playlist("a"), playlist("b"), playlist("c"), playlist("d")];
+        let stored_pins = vec![
+            "missing".to_string(),
+            "c".to_string(),
+            "a".to_string(),
+            "a".to_string(),
+            "unknown".to_string(),
+        ];
+        assert_eq!(
+            compute_playlist_order(&stored_pins, &playlists),
+            vec![2, 0, 1, 3]
+        );
+        assert_eq!(compute_playlist_order(&[], &playlists), vec![0, 1, 2, 3]);
+        let all_pins = vec!["d".to_string(), "b".to_string()];
+        assert_eq!(
+            compute_playlist_order(&all_pins, &playlists),
+            vec![3, 1, 0, 2]
+        );
+        assert!(compute_playlist_order(&stored_pins, &[]).is_empty());
+    }
+
+    #[test]
+    fn sign_out_replaces_non_finite_volume_with_default() {
+        let fallback = Settings::default().volume;
+        for volume in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let playback = playback_after_sign_out(volume);
+            assert!((playback.volume - fallback).abs() < 1e-6);
+        }
     }
 }

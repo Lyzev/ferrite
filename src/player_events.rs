@@ -7,34 +7,40 @@ use crate::player::PlayerEvt;
 use crate::state::State;
 use std::time::{Duration, Instant};
 
+fn forces_session_save(evt: &PlayerEvt) -> bool {
+    matches!(
+        evt,
+        PlayerEvt::TrackStarted(..)
+            | PlayerEvt::Paused(..)
+            | PlayerEvt::Stopped(..)
+            | PlayerEvt::Seeked(..)
+            | PlayerEvt::Failed(..)
+    )
+}
+
+/// Local-thread events that must never mutate the bar while a remote device
+/// is targeted (late local Playing/Paused would overwrite remote state;
+/// transfer-away also makes our spirc disconnect, whose Failed would
+/// otherwise stick an error status over healthy remote playback).
+fn is_local_only_event(evt: &PlayerEvt) -> bool {
+    matches!(
+        evt,
+        PlayerEvt::TrackStarted(..)
+            | PlayerEvt::Paused(..)
+            | PlayerEvt::Stopped(..)
+            | PlayerEvt::Position(_)
+            | PlayerEvt::Seeked(_)
+            | PlayerEvt::Volume(_)
+            | PlayerEvt::QueueChanged(_)
+            | PlayerEvt::Failed(..)
+            | PlayerEvt::SessionInactive
+    )
+}
+
 impl State {
     pub fn apply_player_event(&mut self, evt: PlayerEvt) {
-        let force_session_save = matches!(
-            &evt,
-            PlayerEvt::TrackStarted(..)
-                | PlayerEvt::Paused(..)
-                | PlayerEvt::Stopped(..)
-                | PlayerEvt::Seeked(..)
-                | PlayerEvt::Failed(..)
-        );
-        // Local-thread events must never mutate the bar while a remote device
-        // is targeted (late local Playing/Paused would overwrite remote state;
-        // transfer-away also makes our spirc disconnect, whose Failed would
-        // otherwise stick an error status over healthy remote playback).
-        if !self.is_local_target()
-            && matches!(
-                evt,
-                PlayerEvt::TrackStarted(..)
-                    | PlayerEvt::Paused(..)
-                    | PlayerEvt::Stopped(..)
-                    | PlayerEvt::Position(_)
-                    | PlayerEvt::Seeked(_)
-                    | PlayerEvt::Volume(_)
-                    | PlayerEvt::QueueChanged(_)
-                    | PlayerEvt::Failed(..)
-                    | PlayerEvt::SessionInactive
-            )
-        {
+        let force_session_save = forces_session_save(&evt);
+        if !self.is_local_target() && is_local_only_event(&evt) {
             return;
         }
         match evt {
@@ -382,5 +388,62 @@ impl State {
                 });
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{forces_session_save, is_local_only_event};
+    use crate::player::PlayerEvt;
+
+    fn track_started() -> PlayerEvt {
+        PlayerEvt::TrackStarted("spotify:track:a".to_string(), 1)
+    }
+
+    #[test]
+    fn local_only_events_are_blocked_while_remote_but_build_and_ready_pass() {
+        let local_only = [
+            track_started(),
+            PlayerEvt::Paused(0, None, 1),
+            PlayerEvt::Stopped(None, 1),
+            PlayerEvt::Position(100),
+            PlayerEvt::Seeked(100),
+            PlayerEvt::Volume(1000),
+            PlayerEvt::QueueChanged(vec!["spotify:track:a".to_string()]),
+            PlayerEvt::Failed("failed".to_string(), 1),
+            PlayerEvt::SessionInactive,
+        ];
+        for evt in &local_only {
+            assert!(is_local_only_event(evt), "expected local-only event");
+        }
+        for evt in [
+            PlayerEvt::BuildFailed("build failed".to_string()),
+            PlayerEvt::Ready,
+        ] {
+            assert!(!is_local_only_event(&evt));
+        }
+    }
+
+    #[test]
+    fn only_outcome_events_force_a_session_save() {
+        for evt in [
+            track_started(),
+            PlayerEvt::Paused(0, None, 1),
+            PlayerEvt::Stopped(None, 1),
+            PlayerEvt::Seeked(100),
+            PlayerEvt::Failed("failed".to_string(), 1),
+        ] {
+            assert!(forces_session_save(&evt));
+        }
+        for evt in [
+            PlayerEvt::Position(100),
+            PlayerEvt::Volume(1000),
+            PlayerEvt::QueueChanged(Vec::new()),
+            PlayerEvt::BuildFailed("build failed".to_string()),
+            PlayerEvt::Ready,
+            PlayerEvt::SessionInactive,
+        ] {
+            assert!(!forces_session_save(&evt));
+        }
     }
 }
