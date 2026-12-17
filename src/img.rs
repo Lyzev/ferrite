@@ -143,6 +143,34 @@ impl ArtStore {
         self.queue.clear();
         self.in_flight = 0;
     }
+
+    /// Debug scenes: decode cached art synchronously so headless snapshots are
+    /// deterministic and complete on frame 0.
+    #[cfg(debug_assertions)]
+    pub fn preload_cached(&mut self, url: &str, size_pt: f32) {
+        if url.is_empty()
+            || (self.images.get(url).is_some_and(|img| img.is_ready())
+                && self.sizes.get(url).copied().unwrap_or(0.0) >= size_pt)
+        {
+            return;
+        }
+        let Some(bytes) = store::read_art(url) else {
+            return;
+        };
+        if !valid_raster(&bytes) {
+            return;
+        }
+        let cache = rune::ImageCache::new(std::sync::Arc::new(|| {}));
+        let img = cache.load_scaled(bytes, size_pt, 2.0);
+        if img.wait().is_err() {
+            return;
+        }
+        if !self.images.contains_key(url) {
+            self.order.push_back(url.to_string());
+        }
+        self.images.insert(url.to_string(), img);
+        self.sizes.insert(url.to_string(), size_pt);
+    }
 }
 
 const MAX_ART_BYTES: u64 = 12 * 1024 * 1024;
