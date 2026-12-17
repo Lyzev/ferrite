@@ -72,9 +72,19 @@ fn main() {
     let startup = store::load_settings();
     let startup_borderless = startup.borderless;
     let startup_fullscreen = startup.fullscreen;
+    let startup_launch = if store::take_next_launch_normal() {
+        store::StartupMode::Normal
+    } else {
+        store::StartupMode::from_process_args()
+    };
+    let startup_visible = startup_launch == store::StartupMode::Normal;
     let mut app = App::new(spec);
-    if startup_borderless {
-        app = app.window_options(rune::WindowOptions::default().borderless(true));
+    if startup_borderless || !startup_visible {
+        app = app.window_options(
+            rune::WindowOptions::default()
+                .borderless(startup_borderless)
+                .visible(startup_visible),
+        );
     }
     let app = app
         .full_screen(startup_fullscreen)
@@ -85,7 +95,11 @@ fn main() {
         .on_close(state::on_close);
     let handle = app.handle();
     let init_handle = handle.clone();
-    app.init(move || State::new(init_handle))
+    if startup_launch == store::StartupMode::Minimized {
+        handle.show();
+        handle.minimize();
+    }
+    app.init(move || State::new(init_handle, startup_launch))
         .on_ready(move |window| {
             if startup_borderless && !startup_fullscreen {
                 // Borderless windowed-fullscreen: fill the current display like a
@@ -108,7 +122,6 @@ fn main() {
             }
             handle.update(|s, tx| {
                 tx.instant();
-                s.kick_saved_login();
                 if s.display_name.is_none() {
                     tx.focus("client-id", true);
                 }

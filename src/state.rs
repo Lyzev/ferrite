@@ -168,6 +168,8 @@ pub struct State {
     pub status: Option<String>,
     pub busy: bool,
     pub settings: Settings,
+    /// How this process was launched (login startup flags only affect login launches).
+    startup_launch: store::StartupMode,
     pub client_id_input: TextEdit,
     pub device_name_input: TextEdit,
     pub search_input: TextEdit,
@@ -339,7 +341,7 @@ pub struct State {
 }
 
 impl State {
-    pub fn new(handle: AppHandle<State>) -> Self {
+    pub fn new(handle: AppHandle<State>, startup_launch: store::StartupMode) -> Self {
         let settings = store::load_settings();
         let eq_params = crate::eq::shared(&settings.eq);
         let mut playback0 = PlaybackState::default();
@@ -431,6 +433,7 @@ impl State {
             tray: None,
             tray_events: None,
             settings,
+            startup_launch,
             api: None,
             handle: Some(handle),
             seq: 0,
@@ -510,9 +513,11 @@ impl State {
             Some(cache.load_scaled(include_bytes!("../assets/ferrite.png").to_vec(), 56.0, 2.0));
         self.art.attach_cache(cache);
         let _ = rune::task::spawn("ferrite-cache-prune", store::prune_cache);
-        if self.settings.run_in_background {
+        if self.settings.run_in_background || self.startup_launch == store::StartupMode::Background
+        {
             self.ensure_tray();
         }
+        self.kick_saved_login();
         self.sync_login_item_status();
     }
 
@@ -543,34 +548,72 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let _ = rune::task::spawn("ferrite-login-item", move || {
-            match rune::login_item::set_enabled_with(enabled, &login_item_options()) {
-                Ok(status) => {
-                    let active = status.is_enabled();
-                    handle.update(move |s, _tx| {
-                        if s.settings.launch_at_login != active {
-                            s.settings.launch_at_login = active;
+        let options = login_item_options(&self.settings);
+        let _ =
+            rune::task::spawn(
+                "ferrite-login-item",
+                move || match rune::login_item::set_enabled_with(enabled, &options) {
+                    Ok(status) => {
+                        handle.update(move |s, _tx| s.apply_login_item_status(status));
+                    }
+                    Err(err) => {
+                        eprintln!("ferrite: launch at login failed: {err}");
+                        let message = format!("Couldn't update launch at login: {err}");
+                        handle.update(move |s, _tx| {
+                            s.settings.launch_at_login = !enabled;
                             store::save_settings(&s.settings.clone());
-                        }
-                        if matches!(status, rune::LoginItemStatus::RequiresApproval) {
-                            s.status = Some(
-                                "Ferrite is registered for launch at login, but your system has disabled it in startup apps. Enable it there to finish."
-                                    .to_string(),
-                            );
-                        }
-                    });
+                            s.status = Some(message);
+                        });
+                    }
+                },
+            );
+    }
+
+    /// Choose how Ferrite appears when launched automatically at login.
+    pub fn set_startup_mode(&mut self, mode: store::StartupMode) {
+        if store::StartupMode::from_stored(&self.settings.startup_mode) == mode {
+            return;
+        }
+        let previous =
+            std::mem::replace(&mut self.settings.startup_mode, mode.as_str().to_string());
+        store::save_settings(&self.settings.clone());
+        if !self.settings.launch_at_login {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let options = login_item_options(&self.settings);
+        let _ = rune::task::spawn("ferrite-login-item-startup", move || {
+            match rune::login_item::set_enabled_with(true, &options) {
+                Ok(status) => {
+                    handle.update(move |s, _tx| s.apply_login_item_status(status));
                 }
                 Err(err) => {
-                    eprintln!("ferrite: launch at login failed: {err}");
-                    let message = format!("Couldn't update launch at login: {err}");
+                    eprintln!("ferrite: startup mode update failed: {err}");
+                    let message = format!("Couldn't update startup mode: {err}");
                     handle.update(move |s, _tx| {
-                        s.settings.launch_at_login = !enabled;
+                        s.settings.startup_mode = previous;
                         store::save_settings(&s.settings.clone());
                         s.status = Some(message);
                     });
                 }
             }
         });
+    }
+
+    fn apply_login_item_status(&mut self, status: rune::LoginItemStatus) {
+        let active = status.is_enabled();
+        if self.settings.launch_at_login != active {
+            self.settings.launch_at_login = active;
+            store::save_settings(&self.settings.clone());
+        }
+        if matches!(status, rune::LoginItemStatus::RequiresApproval) {
+            self.status = Some(
+                "Ferrite is registered for launch at login, but your system has disabled it in startup apps. Enable it there to finish."
+                    .to_string(),
+            );
+        }
     }
 
     /// Toggle keeping Ferrite alive in the system tray after the window closes.
@@ -639,8 +682,9 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
+        let options = login_item_options(&self.settings);
         let _ = rune::task::spawn("ferrite-login-item-status", move || {
-            let status = rune::login_item::status_with(&login_item_options());
+            let status = rune::login_item::status_with(&options);
             let active = status.is_enabled();
             handle.update(move |s, _tx| {
                 if matches!(
@@ -665,6 +709,7 @@ impl State {
         self.settings.borderless = borderless;
         self.settings.fullscreen = false;
         store::save_settings(&self.settings.clone());
+        store::mark_next_launch_normal();
         tx.relaunch();
     }
 
@@ -1191,10 +1236,14 @@ impl State {
     }
 }
 
-fn login_item_options() -> rune::LoginItemOptions {
-    rune::LoginItemOptions::new()
+fn login_item_options(settings: &Settings) -> rune::LoginItemOptions {
+    let mut options = rune::LoginItemOptions::new()
         .app_id("dev.ferrite.Ferrite")
-        .display_name("Ferrite")
+        .display_name("Ferrite");
+    if let Some(arg) = store::StartupMode::from_stored(&settings.startup_mode).login_arg() {
+        options = options.arg(arg);
+    }
+    options
 }
 
 /// Window close hook: stay alive in the tray when background mode is on,

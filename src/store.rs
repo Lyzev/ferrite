@@ -10,6 +10,62 @@ use std::path::{Path, PathBuf};
 
 const SERVICE: &str = "dev.ferrite.spotify";
 const ACCOUNT: &str = "refresh";
+const RELAUNCH_NORMAL_MARKER: &str = ".next-launch-normal";
+
+/// How Ferrite should appear when launched automatically at login.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StartupMode {
+    #[default]
+    Normal,
+    Minimized,
+    Background,
+}
+
+impl StartupMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::Minimized => "minimized",
+            Self::Background => "background",
+        }
+    }
+
+    pub fn from_stored(value: &str) -> Self {
+        match value {
+            "minimized" => Self::Minimized,
+            "background" => Self::Background,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Flag written into the OS login item so manual launches always open normally.
+    pub const fn login_arg(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Minimized => Some("--minimized"),
+            Self::Background => Some("--background"),
+        }
+    }
+
+    pub fn from_args<I>(args: I) -> Self
+    where
+        I: IntoIterator<Item = std::ffi::OsString>,
+    {
+        let mut mode = Self::Normal;
+        for arg in args {
+            match arg.to_str() {
+                Some("--minimized") => mode = Self::Minimized,
+                Some("--background") => mode = Self::Background,
+                _ => {}
+            }
+        }
+        mode
+    }
+
+    pub fn from_process_args() -> Self {
+        Self::from_args(std::env::args_os().skip(1))
+    }
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Settings {
@@ -28,6 +84,9 @@ pub struct Settings {
     /// Register Ferrite to start automatically at login / system startup.
     #[serde(default)]
     pub launch_at_login: bool,
+    /// How Ferrite starts when launched at login: "normal" | "minimized" | "background".
+    #[serde(default = "default_startup_mode")]
+    pub startup_mode: String,
     /// Keep Ferrite running in the system tray when the window is closed.
     #[serde(default)]
     pub run_in_background: bool,
@@ -100,6 +159,10 @@ fn default_device_name() -> String {
     "Ferrite".to_string()
 }
 
+fn default_startup_mode() -> String {
+    StartupMode::Normal.as_str().to_string()
+}
+
 fn default_volume() -> f32 {
     0.8
 }
@@ -141,6 +204,7 @@ impl Default for Settings {
             fullscreen: false,
             borderless: false,
             launch_at_login: false,
+            startup_mode: default_startup_mode(),
             run_in_background: false,
             device_id: None,
             volume: default_volume(),
@@ -234,6 +298,9 @@ pub fn load_settings() -> Settings {
     } else {
         0.0
     };
+    settings.startup_mode = StartupMode::from_stored(&settings.startup_mode)
+        .as_str()
+        .to_string();
     settings.volume = if settings.volume.is_finite() {
         settings.volume.clamp(0.0, 1.0)
     } else {
@@ -303,6 +370,23 @@ pub fn save_settings(settings: &Settings) {
         let _ = std::fs::write(&tmp, raw);
         let _ = std::fs::rename(&tmp, settings_path());
     }
+}
+
+/// A relaunch (for example after toggling borderless mode) keeps the process arguments, so
+/// ignore a login startup flag once and open the fresh process as a normal window.
+pub fn mark_next_launch_normal() {
+    let dir = config_dir();
+    ensure_config_dir(&dir);
+    let _ = std::fs::write(dir.join(RELAUNCH_NORMAL_MARKER), b"1");
+}
+
+pub fn take_next_launch_normal() -> bool {
+    let path = config_dir().join(RELAUNCH_NORMAL_MARKER);
+    if !path.exists() {
+        return false;
+    }
+    let _ = std::fs::remove_file(path);
+    true
 }
 
 /// Refresh-token file, used only when the platform has no credential store
@@ -809,6 +893,38 @@ pub fn write_art(url: &str, bytes: &[u8], clear_gen: u64) {
     let tmp = path.with_extension("bin.tmp");
     if std::fs::write(&tmp, bytes).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[cfg(test)]
+mod startup_mode_tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn startup_mode_flags_and_stored_values_round_trip() {
+        let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(StartupMode::from_args(args(&[])), StartupMode::Normal);
+        assert_eq!(
+            StartupMode::from_args(args(&["--minimized"])),
+            StartupMode::Minimized
+        );
+        assert_eq!(
+            StartupMode::from_args(args(&["--background"])),
+            StartupMode::Background
+        );
+        assert_eq!(
+            StartupMode::from_args(args(&["--other", "--background"])),
+            StartupMode::Background
+        );
+        assert_eq!(
+            StartupMode::from_stored(StartupMode::Background.as_str()),
+            StartupMode::Background
+        );
+        assert_eq!(StartupMode::from_stored("bogus"), StartupMode::Normal);
+        assert_eq!(StartupMode::Normal.login_arg(), None);
+        assert_eq!(StartupMode::Minimized.login_arg(), Some("--minimized"));
+        assert_eq!(StartupMode::Background.login_arg(), Some("--background"));
     }
 }
 
