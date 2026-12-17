@@ -145,6 +145,58 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .build(&k),
                 ),
         )
+        .child({
+            let selected = crate::store::StartupMode::from_stored(&s.settings.startup_mode);
+            let mode_btn = |mode: crate::store::StartupMode, label: &'static str| {
+                let is_selected = selected == mode;
+                el().key(format!("startup-mode-{}", mode.as_str()))
+                    .role("radio")
+                    .label(label)
+                    .checked(is_selected)
+                    .focusable(true)
+                    .press_on_return()
+                    .focus_ring(2.0, 2.0, t.accent)
+                    .h(34.0)
+                    .px(12.0)
+                    .radius(8.0)
+                    .fill(if is_selected { t.accent } else { t.bg })
+                    .border(1.0, if is_selected { t.accent } else { t.border })
+                    .center()
+                    .cursor(rune::Cursor::Pointer)
+                    .hover(if is_selected { t.accent } else { t.hover })
+                    .child(text(label).font(ty::ROW_TITLE).color(if is_selected {
+                        t.accent_ink
+                    } else {
+                        t.text
+                    }))
+                    .on_press(move |s: &mut State| s.set_startup_mode(mode))
+            };
+            col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(text("When launched at login").font(ty::BODY).color(t.text))
+                        .child(
+                            text("Normal opens a window, Minimized starts minimized, and Background starts hidden with no window. Reopen Ferrite to show a hidden window.")
+                                .font(ty::ROW_SECONDARY)
+                                .color(t.text_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .role("radiogroup")
+                        .focus_group()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(mode_btn(crate::store::StartupMode::Normal, "Normal"))
+                        .child(mode_btn(crate::store::StartupMode::Minimized, "Minimized"))
+                        .child(mode_btn(crate::store::StartupMode::Background, "Background")),
+                )
+        })
         .child(
             row()
                 .w_full()
