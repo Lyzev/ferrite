@@ -946,14 +946,17 @@ fn side_cover_hero(s: &State, pixels: Option<&rune::Pixels>, t: &Theme) -> El {
         )
 }
 
-fn full_cover(pixels: Option<&rune::Pixels>, t: &Theme) -> El {
+fn full_cover(pixels: Option<&rune::Pixels>, t: &Theme, window_size: (f32, f32)) -> El {
+    let (win_w, win_h) = window_size;
+    let size = (win_h * 0.5).min(win_w * 0.30).clamp(220.0, 520.0);
+    let padding = (size * 0.12).clamp(24.0, 52.0);
     col()
         .key("lyrics-cover-col")
-        .w(300.0)
+        .w(size + padding * 2.0)
         .h_full()
         .center()
-        .padding(24.0)
-        .child(cover_art(pixels, 220.0, 16.0, t))
+        .padding(padding)
+        .child(cover_art(pixels, size, 20.0, t))
 }
 
 /// Advance the lyric sync clock: while playing, absorb small backwards jitter
@@ -1390,7 +1393,7 @@ fn full_song_transition(s: &State) -> (Transition, f32, bool) {
     (tr, secs, true)
 }
 
-pub fn panel(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+pub fn panel(s: &State, t: &Theme, layer: &mut Vec<El>, window_size: (f32, f32)) -> El {
     let full = s.lyrics.full;
     let art_track = if full {
         s.lyrics
@@ -1521,7 +1524,7 @@ pub fn panel(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         }
         let mut stage = row().w_full().h_full().min_h(0.0);
         if s.settings.lyrics_show_cover {
-            stage = stage.child(full_cover(art, t));
+            stage = stage.child(full_cover(art, t, window_size));
         }
         stage = stage.child(
             col()
