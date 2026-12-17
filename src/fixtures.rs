@@ -1,6 +1,7 @@
 //! Headless development scenes for `--snap` / `--scene` (debug builds only).
 
-use crate::lyrics::{LyricLine, LyricsState, LyricsStatus};
+mod showcase;
+
 use crate::model::{
     AlbumSummary, ArtistSummary, Device, Img, PlayerSnapshot, PlaylistSummary, RepeatMode,
     TrackCount, TrackRow,
@@ -219,93 +220,23 @@ pub fn scenes() -> &'static [Scene] {
             s.popover = Some(Pop::Queue);
         }),
         ("showcase", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.home_recent = s.liked.clone();
-            for (row, label) in
-                s.home_recent
-                    .iter_mut()
-                    .zip(["26m ago", "2h ago", "yesterday", "2d ago", "3d ago"])
-            {
-                row.played_at_label = label.to_string();
-            }
-            s.home_top_tracks = s.liked.iter().rev().cloned().collect();
-            s.home_top_artists = vec![
-                ArtistSummary {
-                    id: "artist-1".to_string(),
-                    name: "First Artist".to_string(),
-                    images: fixture_images("artist1"),
-                },
-                ArtistSummary {
-                    id: "artist-2".to_string(),
-                    name: "Second Artist".to_string(),
-                    images: fixture_images("artist2"),
-                },
-            ];
-            s.page = Page::Home;
-            let track = fixture_track(
-                "t1",
-                "Midnight Run",
-                "The Example Band",
-                "Night Drive",
-                227_000,
-            );
-            snapshot(s, track, true, false, RepeatMode::Off, 65);
-            let mut urls: Vec<String> = s
-                .liked
-                .iter()
-                .filter_map(|t| t.art(64))
-                .chain(
-                    s.home_top_artists
-                        .iter()
-                        .filter_map(|a| crate::model::pick_image(&a.images, 96)),
-                )
-                .collect();
-            urls.sort();
-            urls.dedup();
-            if let Some(handle) = s.handle() {
-                for url in urls {
-                    s.art.request(&url, 160.0, &handle);
-                }
-            }
+            let tracks = showcase::seed(s);
+            showcase::open_playlist_detail(s, &tracks);
+            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
         }),
         ("lyrics", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
-            let track = fixture_track(
-                "t1",
-                "Midnight Run",
-                "The Example Band",
-                "Night Drive",
-                227_000,
-            );
-            snapshot(s, track, true, false, RepeatMode::Off, 65);
-            s.ensure_lyrics_art();
-            s.lyrics = LyricsState {
-                open: true,
-                track_id: Some("t1".to_string()),
-                status: LyricsStatus::Ready,
-                synced: true,
-                active: Some(4),
-                lines: vec![
-                    (8_000, "City lights are drifting by"),
-                    (22_000, "Every street remembers your name"),
-                    (38_000, "Hold the night a little longer"),
-                    (54_000, "We were never meant to fade"),
-                    (70_000, "Midnight run, don't let go"),
-                    (86_000, "Chasing signals in the dark"),
-                    (104_000, "Turn the volume up until the morning"),
-                    (122_000, "Midnight run, don't let go"),
-                ]
-                .into_iter()
-                .map(|(t_ms, text)| LyricLine {
-                    t_ms,
-                    text: text.to_string(),
-                })
-                .collect(),
-                ..Default::default()
-            };
+            let tracks = showcase::seed(s);
+            showcase::open_playlist_detail(s, &tracks);
+            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
+            s.lyrics = showcase::lyrics_state(false, showcase::SHOWCASE_PROGRESS_MS);
+            s.version += 1;
+        }),
+        ("lyrics-full", |s: &mut State| {
+            let tracks = showcase::seed(s);
+            showcase::open_playlist_detail(s, &tracks);
+            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
+            s.lyrics = showcase::lyrics_state(true, showcase::SHOWCASE_PROGRESS_MS);
+            s.version += 1;
         }),
         ("settings", |s: &mut State| {
             sign_in_fixture(s);
@@ -345,10 +276,10 @@ pub fn scenes() -> &'static [Scene] {
             s.playback.play_pending = Some(true);
         }),
         ("eq", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
+            let tracks = showcase::seed(s);
+            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
             s.page = Page::Eq;
-            s.origin_page = Some(Page::Liked);
+            s.origin_page = Some(Page::Playlists);
         }),
         ("detail", |s: &mut State| {
             sign_in_fixture(s);

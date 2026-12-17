@@ -528,7 +528,11 @@ impl State {
         {
             self.ensure_tray();
         }
-        self.kick_saved_login();
+        // Fixture scenes seed a signed-in profile before setup; real launches
+        // start signed out and restore saved credentials here.
+        if self.display_name.is_none() {
+            self.kick_saved_login();
+        }
         self.sync_login_item_status();
     }
 
