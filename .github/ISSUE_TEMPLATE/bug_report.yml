@@ -1,0 +1,70 @@
+name: Bug report
+description: Report a specific, reproducible problem in Ferrite
+title: ""
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the problem directly. Fill in the sections with concrete details; "it didn't work" is not enough.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What were you trying to do?
+      description: Describe the actual goal, not only the step that failed.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include exact error messages, output, or screenshots.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: If code or configuration is involved, provide a short, self-contained example.
+  - type: input
+    id: version
+    attributes:
+      label: Version or commit
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, desktop session (Wayland/X11), and install format (AppImage, Flatpak, tarball, Windows zip, or source).
+    validations:
+      required: true
+  - type: textarea
+    id: tried
+    attributes:
+      label: What have you tried?
+      description: Include workarounds or fixes you tried, their output, and why they did not solve the problem.
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and reproduced this on the latest commit.
+          required: true
+        - label: I removed tokens, account names, and other private data from logs and screenshots.
+          required: true
