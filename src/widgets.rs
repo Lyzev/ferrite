@@ -7,6 +7,14 @@ use crate::state::State;
 use crate::theme::{Theme, ty};
 use rune::{El, Icon, col, el, icon, row, text};
 
+pub(crate) fn initial(name: &str) -> String {
+    name.trim()
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().collect())
+        .unwrap_or_else(|| "?".to_string())
+}
+
 /// Sidebar navigation row (32pt, one row shape for every section).
 /// Caller chains `.on_press(..)`.
 pub fn nav_row(
@@ -56,11 +64,7 @@ pub fn nav_row(
                 })
                 .color(if active { t.text } else { t.text_secondary }),
         );
-    if active {
-        row = row.hover(t.selected_hover);
-    } else {
-        row = row.hover(t.hover);
-    }
+    row = row.hover(if active { t.selected_hover } else { t.hover });
     if let Some(hint) = hint {
         row = row.child(el().grow(1.0)).child(
             el().h(20.0)
@@ -73,6 +77,64 @@ pub fn nav_row(
         );
     }
     row
+}
+
+fn control_color(t: &Theme, active: bool, disabled: bool) -> rune::Color {
+    if disabled {
+        t.text_faint.alpha(0.55)
+    } else if active {
+        t.accent
+    } else {
+        t.text_secondary
+    }
+}
+
+fn finish_icon_button(mut b: El, disabled: bool, t: &Theme) -> El {
+    if disabled {
+        b = b.disabled(true);
+    } else {
+        b = b
+            .focusable(true)
+            .press_on_return()
+            .hover(t.hover)
+            .cursor(rune::Cursor::Pointer)
+            .focus_ring(2.0, 2.0, t.accent);
+    }
+    b
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn outline_button(
+    key: &'static str,
+    label: &str,
+    visible: &str,
+    height: f32,
+    px: f32,
+    self_start: bool,
+    t: &Theme,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(height)
+        .px(px)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.border);
+    if self_start {
+        button = button.self_start();
+    }
+    button
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.hover)
+        .child(text(visible).font(ty::ROW_TITLE).color(t.text))
+        .on_press(on_press)
 }
 
 pub fn icon_btn(ic: &'static Icon, label: &str, size: f32, t: &Theme, active: bool) -> El {
@@ -89,14 +151,8 @@ pub fn icon_btn_state(
     active: bool,
     disabled: bool,
 ) -> El {
-    let color = if disabled {
-        t.text_faint.alpha(0.55)
-    } else if active {
-        t.accent
-    } else {
-        t.text_secondary
-    };
-    let mut b = el()
+    let color = control_color(t, active, disabled);
+    let b = el()
         .role("button")
         .label(label)
         .help(label)
@@ -105,17 +161,7 @@ pub fn icon_btn_state(
         .radius(size / 2.0)
         .center()
         .child(icon(ic, size * 0.55).color(color));
-    if disabled {
-        b = b.disabled(true);
-    } else {
-        b = b
-            .focusable(true)
-            .press_on_return()
-            .hover(t.hover)
-            .cursor(rune::Cursor::Pointer)
-            .focus_ring(2.0, 2.0, t.accent);
-    }
-    b
+    finish_icon_button(b, disabled, t)
 }
 
 /// Shuffle/repeat toggle: icon plus a reserved badge row (dot, or "1" for repeat-one)
@@ -128,13 +174,7 @@ pub fn toggle_btn(
     repeat_one: bool,
     disabled: bool,
 ) -> El {
-    let color = if disabled {
-        t.text_faint.alpha(0.55)
-    } else if active {
-        t.accent
-    } else {
-        t.text_secondary
-    };
+    let color = control_color(t, active, disabled);
     let badge: El = if disabled {
         el().size(4.0, 4.0)
     } else if repeat_one {
@@ -144,7 +184,7 @@ pub fn toggle_btn(
     } else {
         el().size(4.0, 4.0)
     };
-    let mut b = el()
+    let b = el()
         .role("button")
         .label(label)
         .help(label)
@@ -163,17 +203,29 @@ pub fn toggle_btn(
                 .child(icon(ic, 18.0).color(color))
                 .child(el().h(10.0).center().child(badge)),
         );
-    if disabled {
-        b = b.disabled(true);
-    } else {
-        b = b
-            .focusable(true)
-            .press_on_return()
-            .hover(t.hover)
-            .cursor(rune::Cursor::Pointer)
-            .focus_ring(2.0, 2.0, t.accent);
+    finish_icon_button(b, disabled, t)
+}
+
+/// Shared guarded like toggle for player bar and track rows: ignores
+/// double-clicks/key-repeat and a second press at the same point within the
+/// double-click interval (the next row sliding under the cursor after an
+/// unlike arrives as a fresh press on a new path).
+pub(crate) fn guarded_toggle_like(s: &mut State, tx: &mut rune::Tx, uri: &str) {
+    if tx.press_clicks() > 1 || tx.key_repeat() {
+        return;
     }
-    b
+    if let Some(point) = tx.press_point() {
+        let dup = s.last_heart_press.is_some_and(|(at, x, y)| {
+            at.elapsed().as_secs_f64() < tx.double_click_interval()
+                && (point.window_x - x).abs() <= 16.0
+                && (point.window_y - y).abs() <= 16.0
+        });
+        if dup {
+            return;
+        }
+        s.last_heart_press = Some((std::time::Instant::now(), point.window_x, point.window_y));
+    }
+    s.toggle_like(uri.to_string());
 }
 
 /// Album art at display size: finished image if decoded, otherwise the placeholder block.

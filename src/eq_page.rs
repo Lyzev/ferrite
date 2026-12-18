@@ -72,11 +72,23 @@ fn slider_cancel_value(key: &'static str, fallback: f32) -> f32 {
 }
 
 impl State {
-    fn persist_eq(&mut self) {
+    fn sync_eq_from_params(&mut self) {
         if let Ok(params) = self.eq_params.read() {
             self.settings.eq = *params;
         }
-        crate::store::save_settings(&self.settings.clone());
+    }
+
+    fn persist_eq(&mut self) {
+        self.sync_eq_from_params();
+        crate::store::save_settings(&self.settings);
+    }
+
+    fn set_band_param(&self, index: Option<usize>, value: f32) {
+        let mut params = self.eq_params.write().unwrap_or_else(|e| e.into_inner());
+        match index {
+            Some(i) => params.gains[i] = value,
+            None => params.preamp_db = value,
+        }
     }
 
     fn apply_eq_values(&mut self, gains: [f32; 10], preamp_db: f32) {
@@ -90,25 +102,12 @@ impl State {
     }
 
     fn set_band(&mut self, index: Option<usize>, value: f32) {
-        {
-            let mut params = self.eq_params.write().unwrap_or_else(|e| e.into_inner());
-            match index {
-                Some(i) => params.gains[i] = value,
-                None => params.preamp_db = value,
-            }
-        }
+        self.set_band_param(index, value);
         self.persist_eq();
     }
 
     fn restore_eq_slider(&mut self, index: Option<usize>, value: f32) {
-        {
-            let mut params = self.eq_params.write().unwrap_or_else(|e| e.into_inner());
-            match index {
-                Some(i) => params.gains[i] = value,
-                None => params.preamp_db = value,
-            }
-        }
-        self.persist_eq();
+        self.set_band(index, value);
         self.version += 1;
     }
 
@@ -123,13 +122,13 @@ impl State {
             return;
         }
         self.eq_name_input = rune::TextEdit::new("");
-        crate::store::save_settings(&self.settings.clone());
+        crate::store::save_settings(&self.settings);
     }
 
     fn delete_custom_preset(&mut self, name: String) {
         self.settings.custom_presets.retain(|p| p.name != name);
         self.eq_delete_confirm = None;
-        crate::store::save_settings(&self.settings.clone());
+        crate::store::save_settings(&self.settings);
     }
 }
 
@@ -148,7 +147,6 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             name,
             is_active,
             bypassed && is_active,
-            false,
             t,
             move |s: &mut State| {
                 s.apply_eq_values(gains, preamp);
@@ -170,7 +168,6 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
             custom.name.clone(),
             is_active,
             bypassed && is_active,
-            false,
             t,
             move |s: &mut State| {
                 s.apply_eq_values(gains, preamp);
@@ -364,31 +361,15 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
                 .on_change(move |s: &mut State, v, done| {
                     if done {
                         let _ = take_slider_drag_origin(key);
-                        {
-                            let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
-                            match index {
-                                Some(i) => params.gains[i] = v,
-                                None => params.preamp_db = v,
-                            }
-                        }
-                        s.persist_eq();
-                        s.version += 1;
+                        s.restore_eq_slider(index, v);
                     } else {
                         let current = match index {
                             Some(i) => s.settings.eq.gains[i],
                             None => s.settings.eq.preamp_db,
                         };
                         note_slider_drag_start(key, current);
-                        {
-                            let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
-                            match index {
-                                Some(i) => params.gains[i] = v,
-                                None => params.preamp_db = v,
-                            }
-                        }
-                        if let Ok(params) = s.eq_params.read() {
-                            s.settings.eq = *params;
-                        }
+                        s.set_band_param(index, v);
+                        s.sync_eq_from_params();
                     }
                 })
                 .on_cancel(move |s: &mut State| {
@@ -452,20 +433,16 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         None,
     ));
     bands = bands.child(el().h(1.0).fill(t.border).my(6.0));
+    const BAND_KEYS: [&str; 10] = [
+        "eq-b0", "eq-b1", "eq-b2", "eq-b3", "eq-b4", "eq-b5", "eq-b6", "eq-b7", "eq-b8", "eq-b9",
+    ];
     for (i, freq) in BAND_FREQS.iter().enumerate() {
-        let key = match i {
-            0 => "eq-b0",
-            1 => "eq-b1",
-            2 => "eq-b2",
-            3 => "eq-b3",
-            4 => "eq-b4",
-            5 => "eq-b5",
-            6 => "eq-b6",
-            7 => "eq-b7",
-            8 => "eq-b8",
-            _ => "eq-b9",
-        };
-        bands = bands.child(band_row(fmt_freq(*freq), key, eq.gains[i], Some(i)));
+        bands = bands.child(band_row(
+            fmt_freq(*freq),
+            BAND_KEYS[i],
+            eq.gains[i],
+            Some(i),
+        ));
     }
 
     let device_name = s
@@ -473,8 +450,8 @@ pub fn eq_page(s: &State, t: &Theme) -> El {
         .snapshot
         .as_ref()
         .and_then(|snap| snap.device.as_ref())
-        .map(|d| d.name.clone())
-        .unwrap_or_else(|| "another device".to_string());
+        .map(|d| d.name.as_str())
+        .unwrap_or("another device");
 
     let mut content = col()
         .w(680.0)
@@ -698,13 +675,8 @@ fn curve_cancel_restore(drag_band: Option<usize>, drag_orig: Option<f32>) -> Opt
 /// for the view; persistence waits for the release (Up), like slider `done`.
 fn set_curve_gain(s: &mut State, i: usize, v: f32) {
     let v = quantize_curve_gain(v);
-    {
-        let mut params = s.eq_params.write().unwrap_or_else(|e| e.into_inner());
-        params.gains[i] = v;
-    }
-    if let Ok(params) = s.eq_params.read() {
-        s.settings.eq = *params;
-    }
+    s.set_band_param(Some(i), v);
+    s.sync_eq_from_params();
 }
 
 fn curve_circle(cx: f32, cy: f32, r: f32) -> Path {
@@ -770,7 +742,6 @@ fn preset_chip<F>(
     name: impl Into<String>,
     active: bool,
     dimmed_by_bypass: bool,
-    disabled: bool,
     t: &Theme,
     on_press: F,
 ) -> El
@@ -778,11 +749,7 @@ where
     F: Fn(&mut State) + 'static,
 {
     let name = name.into();
-    let (fill, border, ink) = if disabled && active {
-        (t.raised, t.accent, t.accent)
-    } else if disabled {
-        (t.raised, t.border, t.text_faint)
-    } else if active && !dimmed_by_bypass {
+    let (fill, border, ink) = if active && !dimmed_by_bypass {
         (t.accent, t.accent, t.accent_ink)
     } else if active {
         (t.raised, t.accent, t.accent)
@@ -794,10 +761,9 @@ where
     } else {
         name.clone()
     };
-    let mut chip = el()
-        .key(format!("preset-{name}"))
+    el().key(format!("preset-{name}"))
         .role("button")
-        .label(name.clone())
+        .label(name)
         .checked(active)
         .h(34.0)
         .px(14.0)
@@ -805,19 +771,13 @@ where
         .fill(fill)
         .border(1.0, border)
         .center()
-        .child(text(display).font(ty::ROW_TITLE).color(ink));
-    if disabled {
-        chip = chip.disabled(true);
-    } else {
-        chip = chip
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .cursor(rune::Cursor::Pointer)
-            .hover(fill)
-            .on_press(on_press);
-    }
-    chip
+        .child(text(display).font(ty::ROW_TITLE).color(ink))
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .cursor(rune::Cursor::Pointer)
+        .hover(fill)
+        .on_press(on_press)
 }
 
 fn active_preset_name(s: &State) -> Option<String> {

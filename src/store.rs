@@ -363,16 +363,12 @@ pub(crate) fn ensure_private_dir(dir: &std::path::Path) {
     let _ = std::fs::create_dir_all(dir);
 }
 
-fn ensure_config_dir(dir: &std::path::Path) {
-    ensure_private_dir(dir);
-}
-
 pub fn save_settings(settings: &Settings) {
     save_settings_to(&config_dir(), settings);
 }
 
 fn save_settings_to(dir: &Path, settings: &Settings) {
-    ensure_config_dir(dir);
+    ensure_private_dir(dir);
     let tmp = dir.join("settings.json.tmp");
     if let Ok(raw) = serde_json::to_string_pretty(settings) {
         let _ = std::fs::write(&tmp, raw);
@@ -384,7 +380,7 @@ fn save_settings_to(dir: &Path, settings: &Settings) {
 /// ignore a login startup flag once and open the fresh process as a normal window.
 pub fn mark_next_launch_normal() {
     let dir = config_dir();
-    ensure_config_dir(&dir);
+    ensure_private_dir(&dir);
     let _ = std::fs::write(dir.join(RELAUNCH_NORMAL_MARKER), b"1");
 }
 
@@ -408,7 +404,7 @@ fn encode_token(client_id: &str, refresh: &str) -> Vec<u8> {
 }
 
 fn decode_token(bytes: &[u8]) -> Option<(String, String)> {
-    let text = String::from_utf8(bytes.to_vec()).ok()?;
+    let text = std::str::from_utf8(bytes).ok()?;
     let (client_id, refresh) = text.split_once('\n')?;
     Some((client_id.to_string(), refresh.trim().to_string()))
 }
@@ -432,11 +428,15 @@ pub fn clear_generation() -> u64 {
     CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Login-path save: valid iff no sign-out clear happened since `clear_gen` was
-/// captured; successful writes bump TOKEN_GEN like any other save.
-pub fn save_refresh_token_clear_gen(client_id: &str, refresh: &str, clear_gen: u64) -> SaveOutcome {
+/// Shared generation-guarded save under TOKEN_LOCK: `is_current` runs while
+/// holding the lock so the generation check and write are atomic.
+fn save_refresh_token_if(
+    client_id: &str,
+    refresh: &str,
+    is_current: impl FnOnce() -> bool,
+) -> SaveOutcome {
     let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if clear_gen != CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst) {
+    if !is_current() {
         return SaveOutcome::Stale;
     }
     if save_refresh_token_locked(client_id, refresh) {
@@ -445,6 +445,14 @@ pub fn save_refresh_token_clear_gen(client_id: &str, refresh: &str, clear_gen: u
     } else {
         SaveOutcome::Failed
     }
+}
+
+/// Login-path save: valid iff no sign-out clear happened since `clear_gen` was
+/// captured; successful writes bump TOKEN_GEN like any other save.
+pub fn save_refresh_token_clear_gen(client_id: &str, refresh: &str, clear_gen: u64) -> SaveOutcome {
+    save_refresh_token_if(client_id, refresh, || {
+        clear_gen == CLEAR_GEN.load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 
 /// Outcome of a generation-guarded credential save.
@@ -459,16 +467,9 @@ pub enum SaveOutcome {
 }
 
 pub fn save_refresh_token_gen(client_id: &str, refresh: &str, generation: u64) -> SaveOutcome {
-    let _guard = TOKEN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    if generation != TOKEN_GEN.load(std::sync::atomic::Ordering::SeqCst) {
-        return SaveOutcome::Stale;
-    }
-    if save_refresh_token_locked(client_id, refresh) {
-        let new_gen = TOKEN_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-        SaveOutcome::Saved(new_gen)
-    } else {
-        SaveOutcome::Failed
-    }
+    save_refresh_token_if(client_id, refresh, || {
+        generation == TOKEN_GEN.load(std::sync::atomic::Ordering::SeqCst)
+    })
 }
 
 fn save_refresh_token_locked(client_id: &str, refresh: &str) -> bool {
@@ -598,7 +599,7 @@ fn write_token_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     if let Some(dir) = path.parent() {
-        ensure_config_dir(dir);
+        ensure_private_dir(dir);
     }
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new()
@@ -615,7 +616,7 @@ fn write_token_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()
 #[cfg(not(unix))]
 fn write_token_file(path: &std::path::Path, secret: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        ensure_config_dir(dir);
+        ensure_private_dir(dir);
     }
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, secret)?;
@@ -637,11 +638,25 @@ pub struct CachedList<T> {
     pub unlisted: Vec<String>,
 }
 
-pub fn now_unix() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+pub(crate) fn cache_hash(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(input.as_bytes());
+    let mut hex = String::with_capacity(24);
+    for b in &digest[..12] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+fn unix_secs(time: std::time::SystemTime) -> u64 {
+    time.duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+pub fn now_unix() -> u64 {
+    unix_secs(std::time::SystemTime::now())
 }
 
 fn cached_path(name: &str) -> PathBuf {
@@ -720,10 +735,6 @@ pub fn save_cached_slice<T: Serialize>(
     if let Some(raw) = cached_list_raw(total, items, server_offset, unlisted) {
         enqueue_cache_write(name.to_string(), raw);
     }
-}
-
-pub fn load_cached<T: serde::de::DeserializeOwned>(name: &str) -> Option<CachedList<T>> {
-    load_json_file(&cached_path(name))
 }
 
 fn load_json_file<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
@@ -847,13 +858,6 @@ pub fn prune_cache() {
     prune_cache_dir(&dir, now_unix(), CACHE_LIMITS);
 }
 
-fn mtime_unix(modified: std::time::SystemTime) -> u64 {
-    modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn prune_prefixed_files(dir: &Path, prefix: &str, now: u64, max_age_secs: u64, max_files: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -873,7 +877,7 @@ fn prune_prefixed_files(dir: &Path, prefix: &str, now: u64, max_age_secs: u64, m
             continue;
         }
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        if now.saturating_sub(mtime_unix(modified)) > max_age_secs {
+        if now.saturating_sub(unix_secs(modified)) > max_age_secs {
             let _ = std::fs::remove_file(&path);
             continue;
         }
@@ -905,7 +909,7 @@ fn prune_images(dir: &Path, now: u64, max_bytes: u64, max_age_secs: u64) {
             continue;
         }
         let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-        if now.saturating_sub(mtime_unix(modified)) > max_age_secs {
+        if now.saturating_sub(unix_secs(modified)) > max_age_secs {
             let _ = std::fs::remove_file(&path);
             continue;
         }

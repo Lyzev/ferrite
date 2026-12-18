@@ -26,6 +26,18 @@ fn transfer_body(device_id: &str) -> serde_json::Value {
     serde_json::json!({ "device_ids": [device_id], "play": true })
 }
 
+fn device_param(device: Option<&str>, leading: bool) -> String {
+    let Some(device) = device else {
+        return String::new();
+    };
+    let device = crate::auth::form_encode(device);
+    if leading {
+        format!("device_id={device}&")
+    } else {
+        format!("&device_id={device}")
+    }
+}
+
 impl Client {
     // -- remote device transport (Web API) ---------------------------------------
 
@@ -80,9 +92,7 @@ impl Client {
     }
 
     pub fn seek(&self, device: Option<&str>, position_ms: u64) -> Result<(), String> {
-        let dev = device
-            .map(|d| format!("device_id={}&", crate::auth::form_encode(d)))
-            .unwrap_or_default();
+        let dev = device_param(device, true);
         self.send(
             "PUT",
             &format!("/me/player/seek?{dev}position_ms={position_ms}"),
@@ -91,9 +101,7 @@ impl Client {
     }
 
     pub fn set_volume(&self, device: Option<&str>, percent: u32) -> Result<(), String> {
-        let dev = device
-            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
-            .unwrap_or_default();
+        let dev = device_param(device, false);
         self.send(
             "PUT",
             &format!("/me/player/volume?volume_percent={percent}{dev}"),
@@ -102,17 +110,13 @@ impl Client {
     }
 
     pub fn set_shuffle(&self, device: Option<&str>, on: bool) -> Result<(), String> {
-        let dev = device
-            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
-            .unwrap_or_default();
+        let dev = device_param(device, false);
         self.send("PUT", &format!("/me/player/shuffle?state={on}{dev}"), None)
     }
 
     pub fn set_repeat(&self, device: Option<&str>, mode: RepeatMode) -> Result<(), String> {
         let state = repeat_state(mode);
-        let dev = device
-            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
-            .unwrap_or_default();
+        let dev = device_param(device, false);
         self.send(
             "PUT",
             &format!("/me/player/repeat?state={state}{dev}"),
@@ -137,22 +141,13 @@ impl Client {
         // Keep 1:1 alignment with the API's queue order: rows we cannot identify
         // become placeholders instead of being dropped (dropping would shift every
         // later row's index and make queue jumps land on the wrong track).
-        let placeholder = |raw: &RawTrack| TrackRow {
-            id: raw.id.clone(),
-            uri: raw.uri.clone(),
-            title: "Unavailable track".to_string(),
-            artist: String::new(),
-            album_title: String::new(),
-            album_id: String::new(),
-            artist_id: String::new(),
-            duration_ms: raw.duration_ms,
-            images: Vec::new(),
-            played_at_label: String::new(),
+        let placeholder = |raw: &RawTrack| {
+            TrackRow::unavailable(raw.id.clone(), raw.uri.clone(), raw.duration_ms)
         };
         let current = wrap
             .currently_playing
             .as_ref()
-            .and_then(|t| row_from(t, None).or_else(|| Some(placeholder(t))));
+            .map(|t| row_from(t, None).unwrap_or_else(|| placeholder(t)));
         let tracks = wrap
             .queue
             .iter()
@@ -194,9 +189,7 @@ impl Client {
     }
 
     pub fn queue_add(&self, device: Option<&str>, uri: &str) -> Result<(), String> {
-        let dev = device
-            .map(|d| format!("&device_id={}", crate::auth::form_encode(d)))
-            .unwrap_or_default();
+        let dev = device_param(device, false);
         self.send(
             "POST",
             &format!(

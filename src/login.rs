@@ -21,12 +21,7 @@ impl State {
             return;
         }
         self.save_settings_from_inputs();
-        let client_id = self.client_id_input.text.trim().to_string();
-        let client_id = if !client_id.is_empty() {
-            client_id
-        } else if let Some(env_id) = env_client_id() {
-            env_id
-        } else {
+        let Some(client_id) = self.settings.client_id.clone().or_else(env_client_id) else {
             self.status = Some("Add your Spotify Client ID first (developer.spotify.com/dashboard → your app → Client ID), or set FERRITE_SPOTIFY_CLIENT_ID.".to_string());
             return;
         };
@@ -119,17 +114,11 @@ impl State {
                             }
                         }
                     }
-                    Err(message) if message == "LOGIN_CANCELLED" => {
-                        s.busy = false;
-                        s.login_cancelling = false;
-                        s.login_url = None;
-                        s.status = None;
-                    }
                     Err(message) => {
                         s.busy = false;
                         s.login_cancelling = false;
                         s.login_url = None;
-                        s.status = Some(message);
+                        s.status = (message != "LOGIN_CANCELLED").then_some(message);
                     }
                 }
                 true
@@ -200,7 +189,7 @@ impl State {
                         if expired {
                             s.settings.profile_name = None;
                             s.settings.profile_id = None;
-                            store::save_settings(&s.settings.clone());
+                            store::save_settings(&s.settings);
                         }
                         s.status = Some(message);
                     }
@@ -322,13 +311,7 @@ fn finish_login(
         let reply = "<html><body style=\"font-family:sans-serif;text-align:center;margin-top:18vh\">\
                      <h2>Ferrite connected</h2><p>You can close this tab and return to Ferrite.</p>\
                      </body></html>";
-        let _ = write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
-            reply.len(),
-            reply
-        );
-        let _ = stream.flush();
+        write_http_reply(&mut stream, "200 OK", "text/html", "", reply);
     } else {
         write_failure_reply(&mut stream);
     }
@@ -350,13 +333,11 @@ fn request_path_and_query(request: &str) -> Option<(&str, &str)> {
 }
 
 fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            out.insert(k.to_string(), percent_decode(v));
-        }
-    }
-    out
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(k, v)| (k.to_string(), percent_decode(v)))
+        .collect()
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -387,27 +368,36 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn write_failure_reply(stream: &mut std::net::TcpStream) {
-    let reply = "<html><body style=\"font-family:sans-serif;text-align:center;margin-top:18vh\">\
-                 <h2>Sign-in didn\'t complete</h2><p>Return to Ferrite and check its status.</p></body></html>";
+fn write_http_reply(
+    stream: &mut std::net::TcpStream,
+    status: &str,
+    content_type: &str,
+    extra: &str,
+    reply: &str,
+) {
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{extra}\r\n{}",
         reply.len(),
         reply
     );
     let _ = stream.flush();
 }
 
+fn write_failure_reply(stream: &mut std::net::TcpStream) {
+    let reply = "<html><body style=\"font-family:sans-serif;text-align:center;margin-top:18vh\">\
+                 <h2>Sign-in didn\'t complete</h2><p>Return to Ferrite and check its status.</p></body></html>";
+    write_http_reply(stream, "200 OK", "text/html", "", reply);
+}
+
 fn write_ignored_reply(stream: &mut std::net::TcpStream) {
-    let reply = "Ignored request.";
-    let _ = write!(
+    write_http_reply(
         stream,
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        reply.len(),
-        reply
+        "400 Bad Request",
+        "text/plain",
+        "Connection: close\r\n",
+        "Ignored request.",
     );
-    let _ = stream.flush();
 }
 
 #[cfg(test)]

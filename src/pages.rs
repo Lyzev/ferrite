@@ -28,6 +28,51 @@ fn loading_or_empty(s_loading: bool, title: &str, body: &str, t: &Theme) -> El {
     }
 }
 
+fn clear_liked_filter(s: &mut State) {
+    s.liked_filter_input = rune::TextEdit::new("");
+    s.liked_load_all = false;
+    s.version += 1;
+}
+
+fn load_rest_button(key: &'static str, t: &Theme) -> El {
+    widgets::outline_button(
+        key,
+        "Load remaining liked songs",
+        "Load rest",
+        36.0,
+        14.0,
+        true,
+        t,
+        |s| {
+            s.liked_load_all = true;
+            if !s.liked_loading {
+                s.fetch_liked(s.liked_server_offset);
+            }
+        },
+    )
+}
+
+fn summary_text(name: &str, sub: &str, t: &Theme) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(1.0)
+        .child(
+            text(name)
+                .font(ty::ROW_TITLE)
+                .color(t.text)
+                .single_line()
+                .truncate(),
+        )
+        .child(
+            text(sub)
+                .font(ty::ROW_SECONDARY)
+                .color(t.text_secondary)
+                .single_line()
+                .truncate(),
+        )
+}
+
 pub(crate) fn summary_row(
     s: &State,
     key: &str,
@@ -40,7 +85,7 @@ pub(crate) fn summary_row(
     row()
         .key(key.to_string())
         .role("button")
-        .label(name.to_string())
+        .label(name)
         .focusable(true)
         .w_full()
         .h(56.0)
@@ -50,26 +95,7 @@ pub(crate) fn summary_row(
         .radius(6.0)
         .hover(t.hover)
         .child(widgets::art_el(s, art_url.as_deref(), 44.0, radius, t))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(name.to_string())
-                        .font(ty::ROW_TITLE)
-                        .color(t.text)
-                        .single_line()
-                        .truncate(),
-                )
-                .child(
-                    text(sub.to_string())
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary)
-                        .single_line()
-                        .truncate(),
-                ),
-        )
+        .child(summary_text(name, sub, t))
 }
 
 pub(crate) fn virtual_list(
@@ -146,11 +172,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
     } else {
         widgets::icon_btn(&crate::icons::X, "Clear filter", 32.0, t, false)
             .key("liked-filter-clear")
-            .on_press(|s: &mut State| {
-                s.liked_filter_input = rune::TextEdit::new("");
-                s.liked_load_all = false;
-                s.version += 1;
-            })
+            .on_press(clear_liked_filter)
     };
     let play_btn = crate::detail::context_play_button(
         s,
@@ -218,30 +240,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
         && !s.liked_load_all
         && !s.liked.is_empty()
     {
-        body = body.child(
-            el().key("liked-load-rest-nonempty")
-                .role("button")
-                .label("Load remaining liked songs")
-                .focusable(true)
-                .press_on_return()
-                .focus_ring(2.0, 2.0, t.accent)
-                .h(36.0)
-                .px(14.0)
-                .radius(8.0)
-                .fill(t.raised)
-                .border(1.0, t.border)
-                .self_start()
-                .center()
-                .cursor(rune::Cursor::Pointer)
-                .hover(t.hover)
-                .child(text("Load rest").font(ty::ROW_TITLE).color(t.text))
-                .on_press(|s: &mut State| {
-                    s.liked_load_all = true;
-                    if !s.liked_loading {
-                        s.fetch_liked(s.liked_server_offset);
-                    }
-                }),
-        );
+        body = body.child(load_rest_button("liked-load-rest-nonempty", t));
     }
     if s.liked.is_empty() {
         body = body.child(loading_or_empty(
@@ -270,30 +269,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                     ),
                     t,
                 ))
-                .child(
-                    el().key("liked-load-rest")
-                        .role("button")
-                        .label("Load remaining liked songs")
-                        .focusable(true)
-                        .press_on_return()
-                        .focus_ring(2.0, 2.0, t.accent)
-                        .h(36.0)
-                        .px(14.0)
-                        .radius(8.0)
-                        .fill(t.raised)
-                        .border(1.0, t.border)
-                        .self_start()
-                        .center()
-                        .cursor(rune::Cursor::Pointer)
-                        .hover(t.hover)
-                        .child(text("Load rest").font(ty::ROW_TITLE).color(t.text))
-                        .on_press(|s: &mut State| {
-                            s.liked_load_all = true;
-                            if !s.liked_loading {
-                                s.fetch_liked(s.liked_server_offset);
-                            }
-                        }),
-                );
+                .child(load_rest_button("liked-load-rest", t));
         }
     } else if !query.is_empty() && filtered_count == 0 {
         body = body
@@ -303,29 +279,16 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                 &format!("Nothing in your liked songs matches \u{201c}{query_display}\u{201d}."),
                 t,
             ))
-            .child(
-                el().key("liked-filter-reset")
-                    .role("button")
-                    .label("Clear filter")
-                    .focusable(true)
-                    .press_on_return()
-                    .focus_ring(2.0, 2.0, t.accent)
-                    .h(36.0)
-                    .px(14.0)
-                    .radius(8.0)
-                    .fill(t.raised)
-                    .border(1.0, t.border)
-                    .self_start()
-                    .center()
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(t.hover)
-                    .child(text("Clear filter").font(ty::ROW_TITLE).color(t.text))
-                    .on_press(|s: &mut State| {
-                        s.liked_filter_input = rune::TextEdit::new("");
-                        s.liked_load_all = false;
-                        s.version += 1;
-                    }),
-            );
+            .child(widgets::outline_button(
+                "liked-filter-reset",
+                "Clear filter",
+                "Clear filter",
+                36.0,
+                14.0,
+                true,
+                t,
+                clear_liked_filter,
+            ));
     } else {
         let ctx = s.liked_context_uri();
         body = body
@@ -368,26 +331,7 @@ fn playlist_row(
         .center_y()
         .cursor(rune::Cursor::Pointer)
         .child(widgets::art_el(s, art_url.as_deref(), 44.0, 4.0, t))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(1.0)
-                .child(
-                    text(name.to_string())
-                        .font(ty::ROW_TITLE)
-                        .color(t.text)
-                        .single_line()
-                        .truncate(),
-                )
-                .child(
-                    text(sub.to_string())
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary)
-                        .single_line()
-                        .truncate(),
-                ),
-        )
+        .child(summary_text(name, sub, t))
         .on_press(move |s: &mut State| s.open_playlist(open_id.clone()));
     let pin = widgets::icon_btn_state(
         if pinned {
@@ -573,23 +517,21 @@ fn show_more_button(
     t: &Theme,
     on_press: impl Fn(&mut State) + 'static,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, t.accent)
-        .h(34.0)
-        .px(12.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .self_start()
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text(label).font(ty::ROW_TITLE).color(t.text))
-        .on_press(on_press)
+    widgets::outline_button(key, label, label, 34.0, 12.0, true, t, on_press)
+}
+
+fn toggle_button(
+    expanded: bool,
+    key: &'static str,
+    t: &Theme,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    show_more_button(
+        if expanded { "Show less" } else { "Show all" },
+        key,
+        t,
+        on_press,
+    )
 }
 
 fn reconnect_button(t: &Theme) -> El {
@@ -662,6 +604,14 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         }
         return body;
     }
+    let failed_section = |sections: El, msg: &str, key: &'static str, reset: fn(&mut State)| {
+        sections
+            .child(text(msg).font(ty::BODY).color(t.danger))
+            .child(show_more_button("Retry", key, t, move |s: &mut State| {
+                reset(s);
+                s.ensure_home();
+            }))
+    };
     let mut sections = col()
         .w_full()
         .grow(1.0)
@@ -674,21 +624,12 @@ pub fn home_page(s: &State, t: &Theme) -> El {
     if s.home_recent.is_empty() {
         sections = sections.child(text("Recently played").font(ty::SECTION).color(t.text));
         if s.home_recent_failed {
-            sections = sections
-                .child(
-                    text("Couldn't load your recent plays.")
-                        .font(ty::BODY)
-                        .color(t.danger),
-                )
-                .child(show_more_button(
-                    "Retry",
-                    "home-recent-retry",
-                    t,
-                    |s: &mut State| {
-                        s.home_recent_tried = false;
-                        s.ensure_home();
-                    },
-                ));
+            sections = failed_section(
+                sections,
+                "Couldn't load your recent plays.",
+                "home-recent-retry",
+                |s: &mut State| s.home_recent_tried = false,
+            );
         } else {
             sections = sections.child(
                 text("No recent plays yet \u{2014} play something and it lands here.")
@@ -706,7 +647,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
             .child(text("Recently played").font(ty::SECTION).color(t.text))
             .child(tracklist::simple_rows(
                 s,
-                &s.home_recent[..shown].iter().collect::<Vec<_>>(),
+                &s.home_recent[..shown],
                 crate::playback::CONTEXT_HOME_RECENT,
                 t,
                 true,
@@ -714,12 +655,8 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                 "home-recent",
             ));
         if s.home_recent.len() > 5 {
-            sections = sections.child(show_more_button(
-                if s.home_recent_expanded {
-                    "Show less"
-                } else {
-                    "Show all"
-                },
+            sections = sections.child(toggle_button(
+                s.home_recent_expanded,
                 "home-recent-toggle",
                 t,
                 |s: &mut State| s.home_recent_expanded = !s.home_recent_expanded,
@@ -730,21 +667,12 @@ pub fn home_page(s: &State, t: &Theme) -> El {
     if s.home_top_artists.is_empty() {
         sections = sections.child(text("Your top artists").font(ty::SECTION).color(t.text));
         if s.home_artists_failed {
-            sections = sections
-                .child(
-                    text("Couldn't load your top artists.")
-                        .font(ty::BODY)
-                        .color(t.danger),
-                )
-                .child(show_more_button(
-                    "Retry",
-                    "home-artists-retry",
-                    t,
-                    |s: &mut State| {
-                        s.home_artists_tried = false;
-                        s.ensure_home();
-                    },
-                ));
+            sections = failed_section(
+                sections,
+                "Couldn't load your top artists.",
+                "home-artists-retry",
+                |s: &mut State| s.home_artists_tried = false,
+            );
         } else {
             sections = sections.child(
                 text("No top artists yet.")
@@ -771,12 +699,8 @@ pub fn home_page(s: &State, t: &Theme) -> El {
         }
         sections = sections.child(artists);
         if s.home_top_artists.len() > 6 {
-            sections = sections.child(show_more_button(
-                if s.home_artists_expanded {
-                    "Show less"
-                } else {
-                    "Show all"
-                },
+            sections = sections.child(toggle_button(
+                s.home_artists_expanded,
                 "home-artists-toggle",
                 t,
                 |s: &mut State| s.home_artists_expanded = !s.home_artists_expanded,
@@ -787,21 +711,12 @@ pub fn home_page(s: &State, t: &Theme) -> El {
     if s.home_top_tracks.is_empty() {
         sections = sections.child(text("Your top tracks").font(ty::SECTION).color(t.text));
         if s.home_top_failed {
-            sections = sections
-                .child(
-                    text("Couldn't load your top tracks.")
-                        .font(ty::BODY)
-                        .color(t.danger),
-                )
-                .child(show_more_button(
-                    "Retry",
-                    "home-top-retry",
-                    t,
-                    |s: &mut State| {
-                        s.home_top_tried = false;
-                        s.ensure_home();
-                    },
-                ));
+            sections = failed_section(
+                sections,
+                "Couldn't load your top tracks.",
+                "home-top-retry",
+                |s: &mut State| s.home_top_tried = false,
+            );
         } else {
             sections = sections.child(
                 text("No top tracks yet.")
@@ -828,7 +743,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
             )
             .child(tracklist::simple_rows(
                 s,
-                &s.home_top_tracks[..shown].iter().collect::<Vec<_>>(),
+                &s.home_top_tracks[..shown],
                 crate::playback::CONTEXT_HOME_TOP_TRACKS,
                 t,
                 true,
@@ -836,12 +751,8 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                 "home-top",
             ));
         if s.home_top_tracks.len() > 5 {
-            sections = sections.child(show_more_button(
-                if s.home_top_expanded {
-                    "Show less"
-                } else {
-                    "Show all"
-                },
+            sections = sections.child(toggle_button(
+                s.home_top_expanded,
                 "home-top-toggle",
                 t,
                 |s: &mut State| s.home_top_expanded = !s.home_top_expanded,

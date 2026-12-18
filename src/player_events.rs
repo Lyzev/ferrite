@@ -56,19 +56,17 @@ impl State {
                     self.status = None;
                 }
                 let restore_controls = self.playback.restore_controls.take();
-                let wanted_opt = self.playback.pending_wanted_context.clone();
-                let wanted_context = wanted_opt.clone().flatten();
+                let wanted_pending = self.playback.pending_wanted_context.is_some();
+                if let Some(wanted) = self.playback.pending_wanted_context.take() {
+                    self.playback.context_uri = wanted;
+                }
                 self.playback.stopped = false;
                 // A confirmed Playing/TrackStarted resolves any timed-out
                 // command, including a timed-out Pause (desired=false).
                 self.clear_timed_out();
                 self.playback.seek_preview = None;
                 if self.playback.play_pending != Some(false) {
-                    self.playback.play_pending = None;
-                    self.playback.play_pending_since = None;
-                }
-                if wanted_opt.is_some() {
-                    self.playback.context_uri = wanted_context.clone();
+                    self.playback.clear_pending();
                 }
                 self.settle_load(false);
                 self.target = Target::Local;
@@ -76,21 +74,8 @@ impl State {
                 let current_id = self.playback.track().map(|t| t.id.clone());
                 if current_id.as_deref() != Some(id.as_str()) {
                     self.playback.snapshot = Some(PlayerSnapshot {
-                        track: Some(TrackRow {
-                            id: id.clone(),
-                            uri: uri.clone(),
-                            title: String::new(),
-                            artist: String::new(),
-                            album_title: String::new(),
-                            album_id: String::new(),
-                            artist_id: String::new(),
-                            duration_ms: 0,
-                            images: Vec::new(),
-                            played_at_label: String::new(),
-                        }),
-                        context_uri: wanted_context
-                            .clone()
-                            .or_else(|| self.playback.context_uri.clone()),
+                        track: Some(TrackRow::placeholder(id.clone(), uri.clone(), 0, "")),
+                        context_uri: self.playback.context_uri.clone(),
                         is_playing: self.playback.play_pending != Some(false),
                         progress_ms: 0,
                         duration_ms: 0,
@@ -107,7 +92,7 @@ impl State {
                             .map(|s| s.repeat)
                             .unwrap_or_default(),
                         device: Some(Device {
-                            id: self.our_device_id().unwrap_or_default(),
+                            id: self.settings.device_id.clone().unwrap_or_default(),
                             name: self.settings.device_name.clone(),
                             kind: "Speaker".to_string(),
                             volume_percent: Some((self.playback.volume * 100.0) as u32),
@@ -119,8 +104,8 @@ impl State {
                     self.fetch_track_metadata(id);
                 } else if let Some(snap) = &mut self.playback.snapshot {
                     snap.is_playing = self.playback.play_pending != Some(false);
-                    if wanted_opt.is_some() {
-                        snap.context_uri = wanted_context.clone();
+                    if wanted_pending {
+                        snap.context_uri = self.playback.context_uri.clone();
                     }
                 }
                 if let Some((shuffle, repeat)) = restore_controls
@@ -166,63 +151,28 @@ impl State {
                             self.status = status_before;
                         }
                     }
-                    self.clear_timed_out_if_confirmed(false);
-                    if self.playback.play_pending == Some(false) {
-                        self.playback.play_pending = None;
-                        self.playback.play_pending_since = None;
-                    }
-                    self.playback.anchor_ms = position_ms as u64;
-                    self.playback.anchor_at = Some(Instant::now());
-                    self.playback.display_ms = position_ms as u64;
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
-                    }
-                } else if load_pending {
-                    // Old-track pause while a load is in flight: update the
-                    // anchor only -- discarding prev/wanted/deadline here would
-                    // orphan the load's rollback. A pending PAUSE is however
-                    // fulfilled by any Paused event, so clear just the flag.
-                    self.clear_timed_out_if_confirmed(false);
-                    if self.playback.play_pending == Some(false) {
-                        self.playback.play_pending = None;
-                        self.playback.play_pending_since = None;
-                    }
-                    self.playback.seek_preview = None;
-                    self.playback.anchor_ms = position_ms as u64;
-                    self.playback.anchor_at = Some(Instant::now());
-                    self.playback.display_ms = position_ms as u64;
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
-                    }
-                } else {
+                } else if !load_pending {
                     self.settle_load(false);
-                    self.playback.seek_preview = None;
-                    self.clear_timed_out_if_confirmed(false);
-                    if self.playback.play_pending == Some(false) {
-                        self.playback.play_pending = None;
-                        self.playback.play_pending_since = None;
-                    }
-                    self.playback.anchor_ms = position_ms as u64;
-                    self.playback.anchor_at = Some(Instant::now());
-                    self.playback.display_ms = position_ms as u64;
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
-                    }
                 }
+                // A pending PAUSE is fulfilled by any Paused event; an in-flight
+                // load keeps its rollback pair, wanted stamp, and deadline.
+                self.clear_timed_out_if_confirmed(false);
+                if self.playback.play_pending == Some(false) {
+                    self.playback.clear_pending();
+                }
+                self.playback.seek_preview = None;
+                self.set_position_anchor(position_ms);
+                self.playback.mark_paused();
             }
             PlayerEvt::Position(position_ms) => {
                 if !(self.playback.load_in_flight && self.playback.play_pending == Some(true)) {
                     // Old-track ticks must not move the seekbar mid-load.
-                    self.playback.anchor_ms = position_ms as u64;
-                    self.playback.anchor_at = Some(Instant::now());
-                    self.playback.display_ms = position_ms as u64;
+                    self.set_position_anchor(position_ms);
                 }
             }
             PlayerEvt::Seeked(position_ms) => {
                 if !(self.playback.load_in_flight && self.playback.play_pending == Some(true)) {
-                    self.playback.anchor_ms = position_ms as u64;
-                    self.playback.anchor_at = Some(Instant::now());
-                    self.playback.display_ms = position_ms as u64;
+                    self.set_position_anchor(position_ms);
                     self.lyrics.clock_ms = position_ms as u64;
                 }
             }
@@ -231,25 +181,15 @@ impl State {
                     return;
                 }
                 self.playback.stopped = true;
-                if self.playback.load_in_flight && self.playback.play_pending == Some(true) {
-                    // Load still in flight: preserve rollback pair, wanted
-                    // stamp, and deadline; only the snapshot pauses.
-                    self.clear_timed_out_if_confirmed(false);
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
-                    }
-                } else {
+                if !(self.playback.load_in_flight && self.playback.play_pending == Some(true)) {
                     self.settle_load(true);
                     self.playback.seek_preview = None;
-                    self.clear_timed_out_if_confirmed(false);
                     if self.playback.play_pending != Some(true) {
-                        self.playback.play_pending = None;
-                        self.playback.play_pending_since = None;
-                    }
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
+                        self.playback.clear_pending();
                     }
                 }
+                self.clear_timed_out_if_confirmed(false);
+                self.playback.mark_paused();
             }
             PlayerEvt::Volume(volume) => {
                 // Don't let a late echo of an older volume overwrite the
@@ -271,13 +211,10 @@ impl State {
                 }
                 self.playback.timed_out_desired = None;
                 self.playback.seek_preview = None;
-                self.playback.play_pending = None;
-                self.playback.play_pending_since = None;
+                self.playback.clear_pending();
                 self.playback.stopped = false;
                 self.status = Some(message);
-                if let Some(snap) = &mut self.playback.snapshot {
-                    snap.is_playing = false;
-                }
+                self.playback.mark_paused();
             }
             PlayerEvt::BuildFailed(message) => {
                 // The local player thread has exited; clear its handle so the
@@ -286,16 +223,13 @@ impl State {
                 self.playback.restore_controls = None;
                 self.playback.player_built = false;
                 if self.is_local_target() {
-                    self.playback.play_pending = None;
-                    self.playback.play_pending_since = None;
+                    self.playback.clear_pending();
                     self.playback.timed_out_desired = None;
                     self.playback.seek_preview = None;
                     self.playback.stopped = false;
                     self.settle_load(true);
                     self.status = Some(message);
-                    if let Some(snap) = &mut self.playback.snapshot {
-                        snap.is_playing = false;
-                    }
+                    self.playback.mark_paused();
                 }
             }
             PlayerEvt::QueueChanged(uris) => {
@@ -315,16 +249,13 @@ impl State {
                 // optimistic play/pause will not land, and a stale is_playing
                 // snapshot would make the Play button a no-op instead of
                 // retaking playback. Settle everything back to inactive/paused.
-                self.playback.play_pending = None;
-                self.playback.play_pending_since = None;
+                self.playback.clear_pending();
                 self.playback.seek_preview = None;
                 self.playback.restore_controls = None;
                 self.settle_load(true);
                 self.clear_timed_out();
                 self.playback.stopped = false;
-                if let Some(snap) = &mut self.playback.snapshot {
-                    snap.is_playing = false;
-                }
+                self.playback.mark_paused();
                 self.status = Some(
                     "Playback moved to another device \u{2014} press play or skip to take back over on this computer."
                         .to_string(),
@@ -348,6 +279,12 @@ impl State {
         self.publish_mpris();
     }
 
+    fn set_position_anchor(&mut self, position_ms: u32) {
+        self.playback.anchor_ms = position_ms as u64;
+        self.playback.anchor_at = Some(Instant::now());
+        self.playback.display_ms = position_ms as u64;
+    }
+
     fn fetch_track_metadata(&mut self, track_id: String) {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
@@ -365,23 +302,17 @@ impl State {
                         .map(|t| t.id == track.id)
                         .unwrap_or(false);
                     if still_current && let Some(snap) = &mut s.playback.snapshot {
-                        let was_playing = snap.is_playing;
-                        let shuffle = snap.shuffle;
-                        let repeat = snap.repeat;
-                        *snap = PlayerSnapshot {
-                            track: Some(track.clone()),
-                            duration_ms: track.duration_ms,
-                            is_playing: was_playing,
-                            shuffle,
-                            repeat,
-                            ..snap.clone()
-                        };
-                        if let Some(url) = track.art(300)
+                        let duration_ms = track.duration_ms;
+                        let art_url = track.art(300);
+                        let like_uri = track.uri.clone();
+                        snap.track = Some(track);
+                        snap.duration_ms = duration_ms;
+                        if let Some(url) = art_url
                             && let Some(handle) = s.handle()
                         {
                             s.art.request(&url, 48.0, &handle);
                         }
-                        s.request_like_states(vec![track.uri.clone()]);
+                        s.request_like_states(vec![like_uri]);
                         #[cfg(target_os = "linux")]
                         s.publish_mpris();
                     }

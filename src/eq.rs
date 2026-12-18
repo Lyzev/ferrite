@@ -17,7 +17,7 @@ pub const BAND_FREQS: [f64; 10] = [
 ];
 const BAND_Q: f64 = 1.41; // ~octave-spaced graphic EQ standard
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EqSettings {
     #[serde(default, deserialize_with = "de_tolerant_f32")]
     pub preamp_db: f32,
@@ -25,16 +25,6 @@ pub struct EqSettings {
     pub gains: [f32; 10],
     #[serde(default)]
     pub bypass: bool,
-}
-
-impl Default for EqSettings {
-    fn default() -> Self {
-        Self {
-            preamp_db: 0.0,
-            gains: [0.0; 10],
-            bypass: false,
-        }
-    }
 }
 
 fn clamp_db(v: f32) -> f32 {
@@ -45,17 +35,21 @@ fn clamp_db(v: f32) -> f32 {
     }
 }
 
+fn tolerant_db(value: &serde_json::Value) -> f32 {
+    let v = match value {
+        serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
+        serde_json::Value::String(s) => s.trim().parse::<f32>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    clamp_db(v)
+}
+
 fn de_tolerant_f32<'de, D>(deserializer: D) -> Result<f32, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    let v = match value {
-        Some(serde_json::Value::Number(n)) => n.as_f64().unwrap_or(0.0) as f32,
-        Some(serde_json::Value::String(s)) => s.trim().parse::<f32>().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    Ok(clamp_db(v))
+    Ok(value.as_ref().map_or(0.0, tolerant_db))
 }
 
 fn de_tolerant_gains<'de, D>(deserializer: D) -> Result<[f32; 10], D::Error>
@@ -66,12 +60,7 @@ where
     let mut gains = [0.0f32; 10];
     if let Some(serde_json::Value::Array(items)) = value {
         for (slot, item) in gains.iter_mut().zip(items) {
-            let v = match item {
-                serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0) as f32,
-                serde_json::Value::String(s) => s.trim().parse::<f32>().unwrap_or(0.0),
-                _ => 0.0,
-            };
-            *slot = clamp_db(v);
+            *slot = tolerant_db(&item);
         }
     }
     Ok(gains)

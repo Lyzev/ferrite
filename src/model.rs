@@ -3,54 +3,24 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-/// Spotify sometimes sends explicit `null` where we expect a number/string (image
-/// dimensions are the proven case) — `#[serde(default)]` only covers *missing* fields,
-/// so these map null to the zero value instead of failing the whole response.
-fn de_u32<'de, D>(deserializer: D) -> Result<u32, D::Error>
+/// Spotify sometimes sends explicit `null` where we expect a number/string/vec
+/// (image dimensions are the proven case, paging items keep null placeholders
+/// so callers can advance offsets) — `#[serde(default)]` only covers *missing*
+/// fields, so this maps null to the type's default instead of failing the whole
+/// response.
+pub(crate) fn de_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
 {
-    Ok(Option::<u32>::deserialize(deserializer)?.unwrap_or(0))
-}
-
-fn de_u64<'de, D>(deserializer: D) -> Result<u64, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<u64>::deserialize(deserializer)?.unwrap_or(0))
-}
-
-pub(crate) fn de_string<'de, D>(deserializer: D) -> Result<String, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// Paging items keeping null placeholders (search returns null rows) so the
-/// caller can record the raw page size used to advance server offsets.
-fn de_raw_items<'de, D, T>(deserializer: D) -> Result<Vec<Option<T>>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<Option<T>>>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-/// Null → empty vec (image-less playlists/albums send `"images": null`).
-pub(crate) fn de_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Img {
-    #[serde(default, deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub url: String,
-    #[serde(default, deserialize_with = "de_u32")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub width: u32,
 }
 
@@ -86,7 +56,7 @@ pub struct RawAlbum {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub images: Vec<Img>,
 }
 
@@ -98,9 +68,9 @@ pub struct RawTrack {
     pub name: String,
     #[serde(default)]
     pub uri: String,
-    #[serde(default, deserialize_with = "de_u64")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub duration_ms: u64,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub artists: Vec<RawArtist>,
     #[serde(default)]
     pub album: Option<RawAlbum>,
@@ -125,6 +95,25 @@ pub struct TrackRow {
 impl TrackRow {
     pub fn art(&self, min_width: u32) -> Option<String> {
         pick_image(&self.images, min_width)
+    }
+
+    pub fn unavailable(id: String, uri: String, duration_ms: u64) -> Self {
+        Self::placeholder(id, uri, duration_ms, "Unavailable track")
+    }
+
+    pub(crate) fn placeholder(id: String, uri: String, duration_ms: u64, title: &str) -> Self {
+        TrackRow {
+            id,
+            uri,
+            title: title.to_string(),
+            artist: String::new(),
+            album_title: String::new(),
+            album_id: String::new(),
+            artist_id: String::new(),
+            duration_ms,
+            images: Vec::new(),
+            played_at_label: String::new(),
+        }
     }
 }
 
@@ -273,9 +262,9 @@ where
         #[derive(Deserialize)]
         #[serde(bound(deserialize = "T: Deserialize<'de>"))]
         struct RawPage<T> {
-            #[serde(default, deserialize_with = "de_raw_items")]
+            #[serde(default, deserialize_with = "de_null_default")]
             items: Vec<Option<T>>,
-            #[serde(default, deserialize_with = "de_u32")]
+            #[serde(default, deserialize_with = "de_null_default")]
             total: u32,
         }
         let raw = RawPage::<T>::deserialize(deserializer)?;
@@ -306,7 +295,7 @@ pub struct PlaylistSummary {
     pub name: String,
     #[serde(default)]
     pub owner: RawUser,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub images: Vec<Img>,
     #[serde(default)]
     pub tracks: TrackCount,
@@ -327,13 +316,13 @@ impl PlaylistSummary {
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TrackCount {
-    #[serde(default, deserialize_with = "de_u32")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub total: u32,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct RawUser {
-    #[serde(default, deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub display_name: String,
 }
 
@@ -345,13 +334,13 @@ pub struct AlbumSummary {
     pub name: String,
     #[serde(default)]
     pub uri: String,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub images: Vec<Img>,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub artists: Vec<RawArtist>,
     #[serde(default)]
     pub release_date: String,
-    #[serde(default, deserialize_with = "de_u32")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub total_tracks: u32,
     #[serde(default)]
     pub album_group: String,
@@ -361,7 +350,7 @@ impl AlbumSummary {
     pub fn artist(&self) -> String {
         self.artists
             .iter()
-            .map(|a| a.name.clone())
+            .map(|a| a.name.as_str())
             .collect::<Vec<_>>()
             .join(", ")
     }
@@ -376,7 +365,7 @@ pub struct ArtistSummary {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    #[serde(default, deserialize_with = "de_vec")]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub images: Vec<Img>,
 }
 

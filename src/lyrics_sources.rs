@@ -76,11 +76,18 @@ enum FetchErr {
     Failed,
 }
 
+impl From<FetchErr> for FetchOutcome {
+    fn from(err: FetchErr) -> Self {
+        match err {
+            FetchErr::NotFound => Self::Unavailable,
+            FetchErr::RateLimited(secs) => Self::RateLimited(secs),
+            FetchErr::Failed => Self::Error(NET_ERROR.to_string()),
+        }
+    }
+}
+
 fn cache_name(track_id: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(track_id.as_bytes());
-    let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-    format!("lyrics-{hex}")
+    format!("lyrics-{}", crate::store::cache_hash(track_id))
 }
 
 fn http_agent() -> &'static ureq::Agent {
@@ -192,18 +199,11 @@ pub(crate) fn parse_lrc(raw: &str) -> Vec<LyricLine> {
 }
 
 fn plain_lines(plain: &str) -> Vec<LyricLine> {
-    let mut lines: Vec<String> = plain
-        .lines()
-        .map(|l| l.trim_end_matches('\r').trim_end().to_string())
-        .collect();
-    while lines.first().is_some_and(|l| l.trim().is_empty()) {
-        lines.remove(0);
-    }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+    let mut lines: Vec<String> = plain.lines().map(|l| l.trim_end().to_string()).collect();
+    let leading = lines.iter().take_while(|l| l.is_empty()).count();
+    lines.drain(..leading);
+    while lines.last().is_some_and(String::is_empty) {
         lines.pop();
-    }
-    if !lines.iter().any(|l| !l.trim().is_empty()) {
-        return Vec::new();
     }
     lines
         .into_iter()
@@ -212,34 +212,25 @@ fn plain_lines(plain: &str) -> Vec<LyricLine> {
 }
 
 fn doc_from_record(record: &LrcRecord, source: &str) -> Option<LyricsDoc> {
+    let doc = |synced: bool, instrumental: bool, lines: Vec<LyricLine>| LyricsDoc {
+        synced,
+        instrumental,
+        lines,
+        source: source.to_string(),
+    };
     if record.instrumental {
-        return Some(LyricsDoc {
-            synced: false,
-            instrumental: true,
-            lines: Vec::new(),
-            source: source.to_string(),
-        });
+        return Some(doc(false, true, Vec::new()));
     }
     if let Some(lrc) = record.synced_lyrics.as_deref() {
         let lines = parse_lrc(lrc);
         if lines.iter().any(|l| !l.text.trim().is_empty()) {
-            return Some(LyricsDoc {
-                synced: true,
-                instrumental: false,
-                lines,
-                source: source.to_string(),
-            });
+            return Some(doc(true, false, lines));
         }
     }
     if let Some(plain) = record.plain_lyrics.as_deref() {
         let lines = plain_lines(plain);
         if !lines.is_empty() {
-            return Some(LyricsDoc {
-                synced: false,
-                instrumental: false,
-                lines,
-                source: source.to_string(),
-            });
+            return Some(doc(false, false, lines));
         }
     }
     None
@@ -288,6 +279,7 @@ fn primary_artist(artist: &str) -> Option<&str> {
     for sep in [" feat.", " ft.", " with "] {
         if let Some(i) = lower.find(sep) {
             split = split[..i].trim();
+            break;
         }
     }
     (split != trimmed && !split.is_empty()).then_some(split)
@@ -322,8 +314,7 @@ fn fetch_lrclib(
             }
         }
         Err(FetchErr::NotFound) => {}
-        Err(FetchErr::RateLimited(secs)) => return FetchOutcome::RateLimited(secs),
-        Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
+        Err(e) => return e.into(),
     }
     let mut artists = vec![artist];
     if let Some(primary) = primary_artist(artist)
@@ -346,8 +337,7 @@ fn fetch_lrclib(
                 }
             }
             Err(FetchErr::NotFound) => {}
-            Err(FetchErr::RateLimited(secs)) => return FetchOutcome::RateLimited(secs),
-            Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
+            Err(e) => return e.into(),
         }
     }
     FetchOutcome::Unavailable
@@ -557,9 +547,7 @@ fn fetch_netease(agent: &ureq::Agent, title: &str, artist: &str, duration_ms: u6
     );
     let search: NeSearch = match get_json(agent, &search_url, HEADERS) {
         Ok(v) => v,
-        Err(FetchErr::NotFound) => return FetchOutcome::Unavailable,
-        Err(FetchErr::RateLimited(secs)) => return FetchOutcome::RateLimited(secs),
-        Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
+        Err(e) => return e.into(),
     };
     let songs = search.result.map(|r| r.songs).unwrap_or_default();
     let Some(song) = best_netease_song(&songs, title, artist, duration_ms) else {
@@ -571,9 +559,7 @@ fn fetch_netease(agent: &ureq::Agent, title: &str, artist: &str, duration_ms: u6
     );
     let resp: NeLyrics = match get_json(agent, &lyric_url, HEADERS) {
         Ok(v) => v,
-        Err(FetchErr::NotFound) => return FetchOutcome::Unavailable,
-        Err(FetchErr::RateLimited(secs)) => return FetchOutcome::RateLimited(secs),
-        Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
+        Err(e) => return e.into(),
     };
     let lines = parse_netease_lrc(&resp.lrc.map(|l| l.lyric).unwrap_or_default());
     if !lines.iter().any(|l| !l.text.trim().is_empty()) {
@@ -601,9 +587,7 @@ fn fetch_lyrics_ovh(agent: &ureq::Agent, title: &str, artist: &str) -> FetchOutc
     );
     let resp: OvhLyrics = match get_json(agent, &url, &[]) {
         Ok(v) => v,
-        Err(FetchErr::NotFound) => return FetchOutcome::Unavailable,
-        Err(FetchErr::RateLimited(secs)) => return FetchOutcome::RateLimited(secs),
-        Err(FetchErr::Failed) => return FetchOutcome::Error(NET_ERROR.to_string()),
+        Err(e) => return e.into(),
     };
     let lines = plain_lines(&resp.lyrics);
     if lines.is_empty() {
@@ -1323,6 +1307,7 @@ mod tests {
         assert_eq!(primary_artist("feat. Guest"), None);
         assert_eq!(primary_artist(", B"), None);
         assert_eq!(primary_artist("A, B feat. C"), Some("A"));
+        assert_eq!(primary_artist("A feat. B ft. C"), Some("A"));
     }
 
     /// Deterministic pseudo-fuzz: arbitrary bracket/timestamp soup must never

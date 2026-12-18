@@ -77,23 +77,19 @@ pub(crate) fn track_context_menu(
     menu = menu.separator();
     // Native submenu for the playlist picker (kit manages open/close + keyboard).
     let mut entries: Vec<rune_kit::MenuEntry> = Vec::new();
-    if s.playlists_loading && !s.playlists.is_empty() {
+    if s.playlists.is_empty() {
+        let (label, key) = if s.playlists_loading {
+            ("Loading playlists\u{2026}", "ctx-playlists-loading")
+        } else {
+            ("No playlists yet", "ctx-no-playlists")
+        };
+        entries.push(rune_kit::MenuEntry::item(
+            rune_kit::MenuItem::new(label).key(key).disabled(true),
+        ));
+    } else if s.playlists_loading {
         entries.push(rune_kit::MenuEntry::item(
             rune_kit::MenuItem::new("Updating playlists\u{2026}")
                 .key("ctx-playlists-updating")
-                .disabled(true),
-        ));
-    }
-    if s.playlists.is_empty() && s.playlists_loading {
-        entries.push(rune_kit::MenuEntry::item(
-            rune_kit::MenuItem::new("Loading playlists\u{2026}")
-                .key("ctx-playlists-loading")
-                .disabled(true),
-        ));
-    } else if s.playlists.is_empty() {
-        entries.push(rune_kit::MenuEntry::item(
-            rune_kit::MenuItem::new("No playlists yet")
-                .key("ctx-no-playlists")
                 .disabled(true),
         ));
     }

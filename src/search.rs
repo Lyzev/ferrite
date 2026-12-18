@@ -36,26 +36,29 @@ fn chip(s_filter: u8, n: u8, label: &'static str, t: &Theme) -> El {
 }
 
 fn see_all_button(key: &'static str, label: String, filter: u8, t: &Theme) -> El {
-    el().key(key)
-        .role("button")
-        .label(label.clone())
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, t.accent)
-        .h(34.0)
-        .px(12.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .self_start()
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text(label).font(ty::ROW_TITLE).color(t.text))
-        .on_press(move |s: &mut State| {
-            s.search_filter = filter;
-            s.version += 1;
-        })
+    widgets::outline_button(key, &label, &label, 34.0, 12.0, true, t, move |s| {
+        s.search_filter = filter;
+        s.version += 1;
+    })
+}
+
+fn retry_search_button(key: &'static str, height: f32, px: f32, self_start: bool, t: &Theme) -> El {
+    widgets::outline_button(
+        key,
+        "Retry search",
+        "Retry",
+        height,
+        px,
+        self_start,
+        t,
+        |s| s.retry_search_error(),
+    )
+}
+
+fn searching_text(query: &str, t: &Theme) -> El {
+    text(format!("Searching for \u{201c}{query}\u{201d}\u{2026}"))
+        .font(ty::BODY)
+        .color(t.text_secondary)
 }
 
 fn section_head(title: &str, shown: usize, total: u32, t: &Theme) -> El {
@@ -194,36 +197,14 @@ pub fn search_page(s: &State, t: &Theme) -> El {
         ));
     }
     if s.search_pending && !s.search_ran {
-        return body.child(
-            text(format!("Searching for \u{201c}{query}\u{201d}\u{2026}"))
-                .font(ty::BODY)
-                .color(t.text_secondary),
-        );
+        return body.child(searching_text(&query, t));
     }
     if let Some(err) = &s.search_error
         && !s.search_ran
     {
         return body
             .child(widgets::empty_block("Couldn't search Spotify", err, t))
-            .child(
-                el().key("search-retry")
-                    .role("button")
-                    .label("Retry search")
-                    .focusable(true)
-                    .press_on_return()
-                    .focus_ring(2.0, 2.0, t.accent)
-                    .h(36.0)
-                    .px(14.0)
-                    .radius(8.0)
-                    .fill(t.raised)
-                    .border(1.0, t.border)
-                    .self_start()
-                    .center()
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(t.hover)
-                    .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-                    .on_press(|s: &mut State| s.retry_search_error()),
-            );
+            .child(retry_search_button("search-retry", 36.0, 14.0, true, t));
     }
     if !s.search_ran {
         return body.child(widgets::empty_state(
@@ -234,11 +215,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
     }
 
     if s.search_pending {
-        body = body.child(
-            text(format!("Searching for \u{201c}{query}\u{201d}\u{2026}"))
-                .font(ty::BODY)
-                .color(t.text_secondary),
-        );
+        body = body.child(searching_text(&query, t));
     }
     if !s.search_results_query.is_empty() && s.search_results_query != query {
         body = body.child(
@@ -257,31 +234,20 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text(err.clone())
+                    text(err.as_str())
                         .font(ty::BODY)
                         .color(t.danger)
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap(),
                 )
-                .child(
-                    el().key("search-error-retry")
-                        .role("button")
-                        .label("Retry search")
-                        .focusable(true)
-                        .press_on_return()
-                        .focus_ring(2.0, 2.0, t.accent)
-                        .h(34.0)
-                        .px(12.0)
-                        .radius(8.0)
-                        .fill(t.raised)
-                        .border(1.0, t.border)
-                        .center()
-                        .cursor(rune::Cursor::Pointer)
-                        .hover(t.hover)
-                        .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-                        .on_press(|s: &mut State| s.retry_search_error()),
-                ),
+                .child(retry_search_button(
+                    "search-error-retry",
+                    34.0,
+                    12.0,
+                    false,
+                    t,
+                )),
         );
     }
 
@@ -359,7 +325,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 .child(text("Top result").font(ty::SECTION).color(t.text))
                 .child(tracklist::simple_rows(
                     s,
-                    &[tr],
+                    std::slice::from_ref(tr),
                     crate::playback::CONTEXT_SEARCH_TRACKS,
                     t,
                     true,
@@ -377,9 +343,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
             .child(section_head("Tracks", shown, total_remaining, t))
             .child(tracklist::simple_rows(
                 s,
-                &r.tracks[track_start..track_start + shown]
-                    .iter()
-                    .collect::<Vec<_>>(),
+                &r.tracks[track_start..track_start + shown],
                 crate::playback::CONTEXT_SEARCH_TRACKS,
                 t,
                 true,
