@@ -21,7 +21,7 @@ fn meta_line(parts: &[String]) -> String {
     parts
         .iter()
         .filter(|p| !p.trim().is_empty())
-        .cloned()
+        .map(String::as_str)
         .collect::<Vec<_>>()
         .join(" • ")
 }
@@ -38,6 +38,7 @@ pub(crate) fn context_play_button(
 ) -> El {
     let base = el()
         .key("context-play")
+        .role("button")
         .focusable(true)
         .press_on_return()
         .help(label.to_string())
@@ -47,13 +48,16 @@ pub(crate) fn context_play_button(
         .center();
     if disabled {
         return base
-            .role("button")
             .label(label)
             .checked(false)
             .fill(t.hover)
             .disabled(true)
             .child(icon(&crate::icons::PLAY, 26.0).color(t.text_faint.alpha(0.55)));
     }
+    let base = base
+        .fill(t.accent)
+        .cursor(rune::Cursor::Pointer)
+        .hover(t.accent_hover);
     let is_this = s
         .playback
         .context_uri
@@ -67,16 +71,11 @@ pub(crate) fn context_play_button(
     if is_this && pending.is_some() {
         let want = pending == Some(true);
         return base
-            .role("button")
             .label(format!(
                 "{}{suffix}",
                 if want { "Loading" } else { "Pausing" }
             ))
             .checked(false)
-            .focusable(true)
-            .fill(t.accent)
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.accent_hover)
             .child(
                 rune_kit::Loader::new()
                     .size(26.0)
@@ -88,76 +87,41 @@ pub(crate) fn context_play_button(
     }
     if is_this && playing {
         return base
-            .role("button")
             .label(format!("Pause{suffix}"))
             .checked(true)
-            .focusable(true)
-            .fill(t.accent)
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.accent_hover)
             .child(icon(&crate::icons::PAUSE, 26.0).color(t.accent_ink))
             .on_press(|s: &mut State| s.pause());
     }
     if is_this && has_track {
         return base
-            .role("button")
             .label(format!("Resume{suffix}"))
             .checked(false)
-            .focusable(true)
-            .fill(t.accent)
-            .cursor(rune::Cursor::Pointer)
-            .hover(t.accent_hover)
             .child(icon(&crate::icons::PLAY, 26.0).color(t.accent_ink))
             .on_press(|s: &mut State| s.play());
     }
-    base.role("button")
-        .label(label)
+    base.label(label)
         .checked(false)
-        .focusable(true)
-        .fill(t.accent)
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.accent_hover)
         .child(icon(&crate::icons::PLAY, 26.0).color(t.accent_ink))
         .on_press(move |s: &mut State| s.play_context(ctx.clone(), None))
 }
 
 fn detail_retry_button(t: &Theme) -> El {
-    el().key("detail-retry")
-        .role("button")
-        .label("Retry")
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, t.accent)
-        .h(36.0)
-        .px(14.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .self_start()
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-        .on_press(|s: &mut State| s.retry_detail())
+    widgets::outline_button("detail-retry", "Retry", "Retry", 36.0, 14.0, true, t, |s| {
+        s.retry_detail()
+    })
 }
 
 fn detail_more_retry_button(t: &Theme) -> El {
-    el().key("detail-more-retry")
-        .role("button")
-        .label("Retry loading rest")
-        .focusable(true)
-        .press_on_return()
-        .focus_ring(2.0, 2.0, t.accent)
-        .h(34.0)
-        .px(12.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .center()
-        .cursor(rune::Cursor::Pointer)
-        .hover(t.hover)
-        .child(text("Retry").font(ty::ROW_TITLE).color(t.text))
-        .on_press(|s: &mut State| s.retry_detail_more())
+    widgets::outline_button(
+        "detail-more-retry",
+        "Retry loading rest",
+        "Retry",
+        34.0,
+        12.0,
+        false,
+        t,
+        |s| s.retry_detail_more(),
+    )
 }
 
 fn detail_more_failed_state(has_error: bool, next_offset: u32, total: u32) -> bool {
@@ -240,6 +204,121 @@ fn loaded_empty(s: &State, t: &Theme, total: u32, loaded: usize, title: &str, bo
             .child(detail_retry_button(t))
     } else {
         widgets::empty_block(title, body, t)
+    }
+}
+
+struct DetailFilterView {
+    raw_query: String,
+    query: String,
+    snapshot: std::sync::Arc<[crate::model::TrackRow]>,
+    filtered: Option<std::sync::Arc<[u32]>>,
+    shown: usize,
+    more_retryable: bool,
+    filter_summary: Option<String>,
+}
+
+fn detail_filter_view(
+    s: &State,
+    tracks: &[crate::model::TrackRow],
+    total: u32,
+) -> DetailFilterView {
+    let raw_query = s.detail_filter_input.text.trim().to_string();
+    let query = raw_query.to_lowercase();
+    let snapshot = s.track_snapshot(tracks);
+    let filtered = if query.is_empty() {
+        None
+    } else {
+        Some(s.detail_filtered_indices(tracks, &query))
+    };
+    let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
+    let more_retryable = detail_more_retryable(s, total, !query.is_empty());
+    let loading_rest = !query.is_empty() && detail_more_loading(s, total);
+    let more_failed = detail_more_failed(s, total);
+    let filter_summary = if query.is_empty() {
+        None
+    } else if loading_rest {
+        Some(format!(
+            "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
+            tracks.len(),
+            total
+        ))
+    } else if more_failed {
+        Some(format!(
+            "{shown} matches in {} loaded of {} \u{00b7} couldn't load rest",
+            tracks.len(),
+            total
+        ))
+    } else if tracks.len() < total as usize {
+        Some(format!(
+            "{shown} matches in {} loaded of {}",
+            tracks.len(),
+            total
+        ))
+    } else {
+        Some(format!("{shown} of {total} tracks"))
+    };
+    DetailFilterView {
+        raw_query,
+        query,
+        snapshot,
+        filtered,
+        shown,
+        more_retryable,
+        filter_summary,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_detail_tracks(
+    s: &State,
+    t: &Theme,
+    mut body: El,
+    view: &DetailFilterView,
+    total: u32,
+    tracks_len: usize,
+    ctx: &str,
+    placeholder: &'static str,
+    noun: &'static str,
+    show_album: bool,
+    empty_title: &'static str,
+    empty_body: &'static str,
+) -> El {
+    if tracks_len == 0 {
+        return body.child(el().h(16.0)).child(loaded_empty(
+            s,
+            t,
+            total,
+            tracks_len,
+            empty_title,
+            empty_body,
+        ));
+    }
+    body = body
+        .child(el().h(20.0))
+        .child(detail_filter_bar(
+            s,
+            t,
+            placeholder,
+            view.filter_summary.clone(),
+            view.more_retryable,
+        ))
+        .child(el().h(8.0))
+        .child(tracklist::column_header(t, show_album))
+        .child(el().h(1.0).fill(t.border).mx(12.0))
+        .child(el().h(6.0));
+    if !view.query.is_empty() && view.shown == 0 {
+        body.child(el().h(6.0))
+            .child(detail_filter_empty(s, t, &view.raw_query, noun, total))
+    } else {
+        body.child(tracklist::tracklist(
+            s,
+            ListKind::DetailTracks,
+            &view.snapshot,
+            view.filtered.as_ref(),
+            ctx,
+            t,
+            show_album,
+        ))
     }
 }
 
@@ -453,41 +532,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             tracks,
         } => {
             let ctx = format!("spotify:playlist:{id}");
-            let raw_query = s.detail_filter_input.text.trim().to_string();
-            let query = raw_query.to_lowercase();
-            let snapshot = s.track_snapshot(tracks);
-            let filtered = if query.is_empty() {
-                None
-            } else {
-                Some(s.detail_filtered_indices(&snapshot, &query))
-            };
-            let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
-            let more_failed = detail_more_failed(s, *total);
-            let more_retryable = detail_more_retryable(s, *total, !query.is_empty());
-            let loading_rest = !query.is_empty() && detail_more_loading(s, *total);
-            let filter_summary = if query.is_empty() {
-                None
-            } else if loading_rest {
-                Some(format!(
-                    "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
-                    tracks.len(),
-                    *total
-                ))
-            } else if more_failed {
-                Some(format!(
-                    "{shown} matches in {} loaded of {} \u{00b7} couldn't load rest",
-                    tracks.len(),
-                    *total
-                ))
-            } else if tracks.len() < *total as usize {
-                Some(format!(
-                    "{shown} matches in {} loaded of {}",
-                    tracks.len(),
-                    *total
-                ))
-            } else {
-                Some(format!("{shown} of {} tracks", *total))
-            };
+            let view = detail_filter_view(s, tracks, *total);
             let owner_meta = if owner.trim().is_empty() {
                 String::new()
             } else {
@@ -495,7 +540,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             };
             let meta = meta_line(&[owner_meta, plural(*total, "track", "tracks")]);
             let pin = playlist_pin_button(s, t, id);
-            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+            let body = col().w_full().h_full().padding(24.0).child(detail_header(
                 s,
                 t,
                 "PLAYLIST",
@@ -508,46 +553,20 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 tracks.is_empty(),
                 Some(pin),
             ));
-            if tracks.is_empty() {
-                body = body.child(el().h(16.0)).child(loaded_empty(
-                    s,
-                    t,
-                    *total,
-                    tracks.len(),
-                    "No tracks yet",
-                    "This playlist is empty.",
-                ));
-            } else {
-                body = body
-                    .child(el().h(20.0))
-                    .child(detail_filter_bar(
-                        s,
-                        t,
-                        "Search in playlist",
-                        filter_summary,
-                        more_retryable,
-                    ))
-                    .child(el().h(8.0))
-                    .child(tracklist::column_header(t, true))
-                    .child(el().h(1.0).fill(t.border).mx(12.0))
-                    .child(el().h(6.0));
-                if !query.is_empty() && shown == 0 {
-                    body = body
-                        .child(el().h(6.0))
-                        .child(detail_filter_empty(s, t, &raw_query, "playlist", *total));
-                } else {
-                    body = body.child(tracklist::tracklist(
-                        s,
-                        ListKind::DetailTracks,
-                        &snapshot,
-                        filtered.as_ref(),
-                        &ctx,
-                        t,
-                        true,
-                    ));
-                }
-            }
-            body
+            append_detail_tracks(
+                s,
+                t,
+                body,
+                &view,
+                *total,
+                tracks.len(),
+                &ctx,
+                "Search in playlist",
+                "playlist",
+                true,
+                "No tracks yet",
+                "This playlist is empty.",
+            )
         }
         Detail::Album {
             album,
@@ -559,47 +578,13 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             } else {
                 album.uri.clone()
             };
-            let raw_query = s.detail_filter_input.text.trim().to_string();
-            let query = raw_query.to_lowercase();
-            let snapshot = s.track_snapshot(tracks);
-            let filtered = if query.is_empty() {
-                None
-            } else {
-                Some(s.detail_filtered_indices(&snapshot, &query))
-            };
-            let shown = filtered.as_ref().map_or(tracks.len(), |v| v.len());
-            let more_failed = detail_more_failed(s, *total);
-            let more_retryable = detail_more_retryable(s, *total, !query.is_empty());
-            let loading_rest = !query.is_empty() && detail_more_loading(s, *total);
-            let filter_summary = if query.is_empty() {
-                None
-            } else if loading_rest {
-                Some(format!(
-                    "{shown} matches in {} loaded of {} \u{00b7} loading rest\u{2026}",
-                    tracks.len(),
-                    *total
-                ))
-            } else if more_failed {
-                Some(format!(
-                    "{shown} matches in {} loaded of {} \u{00b7} couldn't load rest",
-                    tracks.len(),
-                    *total
-                ))
-            } else if tracks.len() < *total as usize {
-                Some(format!(
-                    "{shown} matches in {} loaded of {}",
-                    tracks.len(),
-                    *total
-                ))
-            } else {
-                Some(format!("{shown} of {} tracks", *total))
-            };
+            let view = detail_filter_view(s, tracks, *total);
             let meta = meta_line(&[
                 album.artist(),
                 album.year().to_string(),
                 plural(*total, "track", "tracks"),
             ]);
-            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+            let body = col().w_full().h_full().padding(24.0).child(detail_header(
                 s,
                 t,
                 "ALBUM",
@@ -612,46 +597,20 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 tracks.is_empty(),
                 None,
             ));
-            if tracks.is_empty() {
-                body = body.child(el().h(16.0)).child(loaded_empty(
-                    s,
-                    t,
-                    *total,
-                    tracks.len(),
-                    "No tracks yet",
-                    "This album has no tracks listed.",
-                ));
-            } else {
-                body = body
-                    .child(el().h(20.0))
-                    .child(detail_filter_bar(
-                        s,
-                        t,
-                        "Search in album",
-                        filter_summary,
-                        more_retryable,
-                    ))
-                    .child(el().h(8.0))
-                    .child(tracklist::column_header(t, false))
-                    .child(el().h(1.0).fill(t.border).mx(12.0))
-                    .child(el().h(6.0));
-                if !query.is_empty() && shown == 0 {
-                    body = body
-                        .child(el().h(6.0))
-                        .child(detail_filter_empty(s, t, &raw_query, "album", *total));
-                } else {
-                    body = body.child(tracklist::tracklist(
-                        s,
-                        ListKind::DetailTracks,
-                        &snapshot,
-                        filtered.as_ref(),
-                        &ctx,
-                        t,
-                        false,
-                    ));
-                }
-            }
-            body
+            append_detail_tracks(
+                s,
+                t,
+                body,
+                &view,
+                *total,
+                tracks.len(),
+                &ctx,
+                "Search in album",
+                "album",
+                false,
+                "No tracks yet",
+                "This album has no tracks listed.",
+            )
         }
         Detail::Artist {
             artist,
@@ -764,7 +723,7 @@ fn detail_header(
         .child(text(overline).font(ty::OVERLINE).color(t.accent))
         .child(el().h(4.0))
         .child(
-            text(title.to_string())
+            text(title)
                 .font(ty::HERO_TITLE)
                 .color(t.text)
                 .single_line()
@@ -772,7 +731,7 @@ fn detail_header(
         )
         .child(el().h(8.0))
         .child(
-            text(meta.to_string())
+            text(meta)
                 .font(ty::BODY)
                 .color(t.text_secondary)
                 .single_line()

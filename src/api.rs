@@ -34,9 +34,9 @@ pub struct Profile {
 struct PlaylistDetail {
     #[serde(default)]
     name: String,
-    #[serde(default, deserialize_with = "crate::model::de_string")]
+    #[serde(default, deserialize_with = "crate::model::de_null_default")]
     description: String,
-    #[serde(default, deserialize_with = "crate::model::de_vec")]
+    #[serde(default, deserialize_with = "crate::model::de_null_default")]
     images: Vec<Img>,
     #[serde(default)]
     owner: RawUser,
@@ -112,21 +112,21 @@ impl Client {
         Ok(())
     }
 
-    fn check_current(&self) -> Result<(), String> {
-        let _guard = self
-            .token
+    fn lock_token(&self) -> Result<std::sync::MutexGuard<'_, Token>, String> {
+        self.token
             .lock()
-            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())
+    }
+
+    fn check_current(&self) -> Result<(), String> {
+        let _guard = self.lock_token()?;
         self.check_current_locked()
     }
 
     /// Current access token, refreshing first if expired (or within a minute of it).
     /// Serialized by the mutex: concurrent workers wait for the one hourly refresh.
     fn access_token(&self) -> Result<String, String> {
-        let mut guard = self
-            .token
-            .lock()
-            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        let mut guard = self.lock_token()?;
         self.check_current_locked()?;
         if guard.refresh_needed() {
             self.refresh_locked(&mut guard)?;
@@ -138,10 +138,7 @@ impl Client {
     /// Force one refresh-token validation round-trip (used at startup even when
     /// the profile is cached so a revoked token never installs a dead client).
     pub(crate) fn validate_refresh_token(&self) -> Result<(), String> {
-        let mut guard = self
-            .token
-            .lock()
-            .map_err(|_| "Sign-in state error \u{2014} please restart the app.".to_string())?;
+        let mut guard = self.lock_token()?;
         self.check_current_locked()?;
         self.refresh_locked(&mut guard)?;
         self.check_current_locked()?;
@@ -236,9 +233,7 @@ impl Client {
                     std::thread::sleep(Duration::from_millis(700));
                 }
                 Err(ureq::Error::Status(401, _)) if attempt == 0 => {
-                    let mut guard = self.token.lock().map_err(|_| {
-                        "Sign-in state error \u{2014} please restart the app.".to_string()
-                    })?;
+                    let mut guard = self.lock_token()?;
                     self.refresh_locked(&mut guard)?;
                 }
                 Err(ureq::Error::Status(404, _)) if path.starts_with("/me/player") => {
@@ -327,11 +322,7 @@ impl Client {
         let tracks = page
             .items
             .iter()
-            .filter_map(|i| {
-                i.as_ref()
-                    .and_then(|it| it.item.as_ref())
-                    .and_then(|t| row_from(t, None))
-            })
+            .filter_map(|i| row_from(i.as_ref()?.item.as_ref()?, None))
             .collect();
         let raw_count = page.items.len() as u32;
         Ok(PlaylistPage {
@@ -362,11 +353,7 @@ impl Client {
         let tracks = page
             .items
             .iter()
-            .filter_map(|i| {
-                i.as_ref()
-                    .and_then(|it| it.track.as_ref())
-                    .and_then(|t| row_from(t, None))
-            })
+            .filter_map(|i| row_from(i.as_ref()?.track.as_ref()?, None))
             .collect();
         Ok((tracks, page.total))
     }
@@ -387,8 +374,9 @@ impl Client {
         let page: Items = self.get(&format!("/me/albums?limit=50&offset={offset}"))?;
         Ok((
             page.items
-                .iter()
-                .filter_map(|i| i.as_ref().and_then(|it| it.album.clone()))
+                .into_iter()
+                .flatten()
+                .filter_map(|i| i.album)
                 .collect(),
             page.total,
         ))
@@ -400,10 +388,11 @@ impl Client {
         let page: Page<RawTrack> =
             self.get(&format!("/albums/{id}/tracks?limit=50&offset={offset}"))?;
         let raw_count = page.raw_count;
+        let fallback = album_raw(&album);
         let tracks = page
             .items
             .iter()
-            .filter_map(|t| row_from(t, Some(&album_raw(&album))))
+            .filter_map(|t| row_from(t, Some(&fallback)))
             .collect();
         Ok(AlbumPage {
             album,
@@ -458,7 +447,7 @@ impl Client {
             .items
             .iter()
             .filter_map(|i| {
-                let mut row = i.track.as_ref().and_then(|t| row_from(t, None))?;
+                let mut row = row_from(i.track.as_ref()?, None)?;
                 row.played_at_label = relative_time(&i.played_at);
                 Some(row)
             })

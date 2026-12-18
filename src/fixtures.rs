@@ -93,6 +93,18 @@ fn seed_library_fixture(s: &mut State) {
     s.version += 1;
 }
 
+fn library_scene(s: &mut State) {
+    sign_in_fixture(s);
+    seed_library_fixture(s);
+    s.page = Page::Liked;
+}
+
+fn showcase_base(s: &mut State) {
+    let tracks = showcase::seed(s);
+    showcase::open_playlist_detail(s, &tracks);
+    showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
+}
+
 fn snapshot(
     s: &mut State,
     track: TrackRow,
@@ -127,23 +139,10 @@ pub fn scenes() -> &'static [Scene] {
             s.display_name = None;
             s.page = Page::Liked;
         }),
-        ("library", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
-        }),
+        ("library", library_scene),
         ("playing", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
-            let track = fixture_track(
-                "t1",
-                "Midnight Run",
-                "The Example Band",
-                "Night Drive",
-                227_000,
-            );
-            snapshot(s, track, true, false, RepeatMode::Off, 65);
+            library_scene(s);
+            snapshot(s, s.liked[0].clone(), true, false, RepeatMode::Off, 65);
         }),
         ("search", |s: &mut State| {
             sign_in_fixture(s);
@@ -153,9 +152,7 @@ pub fn scenes() -> &'static [Scene] {
             s.page = Page::Search;
         }),
         ("devices", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
+            library_scene(s);
             s.devices = vec![
                 Device {
                     id: "fixture-phone".to_string(),
@@ -173,9 +170,7 @@ pub fn scenes() -> &'static [Scene] {
             s.popover = Some(Pop::Devices);
         }),
         ("account-menu", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
+            library_scene(s);
             s.popover = Some(Pop::Account);
         }),
         ("home", |s: &mut State| {
@@ -201,9 +196,7 @@ pub fn scenes() -> &'static [Scene] {
             s.page = Page::Home;
         }),
         ("context-menu", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
+            library_scene(s);
             s.context_menu = Some(TrackMenu {
                 track: s.liked[0].clone(),
                 press: rune::PointerPress { x: 900.0, y: 330.0 },
@@ -213,28 +206,18 @@ pub fn scenes() -> &'static [Scene] {
             });
         }),
         ("queue-popover", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
+            library_scene(s);
             s.queue_tracks = s.liked.iter().skip(1).take(3).cloned().collect();
             s.popover = Some(Pop::Queue);
         }),
-        ("showcase", |s: &mut State| {
-            let tracks = showcase::seed(s);
-            showcase::open_playlist_detail(s, &tracks);
-            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
-        }),
+        ("showcase", showcase_base),
         ("lyrics", |s: &mut State| {
-            let tracks = showcase::seed(s);
-            showcase::open_playlist_detail(s, &tracks);
-            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
+            showcase_base(s);
             s.lyrics = showcase::lyrics_state(false, showcase::SHOWCASE_PROGRESS_MS);
             s.version += 1;
         }),
         ("lyrics-full", |s: &mut State| {
-            let tracks = showcase::seed(s);
-            showcase::open_playlist_detail(s, &tracks);
-            showcase::play_style(s, &tracks, true, showcase::SHOWCASE_PROGRESS_MS);
+            showcase_base(s);
             s.lyrics = showcase::lyrics_state(true, showcase::SHOWCASE_PROGRESS_MS);
             s.version += 1;
         }),
@@ -249,30 +232,12 @@ pub fn scenes() -> &'static [Scene] {
             s.show_create_playlist = true;
         }),
         ("paused", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
-            let track = fixture_track(
-                "t1",
-                "Midnight Run",
-                "The Example Band",
-                "Night Drive",
-                227_000,
-            );
-            snapshot(s, track, false, true, RepeatMode::Track, 45);
+            library_scene(s);
+            snapshot(s, s.liked[0].clone(), false, true, RepeatMode::Track, 45);
         }),
         ("pending", |s: &mut State| {
-            sign_in_fixture(s);
-            seed_library_fixture(s);
-            s.page = Page::Liked;
-            let track = fixture_track(
-                "t1",
-                "Midnight Run",
-                "The Example Band",
-                "Night Drive",
-                227_000,
-            );
-            snapshot(s, track, false, false, RepeatMode::Off, 45);
+            library_scene(s);
+            snapshot(s, s.liked[0].clone(), false, false, RepeatMode::Off, 45);
             s.playback.play_pending = Some(true);
         }),
         ("eq", |s: &mut State| {

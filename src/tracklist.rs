@@ -146,7 +146,7 @@ pub fn tracklist(
 /// pays for itself there, and nested scroll regions fight flex layout).
 pub fn simple_rows(
     s: &State,
-    tracks: &[&TrackRow],
+    tracks: &[TrackRow],
     context_uri: &str,
     t: &Theme,
     show_album: bool,
@@ -174,6 +174,23 @@ pub fn simple_rows(
         ));
     }
     out
+}
+
+fn open_track_menu(
+    s: &mut State,
+    track: &TrackRow,
+    press: rune::PointerPress,
+    context_uri: &str,
+    playlist_id: Option<&str>,
+) {
+    s.ensure_playlists();
+    s.context_menu = Some(TrackMenu {
+        track: track.clone(),
+        press,
+        context_uri: context_uri.to_string(),
+        playlist_id: playlist_id.map(str::to_string),
+        add_playlist_open: false,
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,7 +234,8 @@ fn track_row(
     let album_title = tr.album_title.clone();
     let album_id = tr.album_id.clone();
     let duration = fmt_duration(tr.duration_ms);
-    let art = tr.art(64).and_then(|u| s.art.image(&u).cloned());
+    let art_url = tr.art(64);
+    let art = art_url.as_deref().and_then(|u| s.art.image(u).cloned());
     let art_ready = art.is_some();
     let ctx = context_uri.to_string();
     let like_uri = tr.uri.clone();
@@ -237,7 +255,7 @@ fn track_row(
     let show_heart = liked == Some(true) || is_hovered || is_selected || is_focused || is_current;
     let heart_active = is_hovered || is_selected || is_focused || is_current;
     let scope_owned = scope.to_string();
-    let art_url = tr.art(64).unwrap_or_default();
+    let art_url = art_url.unwrap_or_default();
     // The version must cover EVERYTHING the closure captures -- index, strings,
     // context/scope, theme -- or rows silently go stale (renumbering after a
     // filter, old context closures after a detail hop, old palette on theme switch).
@@ -278,12 +296,8 @@ fn track_row(
             // Index slot is the play button: transport icon when this is the
             // playing track (even if playback came from another context), play
             // glyph on hover/select/focus, plain number otherwise.
-            let cell_label = if is_current {
-                if actually_playing {
-                    format!("Pause {title}")
-                } else {
-                    format!("Play {title}")
-                }
+            let cell_label = if is_current && actually_playing {
+                format!("Pause {title}")
             } else {
                 format!("Play {title}")
             };
@@ -393,29 +407,7 @@ fn track_row(
                         .on_press({
                             let like_uri = like_uri.clone();
                             move |s: &mut State, tx: &mut rune::Tx| {
-                                if tx.press_clicks() > 1 || tx.key_repeat() {
-                                    return;
-                                }
-                                // Same-point guard: after an unlike-removal the
-                                // next row slides under the cursor and its heart
-                                // arrives as press_clicks==1 on a NEW path -- only
-                                // position+time can tell it from a fresh click.
-                                if let Some(point) = tx.press_point() {
-                                    let dup = s.last_heart_press.is_some_and(|(at, x, y)| {
-                                        at.elapsed().as_secs_f64() < tx.double_click_interval()
-                                            && (point.window_x - x).abs() <= 16.0
-                                            && (point.window_y - y).abs() <= 16.0
-                                    });
-                                    if dup {
-                                        return;
-                                    }
-                                    s.last_heart_press = Some((
-                                        std::time::Instant::now(),
-                                        point.window_x,
-                                        point.window_y,
-                                    ));
-                                }
-                                s.toggle_like(like_uri.clone())
+                                crate::widgets::guarded_toggle_like(s, tx, &like_uri);
                             }
                         });
                 } else {
@@ -451,17 +443,16 @@ fn track_row(
                                 return;
                             }
                             if let Some(p) = tx.press_point() {
-                                s.ensure_playlists();
-                                s.context_menu = Some(TrackMenu {
-                                    track: menu_track.clone(),
-                                    press: rune::PointerPress {
+                                open_track_menu(
+                                    s,
+                                    &menu_track,
+                                    rune::PointerPress {
                                         x: p.window_x,
                                         y: p.window_y,
                                     },
-                                    context_uri: menu_ctx.clone(),
-                                    playlist_id: menu_playlist.clone(),
-                                    add_playlist_open: false,
-                                });
+                                    &menu_ctx,
+                                    menu_playlist.as_deref(),
+                                );
                             } else {
                                 let menu_track = menu_track.clone();
                                 let menu_ctx = menu_ctx.clone();
@@ -475,14 +466,13 @@ fn track_row(
                                                 y: r[1] + r[3],
                                             })
                                             .unwrap_or(rune::PointerPress { x: 0.0, y: 0.0 });
-                                        s.ensure_playlists();
-                                        s.context_menu = Some(TrackMenu {
-                                            track: menu_track.clone(),
+                                        open_track_menu(
+                                            s,
+                                            &menu_track,
                                             press,
-                                            context_uri: menu_ctx.clone(),
-                                            playlist_id: menu_playlist.clone(),
-                                            add_playlist_open: false,
-                                        });
+                                            &menu_ctx,
+                                            menu_playlist.as_deref(),
+                                        );
                                     },
                                 );
                             }
@@ -663,14 +653,7 @@ fn track_row(
                     let menu_ctx = menu_ctx.clone();
                     let menu_playlist = menu_playlist.clone();
                     move |s: &mut State, press: rune::PointerPress, _tx| {
-                        s.ensure_playlists();
-                        s.context_menu = Some(TrackMenu {
-                            track: menu_track.clone(),
-                            press,
-                            context_uri: menu_ctx.clone(),
-                            playlist_id: menu_playlist.clone(),
-                            add_playlist_open: false,
-                        });
+                        open_track_menu(s, &menu_track, press, &menu_ctx, menu_playlist.as_deref());
                     }
                 })
                 .on_hover_change({

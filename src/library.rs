@@ -10,28 +10,14 @@ fn load_cache<T: serde::de::DeserializeOwned>(
     name: &str,
     slot: &mut Vec<T>,
     total: &mut u32,
-    server_offset: &mut u32,
-    unlisted: &mut Vec<String>,
 ) -> bool {
-    let Some(cached) = store::load_cached::<T>(name) else {
+    let Some(cached) = store::load_json_cache::<store::CachedList<T>>(name) else {
         return false;
     };
     let fresh = store::now_unix().saturating_sub(cached.saved_at) < CACHE_TTL_SECS;
     *total = cached.total;
-    *server_offset = cached.server_offset;
-    *unlisted = cached.unlisted;
     *slot = cached.items;
     fresh
-}
-
-fn save_cache<T: serde::Serialize>(
-    name: &str,
-    total: u32,
-    items: &[T],
-    server_offset: u32,
-    unlisted: &[String],
-) {
-    store::save_cached_slice(name, total, items, server_offset, unlisted);
 }
 
 /// One Liked cache save handed to the FIFO writer thread.
@@ -185,7 +171,7 @@ impl State {
         self.liked_cache_seq += 1;
         let seq = self.liked_cache_seq;
         let _ = rune::task::spawn("ferrite-liked-cache", move || {
-            let loaded = store::load_cached::<TrackRow>("liked");
+            let loaded = store::load_json_cache::<store::CachedList<TrackRow>>("liked");
             handle.update_if(move |s, _| {
                 if s.liked_cache_seq != seq {
                     s.liked_cache_loading = false;
@@ -213,17 +199,16 @@ impl State {
                         }
                         s.liked = cached.items;
                         s.liked_cache_done = true;
-                        if fresh && (!s.liked.is_empty() || s.liked_total == 0) {
-                            for t in &s.liked {
-                                s.like_state.insert(t.uri.clone(), true);
-                            }
-                            s.version += 1;
-                            return true;
-                        }
                         if !s.liked.is_empty() {
                             for t in &s.liked {
                                 s.like_state.insert(t.uri.clone(), true);
                             }
+                        }
+                        if fresh && (!s.liked.is_empty() || s.liked_total == 0) {
+                            s.version += 1;
+                            return true;
+                        }
+                        if !s.liked.is_empty() {
                             s.version += 1;
                         }
                         s.fetch_liked(0);
@@ -287,13 +272,11 @@ impl State {
                         s.liked_server_offset = offset + 50;
                         if offset == 0 {
                             s.liked.clear();
+                            s.liked_unlisted_likes.clear();
                         }
                         // Tombstones: tracks unliked optimistically while this
                         // fetch was in flight must not be resurrected by it.
                         s.liked_raw_total = total;
-                        if offset == 0 {
-                            s.liked_unlisted_likes.clear();
-                        }
                         // Dedupe against borrowed URIs from `liked` itself
                         // (disjoint-field borrows: the set holds &str into the
                         // rows' heap buffers while like_state/unlisted mutate;
@@ -315,9 +298,7 @@ impl State {
                             {
                                 continue;
                             }
-                            if s.like_state.get(&t.uri) != Some(&false) {
-                                s.like_state.insert(t.uri.clone(), true);
-                            }
+                            s.like_state.insert(t.uri.clone(), true);
                             s.liked_unlisted_likes.remove(&t.uri);
                             accepted.push(t);
                         }
@@ -353,8 +334,6 @@ impl State {
                 "playlists",
                 &mut self.playlists,
                 &mut self.playlists_total,
-                &mut 0,
-                &mut Vec::new(),
             ) {
                 self.warm_pinned_playlist_art();
                 self.version += 1;
@@ -395,7 +374,7 @@ impl State {
                         s.playlists.extend(page.items);
                         s.warm_pinned_playlist_art();
                         s.version += 1;
-                        save_cache("playlists", page.total, &s.playlists, 0, &[]);
+                        store::save_cached_slice("playlists", page.total, &s.playlists, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -409,13 +388,7 @@ impl State {
 
     pub(crate) fn ensure_albums(&mut self) {
         if self.albums.is_empty() && !self.albums_loading {
-            if load_cache::<AlbumSummary>(
-                "albums",
-                &mut self.albums,
-                &mut self.albums_total,
-                &mut 0,
-                &mut Vec::new(),
-            ) {
+            if load_cache::<AlbumSummary>("albums", &mut self.albums, &mut self.albums_total) {
                 self.version += 1;
                 return;
             }
@@ -452,7 +425,7 @@ impl State {
                         }
                         s.albums.extend(albums);
                         s.version += 1;
-                        save_cache("albums", total, &s.albums, 0, &[]);
+                        store::save_cached_slice("albums", total, &s.albums, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -466,13 +439,7 @@ impl State {
 
     pub(crate) fn ensure_artists(&mut self) {
         if self.artists.is_empty() && !self.artists_loading {
-            if load_cache::<ArtistSummary>(
-                "artists",
-                &mut self.artists,
-                &mut self.artists_total,
-                &mut 0,
-                &mut Vec::new(),
-            ) {
+            if load_cache::<ArtistSummary>("artists", &mut self.artists, &mut self.artists_total) {
                 self.version += 1;
                 return;
             }
@@ -509,7 +476,7 @@ impl State {
                         }
                         s.artists.extend(artists);
                         s.version += 1;
-                        save_cache("artists", total, &s.artists, 0, &[]);
+                        store::save_cached_slice("artists", total, &s.artists, 0, &[]);
                     }
                     Err(e) => s.status = Some(e),
                 }
@@ -538,27 +505,20 @@ impl State {
         // No seq guard: results merge by URI (stable), and overlapping requests for
         // different URI sets (page + now-playing) must not invalidate each other.
         // The endpoint caps at 20 URIs per call (400 above that), so chunk sequentially.
-        let gens: Vec<(String, u64)> = uris
+        let gens: Vec<u64> = uris
             .iter()
-            .map(|u| (u.clone(), self.like_gen.get(u).copied().unwrap_or(0)))
+            .map(|u| self.like_gen.get(u).copied().unwrap_or(0))
             .collect();
         let session = self.session;
         let _ = rune::task::spawn("ferrite-likes", move || {
-            for chunk in uris.chunks(20) {
-                let chunk: Vec<String> = chunk.to_vec();
-                let result = api.library_contains(&chunk);
-                if let Ok(flags) = result {
+            for (chunk, chunk_gens) in uris.chunks(20).zip(gens.chunks(20)) {
+                if let Ok(flags) = api.library_contains(chunk) {
                     let pairs: Vec<(String, bool, u64)> = chunk
-                        .into_iter()
+                        .iter()
+                        .cloned()
                         .zip(flags)
-                        .map(|(uri, liked)| {
-                            let generation = gens
-                                .iter()
-                                .find(|(u, _)| *u == uri)
-                                .map(|(_, g)| *g)
-                                .unwrap_or(0);
-                            (uri, liked, generation)
-                        })
+                        .zip(chunk_gens.iter().copied())
+                        .map(|((uri, liked), generation)| (uri, liked, generation))
                         .collect();
                     handle.update(move |s, _| {
                         if s.session != session {
@@ -661,10 +621,8 @@ impl State {
                         counted_new_unlisted,
                     );
                 }
-                let mut rolled_back = false;
                 if let Err(e) = &result {
                     s.liked_gen += 1;
-                    rolled_back = true;
                     s.like_state.insert(uri.clone(), was);
                     if !was && let Some(pos) = s.liked.iter().position(|t| t.uri == uri) {
                         s.liked.remove(pos);
@@ -684,9 +642,7 @@ impl State {
                     s.status = Some(e.clone());
                 }
                 recompute_liked_total(s);
-                if rolled_back || result.is_ok() {
-                    s.enqueue_liked_save();
-                }
+                s.enqueue_liked_save();
                 // Resume LAST (after rollback): drain a blocked fetch intent,
                 // else continue load-all at the reconciled offset.
                 if let Some(recorded) = s.liked_pending_offset.take() {
@@ -816,9 +772,7 @@ impl State {
                     Some(Err(e)) => {
                         s.home_top_tried = true;
                         s.home_top_failed = true;
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                        first_err.get_or_insert(e);
                     }
                     None => {}
                 }
@@ -836,9 +790,7 @@ impl State {
                     Some(Err(e)) => {
                         s.home_artists_tried = true;
                         s.home_artists_failed = true;
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
+                        first_err.get_or_insert(e);
                     }
                     None => {}
                 }

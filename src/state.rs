@@ -544,7 +544,7 @@ impl State {
     pub fn toggle_window_fullscreen(&mut self, tx: &mut Tx) {
         tx.toggle_full_screen();
         self.settings.fullscreen = !self.settings.fullscreen;
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
     }
 
     /// Enter or leave full screen (borderless over the display on Windows/Linux).
@@ -552,7 +552,7 @@ impl State {
         tx.set_full_screen(fullscreen);
         if self.settings.fullscreen != fullscreen {
             self.settings.fullscreen = fullscreen;
-            store::save_settings(&self.settings.clone());
+            store::save_settings(&self.settings);
         }
     }
 
@@ -560,7 +560,7 @@ impl State {
     pub fn set_launch_at_login(&mut self, enabled: bool) {
         let previous = self.settings.launch_at_login;
         self.settings.launch_at_login = enabled;
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
         let Some(handle) = self.handle.clone() else {
             return;
         };
@@ -588,7 +588,7 @@ impl State {
                                 return false;
                             }
                             s.settings.launch_at_login = previous;
-                            store::save_settings(&s.settings.clone());
+                            store::save_settings(&s.settings);
                             s.status = Some(message);
                             true
                         });
@@ -604,7 +604,7 @@ impl State {
         }
         let previous =
             std::mem::replace(&mut self.settings.startup_mode, mode.as_str().to_string());
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
         if !self.settings.launch_at_login {
             return;
         }
@@ -633,7 +633,7 @@ impl State {
                             return false;
                         }
                         s.settings.startup_mode = previous;
-                        store::save_settings(&s.settings.clone());
+                        store::save_settings(&s.settings);
                         s.status = Some(message);
                         true
                     });
@@ -646,7 +646,7 @@ impl State {
         let active = status.is_enabled();
         if self.settings.launch_at_login != active {
             self.settings.launch_at_login = active;
-            store::save_settings(&self.settings.clone());
+            store::save_settings(&self.settings);
         }
         if matches!(status, rune::LoginItemStatus::RequiresApproval) {
             self.status = Some(
@@ -662,7 +662,7 @@ impl State {
             return;
         }
         self.settings.run_in_background = enabled;
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
         if enabled {
             self.ensure_tray();
         } else {
@@ -745,7 +745,7 @@ impl State {
         }
         self.settings.borderless = borderless;
         self.settings.fullscreen = false;
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
         store::mark_next_launch_normal();
         tx.relaunch();
     }
@@ -811,20 +811,17 @@ impl State {
     }
 
     pub fn liked_filtered_indices(&self, query: &str) -> std::sync::Arc<[u32]> {
-        let key = (
-            query.to_string(),
-            self.liked_gen,
-            self.liked.as_ptr() as usize,
-            self.liked.len(),
-        );
         if let Some((q, v, p, l, data)) = &*self.liked_filter_snap.borrow()
-            && q == &key.0
-            && *v == key.1
-            && *p == key.2
-            && *l == key.3
+            && q == query
+            && *v == self.liked_gen
+            && *p == self.liked.as_ptr() as usize
+            && *l == self.liked.len()
         {
             return data.clone();
         }
+        let generation = self.liked_gen;
+        let ptr = self.liked.as_ptr() as usize;
+        let len = self.liked.len();
         let blobbed = (query.is_ascii() && !query.contains('\n'))
             .then(|| self.blob_indices_for(query))
             .flatten();
@@ -841,7 +838,8 @@ impl State {
                 std::sync::Arc::from(owned)
             }
         };
-        *self.liked_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
+        *self.liked_filter_snap.borrow_mut() =
+            Some((query.to_string(), generation, ptr, len, data.clone()));
         data
     }
 
@@ -850,20 +848,17 @@ impl State {
         tracks: &[TrackRow],
         query: &str,
     ) -> std::sync::Arc<[u32]> {
-        let key = (
-            query.to_string(),
-            self.detail_gen,
-            tracks.as_ptr() as usize,
-            tracks.len(),
-        );
         if let Some((q, v, p, l, data)) = &*self.detail_filter_snap.borrow()
-            && q == &key.0
-            && *v == key.1
-            && *p == key.2
-            && *l == key.3
+            && q == query
+            && *v == self.detail_gen
+            && *p == tracks.as_ptr() as usize
+            && *l == tracks.len()
         {
             return data.clone();
         }
+        let generation = self.detail_gen;
+        let ptr = tracks.as_ptr() as usize;
+        let len = tracks.len();
         let data: std::sync::Arc<[u32]> = tracks
             .iter()
             .enumerate()
@@ -871,7 +866,8 @@ impl State {
             .map(|(i, _)| i as u32)
             .collect::<Vec<_>>()
             .into();
-        *self.detail_filter_snap.borrow_mut() = Some((key.0, key.1, key.2, key.3, data.clone()));
+        *self.detail_filter_snap.borrow_mut() =
+            Some((query.to_string(), generation, ptr, len, data.clone()));
         data
     }
 
@@ -909,7 +905,7 @@ impl State {
         } else {
             name
         };
-        store::save_settings(&self.settings.clone());
+        store::save_settings(&self.settings);
     }
 
     /// Flush live previews (EQ sliders/curve drags, sliders) and unsubmitted
@@ -919,23 +915,23 @@ impl State {
     fn flush_pending_settings(&mut self) {
         let params = *self.eq_params.read().unwrap_or_else(|e| e.into_inner());
         self.settings.eq = params;
-        let client_id = self.client_id_input.text.trim().to_string();
-        let cid_saved = self.settings.client_id.clone().unwrap_or_default();
-        let device_input = self.device_name_input.text.trim().to_string();
-        let device_saved = if self.settings.device_name.is_empty() {
-            "Ferrite".to_string()
-        } else {
-            self.settings.device_name.clone()
-        };
+        let client_id = self.client_id_input.text.trim();
+        let cid_saved = self.settings.client_id.as_deref().unwrap_or("");
+        let device_input = self.device_name_input.text.trim();
         let device = if device_input.is_empty() {
-            "Ferrite".to_string()
+            "Ferrite"
         } else {
             device_input
+        };
+        let device_saved = if self.settings.device_name.is_empty() {
+            "Ferrite"
+        } else {
+            self.settings.device_name.as_str()
         };
         if client_id != cid_saved || device != device_saved {
             self.save_settings_from_inputs();
         } else {
-            store::save_settings(&self.settings.clone());
+            store::save_settings(&self.settings);
         }
     }
 
@@ -947,7 +943,7 @@ impl State {
         if !profile.id.is_empty() && !profile.display_name.is_empty() {
             self.settings.profile_id = Some(profile.id.clone());
             self.settings.profile_name = Some(profile.display_name.clone());
-            store::save_settings(&self.settings.clone());
+            store::save_settings(&self.settings);
         }
         self.api = Some(client);
         self.login_url = None;
@@ -1008,8 +1004,6 @@ impl State {
             self.detail_more_loading = false;
             self.detail_error = None;
             self.detail_pending = None;
-        }
-        if page != Page::Detail {
             self.nav_history.clear();
         }
         self.page = page;
@@ -1056,13 +1050,16 @@ impl State {
         let Some(api) = self.api() else {
             self.search.cancel();
             self.search_pending = false;
-            self.search_append = false;
             return;
         };
         self.search_pending = true;
         self.search_error = None;
-        self.search.request(query.clone(), move |q| {
-            api.search(&q, 0)
+        self.submit_search(api, query, 0);
+    }
+
+    fn submit_search(&mut self, api: Arc<Client>, query: String, offset: u32) {
+        self.search.request(query, move |q| {
+            api.search(&q, offset)
                 .map(|r| (q.clone(), r))
                 .map_err(|e| (q, e))
         });
@@ -1107,11 +1104,7 @@ impl State {
         self.search_error = None;
         self.search_failed_append = false;
         let query = self.search_query.clone();
-        self.search.request(query, move |q| {
-            api.search(&q, offset)
-                .map(|r| (q.clone(), r))
-                .map_err(|e| (q, e))
-        });
+        self.submit_search(api, query, offset);
     }
 
     /// Retry after a surfaced search error: repeat a failed "Show more" append
@@ -1281,7 +1274,6 @@ impl State {
         self.queue_uris.clear();
         self.queue_current = None;
         self.status_dismissed = None;
-        self.detail_error = None;
         self.art.clear();
         self.settings.profile_name = None;
         self.settings.profile_id = None;
@@ -1355,6 +1347,16 @@ fn compute_playlist_order(pinned: &[String], playlists: &[PlaylistSummary]) -> V
         }
     }
     out
+}
+
+fn append_unique_by_id<T>(dst: &mut Vec<T>, src: &mut Vec<T>, id: impl Fn(&T) -> &str) {
+    let mut seen: std::collections::HashSet<String> =
+        dst.iter().map(|item| id(item).to_string()).collect();
+    for item in src.drain(..) {
+        if seen.insert(id(&item).to_string()) {
+            dst.push(item);
+        }
+    }
 }
 
 const SEARCH_PAGE_SIZE: u32 = 10;
@@ -1499,59 +1501,35 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
                             // so other types keep their own loaded range and offset.
                             match kind {
                                 1 => {
-                                    let mut seen: std::collections::HashSet<String> = s
-                                        .search_results
-                                        .tracks
-                                        .iter()
-                                        .map(|t| t.id.clone())
-                                        .collect();
-                                    for t in results.tracks.drain(..) {
-                                        if seen.insert(t.id.clone()) {
-                                            s.search_results.tracks.push(t);
-                                        }
-                                    }
+                                    append_unique_by_id(
+                                        &mut s.search_results.tracks,
+                                        &mut results.tracks,
+                                        |t| &t.id,
+                                    );
                                     s.search_results.tracks_total = results.tracks_total;
                                 }
                                 2 => {
-                                    let mut seen: std::collections::HashSet<String> = s
-                                        .search_results
-                                        .albums
-                                        .iter()
-                                        .map(|a| a.id.clone())
-                                        .collect();
-                                    for a in results.albums.drain(..) {
-                                        if seen.insert(a.id.clone()) {
-                                            s.search_results.albums.push(a);
-                                        }
-                                    }
+                                    append_unique_by_id(
+                                        &mut s.search_results.albums,
+                                        &mut results.albums,
+                                        |a| &a.id,
+                                    );
                                     s.search_results.albums_total = results.albums_total;
                                 }
                                 3 => {
-                                    let mut seen: std::collections::HashSet<String> = s
-                                        .search_results
-                                        .artists
-                                        .iter()
-                                        .map(|a| a.id.clone())
-                                        .collect();
-                                    for a in results.artists.drain(..) {
-                                        if seen.insert(a.id.clone()) {
-                                            s.search_results.artists.push(a);
-                                        }
-                                    }
+                                    append_unique_by_id(
+                                        &mut s.search_results.artists,
+                                        &mut results.artists,
+                                        |a| &a.id,
+                                    );
                                     s.search_results.artists_total = results.artists_total;
                                 }
                                 4 => {
-                                    let mut seen: std::collections::HashSet<String> = s
-                                        .search_results
-                                        .playlists
-                                        .iter()
-                                        .map(|p| p.id.clone())
-                                        .collect();
-                                    for p in results.playlists.drain(..) {
-                                        if seen.insert(p.id.clone()) {
-                                            s.search_results.playlists.push(p);
-                                        }
-                                    }
+                                    append_unique_by_id(
+                                        &mut s.search_results.playlists,
+                                        &mut results.playlists,
+                                        |p| &p.id,
+                                    );
                                     s.search_results.playlists_total = results.playlists_total;
                                 }
                                 _ => {}
@@ -1629,15 +1607,11 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.restart_player_with_settings();
         changed = true;
     }
-    if s.playback
-        .volume_wheel_due
-        .is_some_and(|due| Instant::now() >= due)
-    {
-        s.flush_volume_wheel();
-    }
     if let Some(due) = s.playback.volume_wheel_due {
         let now = Instant::now();
-        if due > now {
+        if now >= due {
+            s.flush_volume_wheel();
+        } else {
             tx.wake_after(due - now);
         }
     }

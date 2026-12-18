@@ -376,12 +376,7 @@ fn shell(
         )
     };
     let name = s.display_name.clone().unwrap_or_default();
-    let initial: String = name
-        .trim()
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string());
+    let initial = widgets::initial(&name);
     // Manual-activation tablist: arrows move focus only (no_focus_follows --
     // Rune would otherwise auto-press tabs), Enter/Space activate, and
     // focus_selected lands Tab-entry on the active tab.
@@ -692,7 +687,6 @@ fn shell(
             .child(page_content(s, t, fullscreen)),
     );
     if s.show_create_playlist {
-        let k = theme::kit(t);
         let mut name_field = text_input(&s.new_playlist_name, ty::BODY)
             .key("new-playlist-name")
             .label("Playlist name")
@@ -819,6 +813,10 @@ fn shell(
         // grips since there is no native title bar or resize border.
         const EDGE: f32 = 6.0;
         const CORNER: f32 = 12.0;
+        let pinned =
+            |key: &'static str, pin: (Option<f32>, Option<f32>, Option<f32>, Option<f32>)| {
+                el().key(key).pin(pin.0, pin.1, pin.2, pin.3)
+            };
         shell_el = shell_el
             .child({
                 let mut drag = el()
@@ -840,50 +838,42 @@ fn shell(
                 drag
             })
             .child(
-                el().key("resize-n")
-                    .pin(Some(CORNER), Some(0.0), Some(CORNER), None)
+                pinned("resize-n", (Some(CORNER), Some(0.0), Some(CORNER), None))
                     .h(EDGE)
                     .window_resize(ResizeEdge::North),
             )
             .child(
-                el().key("resize-s")
-                    .pin(Some(CORNER), None, Some(CORNER), Some(0.0))
+                pinned("resize-s", (Some(CORNER), None, Some(CORNER), Some(0.0)))
                     .h(EDGE)
                     .window_resize(ResizeEdge::South),
             )
             .child(
-                el().key("resize-w")
-                    .pin(Some(0.0), Some(CORNER), None, Some(CORNER))
+                pinned("resize-w", (Some(0.0), Some(CORNER), None, Some(CORNER)))
                     .w(EDGE)
                     .window_resize(ResizeEdge::West),
             )
             .child(
-                el().key("resize-e")
-                    .pin(None, Some(CORNER), Some(0.0), Some(CORNER))
+                pinned("resize-e", (None, Some(CORNER), Some(0.0), Some(CORNER)))
                     .w(EDGE)
                     .window_resize(ResizeEdge::East),
             )
             .child(
-                el().key("resize-nw")
-                    .pin(Some(0.0), Some(0.0), None, None)
+                pinned("resize-nw", (Some(0.0), Some(0.0), None, None))
                     .size(CORNER, CORNER)
                     .window_resize(ResizeEdge::NorthWest),
             )
             .child(
-                el().key("resize-ne")
-                    .pin(None, Some(0.0), Some(0.0), None)
+                pinned("resize-ne", (None, Some(0.0), Some(0.0), None))
                     .size(CORNER, CORNER)
                     .window_resize(ResizeEdge::NorthEast),
             )
             .child(
-                el().key("resize-sw")
-                    .pin(Some(0.0), None, None, Some(0.0))
+                pinned("resize-sw", (Some(0.0), None, None, Some(0.0)))
                     .size(CORNER, CORNER)
                     .window_resize(ResizeEdge::SouthWest),
             )
             .child(
-                el().key("resize-se")
-                    .pin(None, None, Some(0.0), Some(0.0))
+                pinned("resize-se", (None, None, Some(0.0), Some(0.0)))
                     .size(CORNER, CORNER)
                     .window_resize(ResizeEdge::SouthEast),
             );
@@ -905,11 +895,14 @@ fn page_content(s: &State, t: &Theme, fullscreen: bool) -> El {
     }
 }
 
-pub(crate) fn product_label(product: &str) -> String {
+pub(crate) fn known_product_label(product: &str) -> Option<&'static str> {
     match product {
-        "" => "Spotify account".to_string(),
-        "premium" => "Premium account".to_string(),
-        "free" => "Free account".to_string(),
-        _ => "Spotify account".to_string(),
+        "premium" => Some("Premium account"),
+        "free" => Some("Free account"),
+        _ => None,
     }
+}
+
+pub(crate) fn product_label(product: &str) -> &'static str {
+    known_product_label(product).unwrap_or("Spotify account")
 }

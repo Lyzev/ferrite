@@ -24,7 +24,6 @@ use librespot::playback::mixer;
 use librespot::playback::player::{Player, PlayerEvent, PlayerEventChannel};
 use rune::AppHandle;
 use std::time::Duration;
-use tokio::sync::mpsc::error::TrySendError;
 
 #[derive(Clone)]
 pub struct PlayerCfg {
@@ -103,10 +102,7 @@ pub fn channel() -> (CmdSender, tokio::sync::mpsc::Receiver<PlayerCmd>) {
 }
 
 pub fn send(tx: &CmdSender, cmd: PlayerCmd) {
-    match tx.try_send(cmd) {
-        Ok(()) | Err(TrySendError::Closed(_)) => {}
-        Err(TrySendError::Full(_)) => {}
-    }
+    let _ = tx.try_send(cmd);
 }
 
 fn volume_u16(v: f32) -> u16 {
@@ -121,6 +117,54 @@ struct Built {
     task: tokio::task::JoinHandle<()>,
     events: PlayerEventChannel,
     player: std::sync::Arc<Player>,
+}
+
+fn shut_down(built: &Built) {
+    built.task.abort();
+    let _ = built.spirc.shutdown();
+}
+
+fn replay_queue_adds(last: &[String], pending: &[String]) -> Vec<String> {
+    let mut adds = last.to_vec();
+    adds.extend(pending.iter().cloned());
+    adds
+}
+
+fn commit_replay_adds(
+    spirc: &Spirc,
+    effective_adds: Vec<String>,
+    queue_incorporated: bool,
+    last_queue_adds: &mut Vec<String>,
+    pending_queue_adds: &mut Vec<String>,
+) {
+    if queue_incorporated {
+        *last_queue_adds = effective_adds;
+        pending_queue_adds.clear();
+    } else {
+        let (promoted, failed) = apply_queue_adds(spirc, &effective_adds);
+        *last_queue_adds = promoted;
+        *pending_queue_adds = failed;
+    }
+}
+
+fn single_track_load(uri: &str, seq: u64) -> PlayerCmd {
+    PlayerCmd::Load {
+        context: None,
+        tracks: Some(vec![uri.to_string()]),
+        offset_uri: Some(uri.to_string()),
+        seq,
+    }
+}
+
+fn load_track_uri(cmd: &PlayerCmd) -> Option<String> {
+    match cmd {
+        PlayerCmd::Load {
+            tracks, offset_uri, ..
+        } => offset_uri
+            .clone()
+            .or_else(|| tracks.as_ref().and_then(|t| t.first().cloned())),
+        _ => None,
+    }
 }
 
 pub fn spawn(
@@ -423,8 +467,7 @@ async fn run(
         if let Some(orig) = last_load.clone() {
             // Staged adds not yet confirmed by a SetQueue are still owed to the
             // queue: replay consumes confirmed ++ staged, then promotes them.
-            let mut effective_adds = last_queue_adds.clone();
-            effective_adds.extend(pending_queue_adds.iter().cloned());
+            let effective_adds = replay_queue_adds(&last_queue_adds, &pending_queue_adds);
             let (load, queue_incorporated) =
                 build_replay_load(&orig, &last_track_uri, &effective_adds);
             // A fresh spirc drops commands while Not Active: activate (with its
@@ -443,14 +486,13 @@ async fn run(
             .await
             {
                 Ok(()) => {
-                    if queue_incorporated {
-                        last_queue_adds = effective_adds;
-                        pending_queue_adds.clear();
-                    } else {
-                        let (promoted, failed) = apply_queue_adds(&built.spirc, &effective_adds);
-                        last_queue_adds = promoted;
-                        pending_queue_adds = failed;
-                    }
+                    commit_replay_adds(
+                        &built.spirc,
+                        effective_adds,
+                        queue_incorporated,
+                        &mut last_queue_adds,
+                        &mut pending_queue_adds,
+                    );
                     // last_load keeps the ORIGINAL load (offset override is replay-local).
                     stopped = false;
                     awaiting_playing = true;
@@ -473,7 +515,7 @@ async fn run(
                 pending_takeover_seq = None;
                 takeover_deadline = None;
                 for pending_cmd in pending {
-                    match handle_cmd(
+                    let flow = handle_cmd(
                         &built.spirc,
                         &built.player,
                         &handle,
@@ -497,19 +539,13 @@ async fn run(
                         &mut thread_load_in_flight,
                         &mut retry_deadline,
                     )
-                    .await
-                    {
-                        Flow::Continue => {}
-                        Flow::Restart => {
-                            built.task.abort();
-                            let _ = built.spirc.shutdown();
-                            continue 'outer;
-                        }
-                        Flow::Shutdown => {
-                            built.task.abort();
-                            let _ = built.spirc.shutdown();
+                    .await;
+                    if !matches!(&flow, Flow::Continue) {
+                        shut_down(&built);
+                        if matches!(&flow, Flow::Shutdown) {
                             return;
                         }
+                        continue 'outer;
                     }
                 }
             }
@@ -524,8 +560,7 @@ async fn run(
                     let cmd = match cmd {
                         PlayerCmd::Restart(new_cfg) => {
                             cfg = new_cfg;
-                            built.task.abort();
-                            let _ = built.spirc.shutdown();
+                            shut_down(&built);
                             continue 'outer;
                         }
                         PlayerCmd::SetNormalisation {
@@ -595,18 +630,12 @@ async fn run(
                         )
                         .await
                     };
-                    match flow {
-                        Flow::Continue => {}
-                        Flow::Restart => {
-                            built.task.abort();
-                            let _ = built.spirc.shutdown();
-                            continue 'outer;
-                        }
-                        Flow::Shutdown => {
-                            built.task.abort();
-                            let _ = built.spirc.shutdown();
+                    if !matches!(&flow, Flow::Continue) {
+                        shut_down(&built);
+                        if matches!(&flow, Flow::Shutdown) {
                             return;
                         }
+                        continue 'outer;
                     }
                 }
                 evt = built.events.recv() => {
@@ -619,18 +648,14 @@ async fn run(
                                 PlayerEvent::Playing { track_id, position_ms, .. }
                                 | PlayerEvent::Paused { track_id, position_ms, .. } => {
                                     stopped = false;
-                                    last_track_uri = Some(track_id.to_string());
+                                    let uri = track_id.to_string();
+                                    if last_load.is_none() {
+                                        last_load =
+                                            Some(single_track_load(&uri, thread_load_seq));
+                                    }
+                                    last_track_uri = Some(uri);
                                     last_position_ms = *position_ms;
                                     thread_load_in_flight = false;
-                                    if last_load.is_none() {
-                                        let uri = track_id.to_string();
-                                        last_load = Some(PlayerCmd::Load {
-                                            context: None,
-                                            tracks: Some(vec![uri.clone()]),
-                                            offset_uri: Some(uri),
-                                            seq: thread_load_seq,
-                                        });
-                                    }
                                 }
                                 PlayerEvent::Seeked { track_id, position_ms, .. }
                                 | PlayerEvent::PositionChanged { track_id, position_ms, .. } => {
@@ -643,12 +668,10 @@ async fn run(
                                     last_track_uri = Some(audio_item.uri.clone());
                                     last_position_ms = 0;
                                     if last_load.is_none() {
-                                        last_load = Some(PlayerCmd::Load {
-                                            context: None,
-                                            tracks: Some(vec![audio_item.uri.clone()]),
-                                            offset_uri: Some(audio_item.uri.clone()),
-                                            seq: thread_load_seq,
-                                        });
+                                        last_load = Some(single_track_load(
+                                            &audio_item.uri,
+                                            thread_load_seq,
+                                        ));
                                     }
                                 }
                                 PlayerEvent::Stopped { track_id, .. } => {
@@ -721,12 +744,8 @@ async fn run(
                                         load_retries = 0;
                                         was_playing = true;
                                         if last_load.is_none() {
-                                            last_load = Some(PlayerCmd::Load {
-                                                context: None,
-                                                tracks: Some(vec![uri.clone()]),
-                                                offset_uri: Some(uri.clone()),
-                                                seq: thread_load_seq,
-                                            });
+                                            last_load =
+                                                Some(single_track_load(uri, thread_load_seq));
                                         }
                                         last_track_uri = Some(uri.clone());
                                     }
@@ -794,8 +813,8 @@ async fn run(
                     if load_retries < 2 {
                         load_retries += 1;
                         if let Some(orig) = &last_load {
-                            let mut effective_adds = last_queue_adds.clone();
-                            effective_adds.extend(pending_queue_adds.iter().cloned());
+                            let effective_adds =
+                                replay_queue_adds(&last_queue_adds, &pending_queue_adds);
                             let (load, queue_incorporated) =
                                 build_replay_load(orig, &last_track_uri, &effective_adds);
                             match handle_load(
@@ -810,15 +829,13 @@ async fn run(
                             .await
                             {
                                 Ok(()) => {
-                                    if queue_incorporated {
-                                        last_queue_adds = effective_adds;
-                                        pending_queue_adds.clear();
-                                    } else {
-                                        let (promoted, failed) =
-                                            apply_queue_adds(&built.spirc, &effective_adds);
-                                        last_queue_adds = promoted;
-                                        pending_queue_adds = failed;
-                                    }
+                                    commit_replay_adds(
+                                        &built.spirc,
+                                        effective_adds,
+                                        queue_incorporated,
+                                        &mut last_queue_adds,
+                                        &mut pending_queue_adds,
+                                    );
                                     awaiting_playing = true;
                                     thread_load_in_flight = true;
                                     retry_deadline = tokio::time::Instant::now()
@@ -982,9 +999,9 @@ async fn handle_cmd(
             activate(spirc, activated).await;
             let position_ms = position_ms.min(u32::MAX as u64) as u32;
             let load_cmd = PlayerCmd::Load {
-                context: context.clone(),
-                tracks: tracks.clone(),
-                offset_uri: offset_uri.clone(),
+                context,
+                tracks,
+                offset_uri,
                 seq,
             };
             match handle_load(
@@ -999,8 +1016,7 @@ async fn handle_cmd(
             .await
             {
                 Ok(()) => {
-                    *last_track_uri =
-                        offset_uri.or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
+                    *last_track_uri = load_track_uri(&load_cmd);
                     *last_position_ms = position_ms;
                     *was_playing = false;
                     *stopped = false;
@@ -1036,16 +1052,9 @@ async fn handle_cmd(
             .await
             {
                 Ok(()) => {
-                    if let PlayerCmd::Load {
-                        tracks, offset_uri, ..
-                    } = &cmd
-                    {
-                        *last_track_uri = offset_uri
-                            .clone()
-                            .or_else(|| tracks.as_ref().and_then(|t| t.first().cloned()));
-                        *last_position_ms = 0;
-                        *was_playing = true;
-                    }
+                    *last_track_uri = load_track_uri(&cmd);
+                    *last_position_ms = 0;
+                    *was_playing = true;
                     *stopped = false;
                     *last_load = Some(cmd);
                     last_queue_adds.clear();
@@ -1081,8 +1090,7 @@ async fn handle_cmd(
         PlayerCmd::Play => {
             *was_playing = true;
             if *stopped && let Some(orig) = last_load.clone() {
-                let mut effective_adds = last_queue_adds.clone();
-                effective_adds.extend(pending_queue_adds.iter().cloned());
+                let effective_adds = replay_queue_adds(last_queue_adds, pending_queue_adds);
                 let (load, queue_incorporated) =
                     build_replay_load(&orig, last_track_uri, &effective_adds);
                 let seq = command_seq(&orig).unwrap_or(*thread_load_seq);
@@ -1100,14 +1108,13 @@ async fn handle_cmd(
                 {
                     Ok(()) => {
                         *stopped = false;
-                        if queue_incorporated {
-                            *last_queue_adds = effective_adds;
-                            pending_queue_adds.clear();
-                        } else {
-                            let (promoted, failed) = apply_queue_adds(spirc, &effective_adds);
-                            *last_queue_adds = promoted;
-                            *pending_queue_adds = failed;
-                        }
+                        commit_replay_adds(
+                            spirc,
+                            effective_adds,
+                            queue_incorporated,
+                            last_queue_adds,
+                            pending_queue_adds,
+                        );
                         *last_load = Some(orig);
                         *awaiting_playing = true;
                         *thread_load_in_flight = true;

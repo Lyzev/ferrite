@@ -2,7 +2,7 @@
 //! add/remove playlist tracks, device refresh.
 
 use crate::model::TrackRow;
-use crate::player::{PlayerCfg, PlayerCmd};
+use crate::player::PlayerCmd;
 use crate::state::State;
 use crate::store;
 use std::time::Duration;
@@ -29,6 +29,17 @@ fn local_queue_jump_uris(labelled: &[TrackRow], all_uris: &[String], index: usiz
     uris
 }
 
+fn refresh_viewing_playlist(s: &mut State, playlist_id: &str) {
+    let viewing = s.page == crate::state::Page::Detail
+        && matches!(
+            &s.detail,
+            Some(crate::state::Detail::Playlist { id, .. }) if id.as_str() == playlist_id
+        );
+    if viewing {
+        s.open_playlist(playlist_id.to_string());
+    }
+}
+
 impl State {
     /// Jump within the current queue: loads the queue from the clicked row onward on
     /// the current target instead of replacing playback with a one-track list.
@@ -42,22 +53,9 @@ impl State {
             if uris.is_empty() {
                 return;
             }
-            if self.playback.pending_prev_context.is_none() {
-                self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
-                self.playback.pending_prev_target = Some(self.target.clone());
-            }
-            self.supersede_pending(true);
-            let prev_load_seq = self.playback.load_seq;
-            self.playback.load_seq += 1;
-            self.playback.pending_wanted_context = Some(None);
-            self.playback.load_in_flight = true;
-            self.playback.context_uri = None;
-            self.start_local_player();
-            if !self.local_ready() {
-                self.playback.load_seq = prev_load_seq;
+            let Some(seq) = self.begin_local_load(None) else {
                 return;
-            }
-            self.playback.restore_controls = None;
+            };
             self.playback.session_origin = Some(crate::playback::SessionOrigin {
                 ui_context: None,
                 tracks: Some(uris.clone()),
@@ -66,27 +64,14 @@ impl State {
                 context: None,
                 tracks: Some(uris),
                 offset_uri: None,
-                seq: self.playback.load_seq,
+                seq,
             });
         } else {
-            let uris: Vec<String> = self
-                .queue_tracks
-                .iter()
-                .skip(index)
-                .map(|t| t.uri.clone())
-                .filter(|u| !u.is_empty())
-                .collect();
+            let uris = local_queue_jump_uris(&self.queue_tracks, &[], index);
             if uris.is_empty() {
                 return;
             }
-            if self.playback.pending_prev_context.is_none() {
-                self.playback.pending_prev_context = Some(self.playback.context_uri.clone());
-                self.playback.pending_prev_target = Some(self.target.clone());
-            }
-            self.supersede_pending(true);
-            self.playback.pending_wanted_context = Some(None);
-            self.playback.load_in_flight = true;
-            self.playback.context_uri = None;
+            self.begin_remote_load(None);
             let device = self.remote_device().map(str::to_string);
             let fallback_uris = uris.clone();
             self.remote_cmd_or_local(
@@ -136,17 +121,7 @@ impl State {
             self.audio_dirty = true;
             return;
         }
-        let device_id = store::ensure_device_id(&mut self.settings);
-        let cfg = PlayerCfg {
-            device_id,
-            device_name: self.settings.device_name.clone(),
-            volume: self.playback.volume,
-            bitrate: self.settings.bitrate,
-            gapless: self.settings.gapless,
-            normalisation: self.settings.normalisation,
-            normalisation_type: self.settings.normalisation_type.clone(),
-            normalisation_pregain_db: self.settings.normalisation_pregain_db,
-        };
+        let cfg = self.player_cfg();
         if self.player_tx.is_none() {
             return;
         }
@@ -211,19 +186,12 @@ impl State {
                     return;
                 }
                 match result {
-                Ok(()) => {
-                    s.status = Some(format!("Added to {playlist_name}"));
-                    s.status_set_at = Some(Instant::now());
-                    let viewing = s.page == crate::state::Page::Detail
-                        && matches!(
-                            &s.detail,
-                            Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id
-                        );
-                    if viewing {
-                        s.open_playlist(playlist_id.clone());
+                    Ok(()) => {
+                        s.status = Some(format!("Added to {playlist_name}"));
+                        s.status_set_at = Some(Instant::now());
+                        refresh_viewing_playlist(s, &playlist_id);
                     }
-                }
-                Err(e) => s.status = Some(e),
+                    Err(e) => s.status = Some(e),
                 }
             });
         });
@@ -241,17 +209,8 @@ impl State {
                     return;
                 }
                 match result {
-                Ok(()) => {
-                    let viewing = s.page == crate::state::Page::Detail
-                        && matches!(
-                            &s.detail,
-                            Some(crate::state::Detail::Playlist { id, .. }) if *id == playlist_id
-                        );
-                    if viewing {
-                        s.open_playlist(playlist_id.clone());
-                    }
-                }
-                Err(e) => s.status = Some(e),
+                    Ok(()) => refresh_viewing_playlist(s, &playlist_id),
+                    Err(e) => s.status = Some(e),
                 }
             });
         });
@@ -282,18 +241,8 @@ impl State {
                     .iter()
                     .map(|u| {
                         let id = u.trim_start_matches("spotify:track:");
-                        api.track(id).unwrap_or_else(|_| TrackRow {
-                            id: id.to_string(),
-                            uri: u.clone(),
-                            title: "Unavailable track".to_string(),
-                            artist: String::new(),
-                            album_title: String::new(),
-                            album_id: String::new(),
-                            artist_id: String::new(),
-                            duration_ms: 0,
-                            images: Vec::new(),
-                            played_at_label: String::new(),
-                        })
+                        api.track(id)
+                            .unwrap_or_else(|_| TrackRow::unavailable(id.to_string(), u.clone(), 0))
                     })
                     .collect();
                 handle.update_if(move |s, _| {

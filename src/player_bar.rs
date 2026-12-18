@@ -17,16 +17,15 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     let playing = s.playback.is_playing();
     let has_track = track.is_some();
     let duration_ms = snapshot.map(|snap| snap.duration_ms).unwrap_or(0);
-    let progress_ms = s.playback.display_ms.min(if duration_ms == 0 {
+    let progress_ms = if duration_ms == 0 {
         s.playback.display_ms
     } else {
-        duration_ms
-    });
+        s.playback.display_ms.min(duration_ms)
+    };
     let pending = s.playback.play_pending;
-    let our_id = s.our_device_id();
     let remote_dev = snapshot
         .and_then(|snap| snap.device.as_ref())
-        .filter(|d| Some(&d.id) != our_id.as_ref());
+        .filter(|d| Some(d.id.as_str()) != s.settings.device_id.as_deref());
 
     let left = match track {
         Some(tr) => {
@@ -87,22 +86,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                     .press_on_return()
                     .focus_ring(2.0, 2.0, t.accent)
                     .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                        if tx.press_clicks() > 1 || tx.key_repeat() {
-                            return;
-                        }
-                        if let Some(point) = tx.press_point() {
-                            let dup = s.last_heart_press.is_some_and(|(at, x, y)| {
-                                at.elapsed().as_secs_f64() < tx.double_click_interval()
-                                    && (point.window_x - x).abs() <= 16.0
-                                    && (point.window_y - y).abs() <= 16.0
-                            });
-                            if dup {
-                                return;
-                            }
-                            s.last_heart_press =
-                                Some((std::time::Instant::now(), point.window_x, point.window_y));
-                        }
-                        s.toggle_like(uri.clone());
+                        widgets::guarded_toggle_like(s, tx, &uri);
                     });
             } else {
                 heart = heart.disabled(true);
@@ -205,36 +189,30 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .center()
             .disabled(true)
             .child(icon(&icons::PLAY, 28.0).color(t.text_faint.alpha(0.55)))
-    } else if let Some(want) = pending {
-        el().key("play-pause")
-            .role("button")
-            .label(if want { "Loading" } else { "Pausing" })
-            .help(if want { "Loading" } else { "Pausing" })
-            .checked(want)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .size(42.0, 42.0)
-            .radius(21.0)
-            .fill(t.accent)
-            .center()
-            .cursor(Cursor::Pointer)
-            .hover(t.accent_hover)
-            .child(
+    } else {
+        let (label, checked, child) = if let Some(want) = pending {
+            (
+                if want { "Loading" } else { "Pausing" },
+                want,
                 Loader::new()
                     .size(26.0)
                     .essential(true)
                     .color(t.accent_ink)
                     .build(&k),
             )
-            .on_press(|s: &mut State| s.toggle_play())
-    } else {
-        let label = if playing { "Pause" } else { "Play" };
+        } else {
+            let label = if playing { "Pause" } else { "Play" };
+            (
+                label,
+                playing,
+                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 28.0).color(t.accent_ink),
+            )
+        };
         el().key("play-pause")
             .role("button")
             .label(label)
             .help(label)
-            .checked(playing)
+            .checked(checked)
             .focusable(true)
             .press_on_return()
             .focus_ring(2.0, 2.0, t.accent)
@@ -244,9 +222,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             .center()
             .cursor(Cursor::Pointer)
             .hover(t.accent_hover)
-            .child(
-                icon(if playing { &icons::PAUSE } else { &icons::PLAY }, 28.0).color(t.accent_ink),
-            )
+            .child(child)
             .on_press(|s: &mut State| s.toggle_play())
     };
 
@@ -303,15 +279,12 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
     } else {
         t.text_secondary
     };
-    let shown_ms = s
-        .playback
-        .seek_preview
-        .unwrap_or(progress_ms)
-        .min(if duration_ms == 0 {
-            s.playback.seek_preview.unwrap_or(progress_ms)
-        } else {
-            duration_ms
-        });
+    let preview_ms = s.playback.seek_preview.unwrap_or(progress_ms);
+    let shown_ms = if duration_ms == 0 {
+        preview_ms
+    } else {
+        preview_ms.min(duration_ms)
+    };
     let left_clock = if duration_ms == 0 && has_track {
         "0:00".to_string()
     } else {
@@ -428,12 +401,24 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         .child(right)
 }
 
-pub(crate) fn queue_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+#[allow(clippy::too_many_arguments)]
+fn popover_trigger(
+    s: &State,
+    t: &Theme,
+    layer: &mut Vec<El>,
+    pop: Pop,
+    ic: &'static rune::Icon,
+    label: &'static str,
+    btn_key: &'static str,
+    pop_key: &'static str,
+    title: &'static str,
+    content: El,
+) -> El {
     let k = crate::theme::kit(t);
-    let queue_open = s.popover == Some(Pop::Queue);
-    let queue_btn = widgets::icon_btn_state(&icons::QUEUE, "Queue", 36.0, t, queue_open, false)
-        .key("queue-btn")
-        .fill(if queue_open {
+    let open = s.popover == Some(pop);
+    let btn = widgets::icon_btn_state(ic, label, 36.0, t, open, false)
+        .key(btn_key)
+        .fill(if open {
             t.selected
         } else {
             rune::Color::TRANSPARENT
@@ -441,46 +426,49 @@ pub(crate) fn queue_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
         // Toggle lives on the trigger itself (kit-canonical wiring): a press
         // handler on build()'s result never receives the trigger's presses.
         // instant(): the panel mounts whole instead of fading in over ~300ms.
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
             tx.instant();
-            s.toggle_popover(Pop::Queue);
+            s.toggle_popover(pop);
         });
-    Popover::new("queue")
-        .trigger(queue_btn)
-        .title("Queue")
-        .child(crate::popovers::queue_content(s, t))
-        .open(queue_open)
+    Popover::new(pop_key)
+        .trigger(btn)
+        .title(title)
+        .child(content)
+        .open(open)
         .placement(Placement::Top)
         .arrow(true)
         .on_close(|s: &mut State| s.popover = None)
         .build(&k, layer)
 }
 
+pub(crate) fn queue_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
+    popover_trigger(
+        s,
+        t,
+        layer,
+        Pop::Queue,
+        &icons::QUEUE,
+        "Queue",
+        "queue-btn",
+        "queue",
+        "Queue",
+        crate::popovers::queue_content(s, t),
+    )
+}
+
 pub(crate) fn devices_popover(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
-    let k = crate::theme::kit(t);
-    let devices_open = s.popover == Some(Pop::Devices);
-    let devices_btn =
-        widgets::icon_btn_state(&icons::DEVICES, "Devices", 36.0, t, devices_open, false)
-            .key("devices-btn")
-            .fill(if devices_open {
-                t.selected
-            } else {
-                rune::Color::TRANSPARENT
-            })
-            // instant(): panel mounts whole instead of fading in (see Queue).
-            .on_press(|s: &mut State, tx: &mut rune::Tx| {
-                tx.instant();
-                s.toggle_popover(Pop::Devices);
-            });
-    Popover::new("devices")
-        .trigger(devices_btn)
-        .title("Devices")
-        .child(crate::popovers::devices_content(s, t))
-        .open(devices_open)
-        .placement(Placement::Top)
-        .arrow(true)
-        .on_close(|s: &mut State| s.popover = None)
-        .build(&k, layer)
+    popover_trigger(
+        s,
+        t,
+        layer,
+        Pop::Devices,
+        &icons::DEVICES,
+        "Devices",
+        "devices-btn",
+        "devices",
+        "Devices",
+        crate::popovers::devices_content(s, t),
+    )
 }
 
 pub(crate) fn eq_button(s: &State, t: &Theme) -> El {

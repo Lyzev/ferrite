@@ -27,6 +27,38 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Media keys", "Always work, even while typing"),
 ];
 
+fn radio_button(
+    t: &Theme,
+    key: String,
+    label: &'static str,
+    selected: bool,
+    h: f32,
+    px: f32,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    el().key(key)
+        .role("radio")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(2.0, 2.0, t.accent)
+        .h(h)
+        .px(px)
+        .radius(8.0)
+        .fill(if selected { t.accent } else { t.bg })
+        .border(1.0, if selected { t.accent } else { t.border })
+        .center()
+        .cursor(rune::Cursor::Pointer)
+        .hover(if selected { t.accent } else { t.hover })
+        .child(
+            text(label)
+                .font(ty::ROW_TITLE)
+                .color(if selected { t.accent_ink } else { t.text }),
+        )
+        .on_press(on_press)
+}
+
 pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
     let k = crate::theme::kit(t);
     let field = |edit: &rune::TextEdit,
@@ -82,19 +114,37 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             );
     }
 
+    let switch = |label: &'static str, value: bool| {
+        rune_kit::Switch::new(value)
+            .flat()
+            .label(label)
+            .hide_label()
+    };
     let switch_row = |label: &'static str, value: bool, on_toggle: fn(&mut State)| {
         row()
             .w_full()
             .center_y()
             .child(text(label).font(ty::BODY).color(t.text).grow(1.0))
+            .child(switch(label, value).on_toggle(on_toggle).build(&k))
+    };
+    let switch_row_desc = |label: &'static str, desc: &'static str, control: El| {
+        row()
+            .w_full()
+            .center_y()
             .child(
-                rune_kit::Switch::new(value)
-                    .flat()
-                    .label(label)
-                    .hide_label()
-                    .on_toggle(on_toggle)
-                    .build(&k),
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(text(label).font(ty::BODY).color(t.text))
+                    .child(
+                        text(desc)
+                            .font(ty::ROW_SECONDARY)
+                            .color(t.text_secondary)
+                            .wrap(),
+                    ),
             )
+            .child(control)
     };
 
     let general = col()
@@ -139,61 +189,29 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         .child(save_row)
         .child(switch_row("Always dark", s.settings.force_dark, |s: &mut State| {
             s.settings.force_dark = !s.settings.force_dark;
-            crate::store::save_settings(&s.settings.clone());
+            crate::store::save_settings(&s.settings);
         }))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Launch at login").font(ty::BODY).color(t.text))
-                        .child(
-                            text("Start Ferrite automatically when you sign in")
-                                .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    rune_kit::Switch::new(s.settings.launch_at_login)
-                        .flat()
-                        .label("Launch at login")
-                        .hide_label()
-                        .on_toggle(|s: &mut State| {
-                            s.set_launch_at_login(!s.settings.launch_at_login);
-                        })
-                        .build(&k),
-                ),
-        )
+        .child(switch_row_desc(
+            "Launch at login",
+            "Start Ferrite automatically when you sign in",
+            switch("Launch at login", s.settings.launch_at_login)
+                .on_toggle(|s: &mut State| {
+                    s.set_launch_at_login(!s.settings.launch_at_login);
+                })
+                .build(&k),
+        ))
         .child({
             let selected = crate::store::StartupMode::from_stored(&s.settings.startup_mode);
             let mode_btn = |mode: crate::store::StartupMode, label: &'static str| {
-                let is_selected = selected == mode;
-                el().key(format!("startup-mode-{}", mode.as_str()))
-                    .role("radio")
-                    .label(label)
-                    .checked(is_selected)
-                    .focusable(true)
-                    .press_on_return()
-                    .focus_ring(2.0, 2.0, t.accent)
-                    .h(34.0)
-                    .px(12.0)
-                    .radius(8.0)
-                    .fill(if is_selected { t.accent } else { t.bg })
-                    .border(1.0, if is_selected { t.accent } else { t.border })
-                    .center()
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(if is_selected { t.accent } else { t.hover })
-                    .child(text(label).font(ty::ROW_TITLE).color(if is_selected {
-                        t.accent_ink
-                    } else {
-                        t.text
-                    }))
-                    .on_press(move |s: &mut State| s.set_startup_mode(mode))
+                radio_button(
+                    t,
+                    format!("startup-mode-{}", mode.as_str()),
+                    label,
+                    selected == mode,
+                    34.0,
+                    12.0,
+                    move |s: &mut State| s.set_startup_mode(mode),
+                )
             };
             col()
                 .w_full()
@@ -221,161 +239,77 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                         .child(mode_btn(crate::store::StartupMode::Background, "Background")),
                 )
         })
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text("Run in background when closed")
-                                .font(ty::BODY)
-                                .color(t.text),
-                        )
-                        .child(
-                            text("Keep playing when the window is closed; use the tray icon or reopen Ferrite to show it again")
-                                .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    rune_kit::Switch::new(s.settings.run_in_background)
-                        .flat()
-                        .label("Run in background when closed")
-                        .hide_label()
-                        .on_toggle(|s: &mut State| {
-                            s.set_run_in_background(!s.settings.run_in_background);
-                        })
-                        .build(&k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Fullscreen").font(ty::BODY).color(t.text))
-                        .child(
-                            text("Normal fullscreen window (F11 toggles it anytime)")
-                                .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    rune_kit::Switch::new(fullscreen)
-                        .flat()
-                        .label("Fullscreen")
-                        .hide_label()
-                        .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                            s.set_window_fullscreen(!fullscreen, tx);
-                        })
-                        .build(&k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(text("Borderless window").font(ty::BODY).color(t.text))
-                        .child(
-                            text("Frameless window that fills the display and keeps drag/resize handles (restarts Ferrite)")
-                                .font(ty::ROW_SECONDARY)
-                                .color(t.text_secondary)
-                                .wrap(),
-                        ),
-                )
-                .child(
-                    rune_kit::Switch::new(s.settings.borderless)
-                        .flat()
-                        .label("Borderless window")
-                        .hide_label()
-                        .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
-                            s.set_borderless_window(!s.settings.borderless, tx);
-                        })
-                        .build(&k),
-                ),
-        );
+        .child(switch_row_desc(
+            "Run in background when closed",
+            "Keep playing when the window is closed; use the tray icon or reopen Ferrite to show it again",
+            switch(
+                "Run in background when closed",
+                s.settings.run_in_background,
+            )
+            .on_toggle(|s: &mut State| {
+                s.set_run_in_background(!s.settings.run_in_background);
+            })
+            .build(&k),
+        ))
+        .child(switch_row_desc(
+            "Fullscreen",
+            "Normal fullscreen window (F11 toggles it anytime)",
+            switch("Fullscreen", fullscreen)
+                .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.set_window_fullscreen(!fullscreen, tx);
+                })
+                .build(&k),
+        ))
+        .child(switch_row_desc(
+            "Borderless window",
+            "Frameless window that fills the display and keeps drag/resize handles (restarts Ferrite)",
+            switch("Borderless window", s.settings.borderless)
+                .on_toggle_tx(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.set_borderless_window(!s.settings.borderless, tx);
+                })
+                .build(&k),
+        ));
 
     let bitrate_btn = |kbps: u32, label: &'static str| {
-        let selected = s.settings.bitrate == kbps;
-        el().key(format!("bitrate-{kbps}"))
-            .role("radio")
-            .label(label)
-            .checked(selected)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .h(36.0)
-            .px(14.0)
-            .radius(8.0)
-            .fill(if selected { t.accent } else { t.bg })
-            .border(1.0, if selected { t.accent } else { t.border })
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .hover(if selected { t.accent } else { t.hover })
-            .child(text(label).font(ty::ROW_TITLE).color(if selected {
-                t.accent_ink
-            } else {
-                t.text
-            }))
-            .on_press(move |s: &mut State| {
+        radio_button(
+            t,
+            format!("bitrate-{kbps}"),
+            label,
+            s.settings.bitrate == kbps,
+            36.0,
+            14.0,
+            move |s: &mut State| {
                 if s.settings.bitrate == kbps {
                     return;
                 }
                 s.settings.bitrate = kbps;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.schedule_player_restart();
-            })
+            },
+        )
     };
     let pregain_db = s.settings.normalisation_pregain_db.clamp(-12.0, 12.0);
     let norm_btn = |kind: &'static str, label: &'static str| {
-        let selected = s.settings.normalisation_type == kind;
-        el().key(format!("norm-type-{kind}"))
-            .role("radio")
-            .label(label)
-            .checked(selected)
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .h(34.0)
-            .px(12.0)
-            .radius(8.0)
-            .fill(if selected { t.accent } else { t.bg })
-            .border(1.0, if selected { t.accent } else { t.border })
-            .center()
-            .cursor(rune::Cursor::Pointer)
-            .hover(if selected { t.accent } else { t.hover })
-            .child(text(label).font(ty::ROW_TITLE).color(if selected {
-                t.accent_ink
-            } else {
-                t.text
-            }))
-            .on_press(move |s: &mut State| {
+        radio_button(
+            t,
+            format!("norm-type-{kind}"),
+            label,
+            s.settings.normalisation_type == kind,
+            34.0,
+            12.0,
+            move |s: &mut State| {
                 if s.settings.normalisation_type == kind {
                     return;
                 }
                 s.settings.normalisation_type = kind.to_string();
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 // Live update the running player (a no-op while normalization
                 // is off; the choice just persists for next time).
                 if s.settings.normalisation {
                     s.apply_normalisation();
                 }
-            })
+            },
+        )
     };
     let type_row = row()
         .w_full()
@@ -436,7 +370,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                             if done {
                                 PREGAIN_BEFORE_DRAG.with(|cell| cell.set(None));
                                 s.settings.normalisation_pregain_db = value;
-                                crate::store::save_settings(&s.settings.clone());
+                                crate::store::save_settings(&s.settings);
                                 s.apply_normalisation();
                                 s.version += 1;
                             } else {
@@ -452,7 +386,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                             let before = PREGAIN_BEFORE_DRAG.with(|cell| cell.take());
                             if let Some(before) = before {
                                 s.settings.normalisation_pregain_db = before.clamp(-12.0, 12.0);
-                                crate::store::save_settings(&s.settings.clone());
+                                crate::store::save_settings(&s.settings);
                                 s.apply_normalisation();
                                 s.version += 1;
                             }
@@ -530,7 +464,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         )
         .child(switch_row("Gapless playback", s.settings.gapless, |s: &mut State| {
             s.settings.gapless = !s.settings.gapless;
-            crate::store::save_settings(&s.settings.clone());
+            crate::store::save_settings(&s.settings);
             s.schedule_player_restart();
         }))
         .child(switch_row(
@@ -538,7 +472,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.normalisation,
             |s: &mut State| {
                 s.settings.normalisation = !s.settings.normalisation;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.apply_normalisation();
             },
         ))
@@ -566,7 +500,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.lyrics_show_cover,
             |s: &mut State| {
                 s.settings.lyrics_show_cover = !s.settings.lyrics_show_cover;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.ensure_lyrics_art();
             },
         ))
@@ -575,7 +509,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.lyrics_blur_backdrop,
             |s: &mut State| {
                 s.settings.lyrics_blur_backdrop = !s.settings.lyrics_blur_backdrop;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.ensure_lyrics_art();
             },
         ))
@@ -584,7 +518,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.lyrics_glow_active,
             |s: &mut State| {
                 s.settings.lyrics_glow_active = !s.settings.lyrics_glow_active;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
             },
         ))
         .child(switch_row(
@@ -592,7 +526,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.lyrics_animate_active,
             |s: &mut State| {
                 s.settings.lyrics_animate_active = !s.settings.lyrics_animate_active;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
             },
         ))
         .child(switch_row(
@@ -604,7 +538,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                     s.lyrics.scroll_locked = false;
                     s.lyrics.recenter_requested = true;
                 }
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.version += 1;
             },
         ))
@@ -613,42 +547,29 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
             s.settings.lyrics_track_transition,
             |s: &mut State| {
                 s.settings.lyrics_track_transition = !s.settings.lyrics_track_transition;
-                crate::store::save_settings(&s.settings.clone());
+                crate::store::save_settings(&s.settings);
                 s.version += 1;
             },
         ))
         .child({
             let selected_style = s.settings.lyrics_track_transition_style.as_str();
             let style_btn = |kind: &'static str, label: &'static str| {
-                let selected = selected_style == kind;
-                el().key(format!("lyrics-transition-style-{kind}"))
-                    .role("radio")
-                    .label(label)
-                    .checked(selected)
-                    .focusable(true)
-                    .press_on_return()
-                    .focus_ring(2.0, 2.0, t.accent)
-                    .h(32.0)
-                    .px(12.0)
-                    .radius(8.0)
-                    .fill(if selected { t.accent } else { t.bg })
-                    .border(1.0, if selected { t.accent } else { t.border })
-                    .center()
-                    .cursor(rune::Cursor::Pointer)
-                    .hover(if selected { t.accent } else { t.hover })
-                    .child(text(label).font(ty::ROW_TITLE).color(if selected {
-                        t.accent_ink
-                    } else {
-                        t.text
-                    }))
-                    .on_press(move |s: &mut State| {
+                radio_button(
+                    t,
+                    format!("lyrics-transition-style-{kind}"),
+                    label,
+                    selected_style == kind,
+                    32.0,
+                    12.0,
+                    move |s: &mut State| {
                         if s.settings.lyrics_track_transition_style == kind {
                             return;
                         }
                         s.settings.lyrics_track_transition_style = kind.to_string();
-                        crate::store::save_settings(&s.settings.clone());
+                        crate::store::save_settings(&s.settings);
                         s.version += 1;
-                    })
+                    },
+                )
             };
             row()
                 .w_full()
@@ -715,7 +636,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                                     if done {
                                         TRANSITION_BEFORE_DRAG.with(|cell| cell.set(None));
                                         s.settings.lyrics_track_transition_ms = ms;
-                                        crate::store::save_settings(&s.settings.clone());
+                                        crate::store::save_settings(&s.settings);
                                         s.version += 1;
                                     } else {
                                         TRANSITION_BEFORE_DRAG.with(|cell| {
@@ -732,7 +653,7 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
                                     let before = TRANSITION_BEFORE_DRAG.with(|cell| cell.take());
                                     if let Some(before) = before {
                                         s.settings.lyrics_track_transition_ms = before;
-                                        crate::store::save_settings(&s.settings.clone());
+                                        crate::store::save_settings(&s.settings);
                                         s.version += 1;
                                     }
                                 })
@@ -976,12 +897,11 @@ pub fn settings_page(s: &State, t: &Theme, fullscreen: bool) -> El {
         .scroll_bar_styled(crate::theme::scroll_style(t))
 }
 
-fn product_label(product: &str) -> String {
-    match product {
-        "" => "Spotify account".to_string(),
-        "premium" => "Premium account".to_string(),
-        "free" => "Free account".to_string(),
-        other => other.to_string(),
+fn product_label(product: &str) -> &str {
+    match crate::view::known_product_label(product) {
+        Some(label) => label,
+        None if product.is_empty() => "Spotify account",
+        None => product,
     }
 }
 

@@ -21,12 +21,7 @@ pub(crate) fn device_icon(kind: &str) -> &'static rune::Icon {
 
 pub(crate) fn account_content(s: &State, t: &Theme) -> El {
     let name = s.display_name.clone().unwrap_or_default();
-    let initial: String = name
-        .trim()
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .map(|c| c.to_uppercase().collect())
-        .unwrap_or_else(|| "?".to_string());
+    let initial = widgets::initial(&name);
     let menu_row = |key: &'static str,
                     label: &'static str,
                     ic: &'static rune::Icon,
@@ -142,6 +137,50 @@ pub(crate) fn account_content(s: &State, t: &Theme) -> El {
         ))
 }
 
+fn refresh_button(
+    key: &'static str,
+    label: &'static str,
+    loading_label: &'static str,
+    loading: bool,
+    t: &Theme,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut b = el()
+        .key(key)
+        .role("button")
+        .label(if loading { loading_label } else { label })
+        .h(32.0)
+        .px(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(t.raised)
+        .border(1.0, t.border)
+        .center()
+        .center_y()
+        .child(icon(&icons::REFRESH, 15.0).color(t.text_secondary))
+        .child(
+            text(if loading {
+                "Refreshing\u{2026}"
+            } else {
+                "Refresh"
+            })
+            .font(ty::ROW_TITLE)
+            .color(t.text),
+        );
+    if loading {
+        b = b.disabled(true);
+    } else {
+        b = b
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(2.0, 2.0, t.accent)
+            .cursor(Cursor::Pointer)
+            .hover(t.hover)
+            .on_press(on_press);
+    }
+    b
+}
+
 pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
     let local = s.is_local_target();
     // Pinned "this computer" row: always present, checked when local, plays here when remote.
@@ -219,9 +258,9 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         .snapshot
         .as_ref()
         .and_then(|snap| snap.device.as_ref())
-        .map(|d| d.id.clone());
+        .map(|d| d.id.as_str());
     for dev in &s.devices {
-        let is_active = active_id.as_deref() == Some(dev.id.as_str());
+        let is_active = active_id == Some(dev.id.as_str());
         let id = dev.id.clone();
         let mut drow = row()
             .key(format!("device-{}", dev.id))
@@ -292,43 +331,14 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         .child(list)
         .scroll_bar_styled(crate::theme::scroll_style(t));
 
-    let mut refresh = el()
-        .key("devices-refresh")
-        .role("button")
-        .label(if s.devices_loading {
-            "Refreshing devices…"
-        } else {
-            "Refresh devices"
-        })
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .center()
-        .center_y()
-        .child(icon(&icons::REFRESH, 15.0).color(t.text_secondary))
-        .child(
-            text(if s.devices_loading {
-                "Refreshing…"
-            } else {
-                "Refresh"
-            })
-            .font(ty::ROW_TITLE)
-            .color(t.text),
-        );
-    if !s.devices_loading {
-        refresh = refresh
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .cursor(Cursor::Pointer)
-            .hover(t.hover)
-            .on_press(|s: &mut State| s.refresh_devices());
-    } else {
-        refresh = refresh.disabled(true);
-    }
+    let refresh = refresh_button(
+        "devices-refresh",
+        "Refresh devices",
+        "Refreshing devices…",
+        s.devices_loading,
+        t,
+        |s: &mut State| s.refresh_devices(),
+    );
 
     col()
         .w(296.0)
@@ -344,28 +354,19 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
     let local = s.is_local_target();
     // Now-playing header row (not clickable): the current track is not part of the
     // upcoming queue lists on either target.
-    let current: Option<(String, String, Option<String>, u64)> = if local {
-        s.playback
-            .track()
-            .filter(|tr| !tr.title.is_empty())
-            .map(|tr| {
-                (
-                    tr.title.clone(),
-                    tr.artist.clone(),
-                    tr.art(64),
-                    tr.duration_ms,
-                )
-            })
+    let current_tr = if local {
+        s.playback.track().filter(|tr| !tr.title.is_empty())
     } else {
-        s.queue_current.as_ref().map(|tr| {
-            (
-                tr.title.clone(),
-                tr.artist.clone(),
-                tr.art(64),
-                tr.duration_ms,
-            )
-        })
+        s.queue_current.as_ref()
     };
+    let current = current_tr.map(|tr| {
+        (
+            tr.title.clone(),
+            tr.artist.clone(),
+            tr.art(64),
+            tr.duration_ms,
+        )
+    });
     let mut outer = col()
         .key("queue-scroll-wrap")
         .w(296.0)
@@ -481,43 +482,14 @@ pub(crate) fn queue_content(s: &State, t: &Theme) -> El {
         ((s.queue_tracks.len() as f32) * 50.0).clamp(50.0, 320.0)
     };
 
-    let mut refresh = el()
-        .key("queue-refresh")
-        .role("button")
-        .label(if s.queue_loading {
-            "Refreshing queue\u{2026}"
-        } else {
-            "Refresh queue"
-        })
-        .h(32.0)
-        .px(12.0)
-        .gap(8.0)
-        .radius(8.0)
-        .fill(t.raised)
-        .border(1.0, t.border)
-        .center()
-        .center_y()
-        .child(icon(&icons::REFRESH, 15.0).color(t.text_secondary))
-        .child(
-            text(if s.queue_loading {
-                "Refreshing\u{2026}"
-            } else {
-                "Refresh"
-            })
-            .font(ty::ROW_TITLE)
-            .color(t.text),
-        );
-    if s.queue_loading {
-        refresh = refresh.disabled(true);
-    } else {
-        refresh = refresh
-            .focusable(true)
-            .press_on_return()
-            .focus_ring(2.0, 2.0, t.accent)
-            .cursor(Cursor::Pointer)
-            .hover(t.hover)
-            .on_press(|s: &mut State| s.refresh_queue());
-    }
+    let refresh = refresh_button(
+        "queue-refresh",
+        "Refresh queue",
+        "Refreshing queue\u{2026}",
+        s.queue_loading,
+        t,
+        |s: &mut State| s.refresh_queue(),
+    );
 
     if local && s.queue_uris.len() > 30 {
         outer = outer.child(

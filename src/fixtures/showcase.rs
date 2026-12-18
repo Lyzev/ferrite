@@ -14,37 +14,32 @@ pub(super) const SHOWCASE_PROGRESS_MS: u64 = 65_500;
 
 const PLAYLIST_MOSAIC: &str = "ab67616d00001e0252b2a3824413eefe9e33817aab67616d00001e0260cb9332e8c8c7d8e50854b3ab67616d00001e0295f754318336a07e85ec59bcab67616d00001e02e1bc852a04501952c765d5cd";
 
+fn img(url: String, width: u32) -> Img {
+    Img { url, width }
+}
+
 fn playlist_art() -> Vec<Img> {
     vec![
-        Img {
-            url: format!("https://mosaic.scdn.co/640/{PLAYLIST_MOSAIC}"),
-            width: 640,
-        },
-        Img {
-            url: format!("https://mosaic.scdn.co/300/{PLAYLIST_MOSAIC}"),
-            width: 300,
-        },
-        Img {
-            url: format!("https://mosaic.scdn.co/60/{PLAYLIST_MOSAIC}"),
-            width: 60,
-        },
+        img(format!("https://mosaic.scdn.co/640/{PLAYLIST_MOSAIC}"), 640),
+        img(format!("https://mosaic.scdn.co/300/{PLAYLIST_MOSAIC}"), 300),
+        img(format!("https://mosaic.scdn.co/60/{PLAYLIST_MOSAIC}"), 60),
     ]
 }
 
 fn track_art(hash: &str) -> Vec<Img> {
     vec![
-        Img {
-            url: format!("https://i.scdn.co/image/ab67616d0000b273{hash}"),
-            width: 640,
-        },
-        Img {
-            url: format!("https://i.scdn.co/image/ab67616d00001e02{hash}"),
-            width: 300,
-        },
-        Img {
-            url: format!("https://i.scdn.co/image/ab67616d00004851{hash}"),
-            width: 64,
-        },
+        img(
+            format!("https://i.scdn.co/image/ab67616d0000b273{hash}"),
+            640,
+        ),
+        img(
+            format!("https://i.scdn.co/image/ab67616d00001e02{hash}"),
+            300,
+        ),
+        img(
+            format!("https://i.scdn.co/image/ab67616d00004851{hash}"),
+            64,
+        ),
     ]
 }
 
@@ -672,9 +667,8 @@ pub(super) fn seed(s: &mut State) -> Vec<TrackRow> {
     let style = tracks
         .iter()
         .find(|t| t.id == STYLE_ID)
-        .cloned()
         .expect("showcase playlist has Style");
-    preload_art(s, &tracks, &style);
+    preload_art(s, &tracks, style);
     tracks
 }
 

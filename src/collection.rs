@@ -20,10 +20,7 @@ fn prefetch_tag(kind: u8) -> &'static str {
 fn detail_cache_name(kind: &str, id: &str) -> String {
     // IDs come from server data; hash them so filenames are always safe on
     // every filesystem and can't traverse directories.
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(id.as_bytes());
-    let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-    format!("detail-{kind}-{hex}")
+    format!("detail-{kind}-{}", crate::store::cache_hash(id))
 }
 
 fn load_detail_cache(kind: &str, id: &str) -> Option<crate::state::DetailCacheEntry> {
@@ -34,6 +31,24 @@ fn detail_cache_exists(kind: &str, id: &str) -> bool {
     crate::store::cache_dir()
         .join(format!("{}.json", detail_cache_name(kind, id)))
         .exists()
+}
+
+fn detail_art_url(detail: &Detail) -> Option<String> {
+    let images = match detail {
+        Detail::Playlist { images, .. } => images,
+        Detail::Album { album, .. } => &album.images,
+        Detail::Artist { artist, .. } => &artist.images,
+    };
+    pick_image(images, crate::detail::DETAIL_ART_MIN_WIDTH)
+}
+
+fn detail_track_uris(detail: &Detail) -> Vec<String> {
+    match detail {
+        Detail::Playlist { tracks, .. } | Detail::Album { tracks, .. } => {
+            tracks.iter().map(|t| t.uri.clone()).collect()
+        }
+        Detail::Artist { .. } => Vec::new(),
+    }
 }
 
 /// Next raw offset after a pagination page, or `None` when the server returned
@@ -87,6 +102,48 @@ fn save_detail_cache(kind: &str, id: &str, detail: &Detail, next_offset: u32) {
 }
 
 impl State {
+    fn begin_detail_open(&mut self, kind: u8, id: &str, is_artist: bool) {
+        self.note_detail_origin(kind, id);
+        self.begin_detail(is_artist);
+        self.detail_pending = Some((kind, id.to_string()));
+        self.page = Page::Detail;
+        if let Some(entry) = load_detail_cache(prefetch_tag(kind), id) {
+            self.install_detail(kind, id, entry.detail, entry.next_offset);
+        } else {
+            self.detail = None;
+            self.detail_loading = true;
+        }
+    }
+
+    fn install_detail(&mut self, kind: u8, id: &str, detail: Detail, next_offset: u32) {
+        let header_url = detail_art_url(&detail);
+        let uris = detail_track_uris(&detail);
+        self.detail_gen += 1;
+        self.detail_next_offset = next_offset;
+        self.mark_detail_done(kind, id);
+        self.detail = Some(detail);
+        self.detail_loading = false;
+        self.version += 1;
+        if let (Some(url), Some(handle)) = (header_url, self.handle()) {
+            self.art.request(&url, 168.0, &handle);
+        }
+        self.request_like_states(uris);
+    }
+
+    fn finish_detail_landing(&mut self, kind: u8, id: &str, detail: Detail, next_offset: u32) {
+        self.detail_pending = None;
+        save_detail_cache(prefetch_tag(kind), id, &detail, next_offset);
+        self.install_detail(kind, id, detail, next_offset);
+    }
+
+    fn detail_open_error(&mut self, message: String) {
+        if self.detail.is_none() {
+            self.detail_error = Some(message);
+        } else {
+            self.status = Some(format!("Couldn't refresh: {message}"));
+        }
+    }
+
     fn detail_identity(detail: &Detail) -> (u8, String) {
         match detail {
             Detail::Playlist { id, .. } => (0, id.clone()),
@@ -116,23 +173,27 @@ impl State {
         }
     }
 
+    fn clear_interaction_state(&mut self) {
+        self.context_menu = None;
+        self.popover = None;
+        self.account_confirm_sign_out = false;
+        self.confirm_sign_out = false;
+        self.status = None;
+        self.selected_id = None;
+        self.hovered_id = None;
+        self.focused_row = None;
+    }
+
     fn begin_detail(&mut self, is_artist: bool) {
         self.reset_prefetch_view();
         self.detail_next_offset = 0;
         self.detail_gen += 1;
-        self.popover = None;
-        self.context_menu = None;
-        self.account_confirm_sign_out = false;
-        self.confirm_sign_out = false;
-        self.status = None;
+        self.clear_interaction_state();
         self.detail_error = None;
         self.detail_is_artist = is_artist;
         self.detail_more_loading = false;
         self.detail_filter_input = rune::TextEdit::new("");
         self.detail_filter_snap.borrow_mut().take();
-        self.selected_id = None;
-        self.hovered_id = None;
-        self.focused_row = None;
     }
 
     pub fn retry_detail_more(&mut self) {
@@ -214,14 +275,7 @@ impl State {
         // the old in-flight fetch and resume/restart cleanly.
         if let Some((Page::Detail, None, offset)) = self.nav_history.last().cloned() {
             self.nav_history.pop();
-            self.context_menu = None;
-            self.popover = None;
-            self.account_confirm_sign_out = false;
-            self.status = None;
-            self.confirm_sign_out = false;
-            self.selected_id = None;
-            self.hovered_id = None;
-            self.focused_row = None;
+            self.clear_interaction_state();
             self.page = Page::Detail;
             let pending = self.detail_pending.clone();
             self.detail_loading = false;
@@ -254,14 +308,7 @@ impl State {
         self.detail_loading = false;
         self.detail_more_loading = false;
         self.detail_pending = None;
-        self.context_menu = None;
-        self.popover = None;
-        self.account_confirm_sign_out = false;
-        self.status = None;
-        self.confirm_sign_out = false;
-        self.selected_id = None;
-        self.hovered_id = None;
-        self.focused_row = None;
+        self.clear_interaction_state();
         if let Some((page, detail, offset)) = self.nav_history.pop() {
             self.page = page;
             self.detail = detail;
@@ -535,39 +582,10 @@ impl State {
     }
 
     pub fn open_playlist(&mut self, id: String) {
-        self.note_detail_origin(0, &id);
-        self.begin_detail(false);
-        self.detail_pending = Some((0, id.clone()));
-        self.page = Page::Detail;
         // Cache-first: render the disk-cached detail instantly, then
         // revalidate over the network below (landing replaces it). On a
         // refresh failure the cached copy stays on screen.
-        if let Some(entry) = load_detail_cache("playlist", &id) {
-            let cached = entry.detail;
-            let uris: Vec<String> = match &cached {
-                Detail::Playlist { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
-                _ => Vec::new(),
-            };
-            let header_url = match &cached {
-                Detail::Playlist { images, .. } => {
-                    pick_image(images, crate::detail::DETAIL_ART_MIN_WIDTH)
-                }
-                _ => None,
-            };
-            self.detail_gen += 1;
-            self.detail_next_offset = entry.next_offset;
-            self.mark_detail_done(0, &id);
-            self.detail = Some(cached);
-            self.detail_loading = false;
-            self.version += 1;
-            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
-                self.art.request(&url, 168.0, &handle);
-            }
-            self.request_like_states(uris);
-        } else {
-            self.detail = None;
-            self.detail_loading = true;
-        }
+        self.begin_detail_open(0, &id, false);
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
@@ -582,11 +600,7 @@ impl State {
                 s.detail_loading = false;
                 match result {
                     Ok(page) => {
-                        s.detail_pending = None;
-                        s.detail_next_offset = page.raw_count;
-                        let uris: Vec<String> = page.tracks.iter().map(|t| t.uri.clone()).collect();
-                        let header_url =
-                            pick_image(&page.images, crate::detail::DETAIL_ART_MIN_WIDTH);
+                        let next = page.raw_count;
                         let detail = Detail::Playlist {
                             id: id.clone(),
                             name: page.name,
@@ -596,23 +610,9 @@ impl State {
                             total: page.total,
                             tracks: page.tracks,
                         };
-                        s.detail_gen += 1;
-                        save_detail_cache("playlist", &id, &detail, s.detail_next_offset);
-                        s.mark_detail_done(0, &id);
-                        s.detail = Some(detail);
-                        s.version += 1;
-                        if let (Some(url), Some(handle)) = (header_url, s.handle()) {
-                            s.art.request(&url, 168.0, &handle);
-                        }
-                        s.request_like_states(uris);
+                        s.finish_detail_landing(0, &id, detail, next);
                     }
-                    Err(e) => {
-                        if s.detail.is_none() {
-                            s.detail_error = Some(e);
-                        } else {
-                            s.status = Some(format!("Couldn't refresh: {e}"));
-                        }
-                    }
+                    Err(e) => s.detail_open_error(e),
                 }
                 true
             });
@@ -620,37 +620,7 @@ impl State {
     }
 
     pub fn open_album(&mut self, id: String) {
-        self.note_detail_origin(1, &id);
-        self.begin_detail(false);
-        self.detail_pending = Some((1, id.clone()));
-        self.page = Page::Detail;
-        // Cache-first (see open_playlist): instant render, async revalidate.
-        if let Some(entry) = load_detail_cache("album", &id) {
-            let cached = entry.detail;
-            let uris: Vec<String> = match &cached {
-                Detail::Album { tracks, .. } => tracks.iter().map(|t| t.uri.clone()).collect(),
-                _ => Vec::new(),
-            };
-            let header_url = match &cached {
-                Detail::Album { album, .. } => {
-                    pick_image(&album.images, crate::detail::DETAIL_ART_MIN_WIDTH)
-                }
-                _ => None,
-            };
-            self.detail_gen += 1;
-            self.detail_next_offset = entry.next_offset;
-            self.mark_detail_done(1, &id);
-            self.detail = Some(cached);
-            self.detail_loading = false;
-            self.version += 1;
-            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
-                self.art.request(&url, 168.0, &handle);
-            }
-            self.request_like_states(uris);
-        } else {
-            self.detail = None;
-            self.detail_loading = true;
-        }
+        self.begin_detail_open(1, &id, false);
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
@@ -665,39 +635,16 @@ impl State {
                 s.detail_loading = false;
                 match result {
                     Ok(page) => {
-                        s.detail_pending = None;
-                        s.detail_next_offset = page.raw_count;
+                        let next = page.raw_count;
                         let total = page.album.total_tracks;
-                        let header_url =
-                            pick_image(&page.album.images, crate::detail::DETAIL_ART_MIN_WIDTH);
                         let detail = Detail::Album {
                             album: page.album,
                             total,
                             tracks: page.tracks,
                         };
-                        s.detail_gen += 1;
-                        save_detail_cache("album", &id, &detail, s.detail_next_offset);
-                        s.mark_detail_done(1, &id);
-                        s.detail = Some(detail);
-                        s.version += 1;
-                        if let (Some(url), Some(handle)) = (header_url, s.handle()) {
-                            s.art.request(&url, 168.0, &handle);
-                        }
-                        let uris: Vec<String> = match &s.detail {
-                            Some(Detail::Album { tracks, .. }) => {
-                                tracks.iter().map(|t| t.uri.clone()).collect()
-                            }
-                            _ => Vec::new(),
-                        };
-                        s.request_like_states(uris);
+                        s.finish_detail_landing(1, &id, detail, next);
                     }
-                    Err(e) => {
-                        if s.detail.is_none() {
-                            s.detail_error = Some(e);
-                        } else {
-                            s.status = Some(format!("Couldn't refresh: {e}"));
-                        }
-                    }
+                    Err(e) => s.detail_open_error(e),
                 }
                 true
             });
@@ -705,31 +652,7 @@ impl State {
     }
 
     pub fn open_artist(&mut self, id: String) {
-        self.note_detail_origin(2, &id);
-        self.begin_detail(true);
-        self.detail_pending = Some((2, id.clone()));
-        self.page = Page::Detail;
-        // Cache-first (see open_playlist): instant render, async revalidate.
-        if let Some(entry) = load_detail_cache("artist", &id) {
-            let header_url = match &entry.detail {
-                Detail::Artist { artist, .. } => {
-                    pick_image(&artist.images, crate::detail::DETAIL_ART_MIN_WIDTH)
-                }
-                _ => None,
-            };
-            self.detail_gen += 1;
-            self.detail_next_offset = entry.next_offset;
-            self.mark_detail_done(2, &id);
-            self.detail = Some(entry.detail);
-            self.detail_loading = false;
-            self.version += 1;
-            if let (Some(url), Some(handle)) = (header_url, self.handle()) {
-                self.art.request(&url, 168.0, &handle);
-            }
-        } else {
-            self.detail = None;
-            self.detail_loading = true;
-        }
+        self.begin_detail_open(2, &id, true);
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
@@ -749,31 +672,14 @@ impl State {
                 s.detail_loading = false;
                 match result {
                     Ok((artist, albums, total, raw)) => {
-                        s.detail_pending = None;
-                        s.detail_next_offset = raw;
-                        let header_url =
-                            pick_image(&artist.images, crate::detail::DETAIL_ART_MIN_WIDTH);
                         let detail = Detail::Artist {
                             artist,
                             albums,
                             total,
                         };
-                        s.detail_gen += 1;
-                        save_detail_cache("artist", &id, &detail, s.detail_next_offset);
-                        s.mark_detail_done(2, &id);
-                        s.detail = Some(detail);
-                        s.version += 1;
-                        if let (Some(url), Some(handle)) = (header_url, s.handle()) {
-                            s.art.request(&url, 168.0, &handle);
-                        }
+                        s.finish_detail_landing(2, &id, detail, raw);
                     }
-                    Err(e) => {
-                        if s.detail.is_none() {
-                            s.detail_error = Some(e);
-                        } else {
-                            s.status = Some(format!("Couldn't refresh: {e}"));
-                        }
-                    }
+                    Err(e) => s.detail_open_error(e),
                 }
                 true
             });
@@ -787,23 +693,13 @@ impl State {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
-        let (id, offset) = match &self.detail {
-            Some(Detail::Playlist { id, .. }) => (id.clone(), self.detail_next_offset),
-            Some(Detail::Album { album, .. }) => (album.id.clone(), self.detail_next_offset),
-            Some(Detail::Artist { artist, .. }) => (artist.id.clone(), self.detail_next_offset),
+        let (kind, id, total) = match &self.detail {
+            Some(Detail::Playlist { id, total, .. }) => (0, id.clone(), *total),
+            Some(Detail::Album { album, total, .. }) => (1, album.id.clone(), *total),
+            Some(Detail::Artist { artist, total, .. }) => (2, artist.id.clone(), *total),
             None => return,
         };
-        let kind = match &self.detail {
-            Some(Detail::Playlist { .. }) => 0,
-            Some(Detail::Album { .. }) => 1,
-            _ => 2,
-        };
-        let total = match &self.detail {
-            Some(Detail::Playlist { total, .. })
-            | Some(Detail::Album { total, .. })
-            | Some(Detail::Artist { total, .. }) => *total,
-            None => return,
-        };
+        let offset = self.detail_next_offset;
         if self.detail_next_offset >= total {
             return;
         }
@@ -837,8 +733,6 @@ impl State {
                         if let Some(next) = next_offset {
                             s.detail_next_offset = next;
                         }
-                        let fresh_tracks = tracks;
-                        let fresh_albums = albums;
                         // Belt-and-braces dedupe (raw offsets should prevent
                         // overlap, but a shifted server page must not duplicate).
                         match &mut s.detail {
@@ -853,7 +747,7 @@ impl State {
                                 ..
                             }) => {
                                 // No URI dedupe: playlists may legitimately repeat a track.
-                                cur.extend(fresh_tracks);
+                                cur.extend(tracks);
                                 *t = total;
                             }
                             Some(Detail::Artist {
@@ -861,7 +755,7 @@ impl State {
                                 total: t,
                                 ..
                             }) => {
-                                append_unique_albums(cur, fresh_albums);
+                                append_unique_albums(cur, albums);
                                 *t = total;
                             }
                             None => {}
@@ -876,13 +770,7 @@ impl State {
                         } else {
                             s.detail_error = None;
                         }
-                        let uris: Vec<String> = match &s.detail {
-                            Some(Detail::Playlist { tracks, .. })
-                            | Some(Detail::Album { tracks, .. }) => {
-                                tracks.iter().map(|t| t.uri.clone()).collect()
-                            }
-                            _ => Vec::new(),
-                        };
+                        let uris = s.detail.as_ref().map(detail_track_uris).unwrap_or_default();
                         s.version += 1;
                         s.request_like_states(uris);
                         if !stopped_empty
@@ -924,21 +812,19 @@ impl State {
         }
         if kind == ListKind::DetailTracks && !self.detail_filter_input.text.trim().is_empty() {
             let query = self.detail_filter_input.text.trim().to_lowercase();
-            let indices = match &self.detail {
+            let Some(tracks) = (match &self.detail {
                 Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) => {
-                    self.detail_filtered_indices(tracks, &query)
+                    Some(tracks)
                 }
-                _ => return false,
+                _ => None,
+            }) else {
+                return false;
             };
-            let urls: Vec<String> = match &self.detail {
-                Some(Detail::Playlist { tracks, .. }) | Some(Detail::Album { tracks, .. }) => {
-                    visible_filtered_indices(&indices, range)
-                        .iter()
-                        .filter_map(|&i| tracks[i as usize].art(64))
-                        .collect()
-                }
-                _ => Vec::new(),
-            };
+            let indices = self.detail_filtered_indices(tracks, &query);
+            let urls: Vec<String> = visible_filtered_indices(&indices, range)
+                .iter()
+                .filter_map(|&i| tracks[i as usize].art(64))
+                .collect();
             for url in urls {
                 self.art.request(&url, 40.0, &handle);
             }

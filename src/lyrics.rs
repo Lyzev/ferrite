@@ -231,9 +231,7 @@ impl State {
         self.lyrics.full = true;
         self.lyrics.scroll_locked = false;
         self.lyrics.recenter_requested = true;
-        self.lyrics_chrome_live.set(1.0);
-        self.lyrics_chrome_offset_live.set([0.0, 0.0]);
-        self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
+        self.reset_lyrics_chrome();
         self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
         tx.wake_after(LYRIC_CHROME_HIDE_DELAY);
         self.version += 1;
@@ -246,9 +244,7 @@ impl State {
             return;
         }
         if self.lyrics_chrome_live.get() < 1.0 {
-            self.lyrics_chrome_live.set(1.0);
-            self.lyrics_chrome_offset_live.set([0.0, 0.0]);
-            self.lyrics_chrome_bottom_offset_live.set([0.0, 0.0]);
+            self.reset_lyrics_chrome();
         }
         self.lyrics_chrome_deadline = Some(Instant::now() + LYRIC_CHROME_HIDE_DELAY);
     }
@@ -376,6 +372,15 @@ impl State {
         }
     }
 
+    fn lyric_offset_changed(&mut self) {
+        store::save_settings(&self.settings);
+        self.sync_lyric_active_to_offset();
+        if self.settings.lyrics_center_active {
+            self.lyrics.recenter_requested = true;
+        }
+        self.version += 1;
+    }
+
     pub fn adjust_lyric_delay(&mut self, delta_ms: i32, per_track: bool) {
         if per_track {
             let Some(id) = self.track_id_for_lyrics_offset() else {
@@ -386,12 +391,7 @@ impl State {
             self.settings.lyrics_offset_ms =
                 next_lyric_offset(self.settings.lyrics_offset_ms, delta_ms);
         }
-        store::save_settings(&self.settings.clone());
-        self.sync_lyric_active_to_offset();
-        if self.settings.lyrics_center_active {
-            self.lyrics.recenter_requested = true;
-        }
-        self.version += 1;
+        self.lyric_offset_changed();
     }
 
     pub fn reset_lyric_delay(&mut self, per_track: bool) {
@@ -408,12 +408,7 @@ impl State {
             }
             self.settings.lyrics_offset_ms = 0;
         }
-        store::save_settings(&self.settings.clone());
-        self.sync_lyric_active_to_offset();
-        if self.settings.lyrics_center_active {
-            self.lyrics.recenter_requested = true;
-        }
-        self.version += 1;
+        self.lyric_offset_changed();
     }
 
     fn track_id_for_lyrics_offset(&self) -> Option<String> {
@@ -438,11 +433,14 @@ impl State {
             return;
         };
         let art_url = track.art(640);
-        let track_id = track.id.clone();
-        let title = track.title.clone();
-        let artist = track.artist.clone();
-        let album = track.album_title.clone();
-        let duration_ms = track.duration_ms;
+        let TrackRow {
+            id: track_id,
+            title,
+            artist,
+            album_title: album,
+            duration_ms,
+            ..
+        } = track;
         let open = self.lyrics.open;
         let full = self.lyrics.full;
         if let Some(url) = art_url {
@@ -591,21 +589,31 @@ impl State {
                 }
             }
         }
-        let Some(track) = self.playback.track().cloned() else {
+        if self.playback.track().is_none() {
             if self.lyrics.track_id.is_some() || self.lyrics.status != LyricsStatus::Idle {
                 self.reset_lyrics();
                 changed = true;
             }
             return LyricsPoll { changed, animate };
+        }
+        let (metadata_ready, track_changed) = {
+            let track = self.playback.track().expect("checked above");
+            (
+                !track.title.trim().is_empty() && !track.artist.trim().is_empty(),
+                self.lyrics.track_id.as_deref() != Some(track.id.as_str()),
+            )
         };
-        let metadata_ready = !track.title.trim().is_empty() && !track.artist.trim().is_empty();
-        let track_changed = self.lyrics.track_id.as_deref() != Some(track.id.as_str());
         if track_changed {
             let open = self.lyrics.open;
             let full = self.lyrics.full;
             let animate_stage =
                 full && self.settings.lyrics_track_transition && !self.reduce_motion.get();
             if metadata_ready {
+                let track = self
+                    .playback
+                    .track()
+                    .cloned()
+                    .expect("current track exists");
                 self.start_lyrics_fetch(track);
             } else {
                 // Local TrackStarted events insert a placeholder row and hydrate
@@ -614,11 +622,12 @@ impl State {
                 // song never remains on screen while metadata/lyrics load.
                 // Bump the sequence so a fetch for the previous track can't land
                 // into this placeholder state and overwrite it.
+                let track_id = self.playback.track().map(|t| t.id.clone());
                 self.lyrics_seq += 1;
                 self.replace_lyrics(LyricsState {
                     open,
                     full,
-                    track_id: Some(track.id.clone()),
+                    track_id,
                     status: LyricsStatus::Idle,
                     ..Default::default()
                 });
@@ -634,6 +643,11 @@ impl State {
             return LyricsPoll { changed, animate };
         }
         if self.lyrics.status == LyricsStatus::Idle && self.lyrics.cooldown_until.is_none() {
+            let track = self
+                .playback
+                .track()
+                .cloned()
+                .expect("current track exists");
             self.start_lyrics_fetch(track);
             return LyricsPoll {
                 changed: true,
@@ -766,11 +780,7 @@ fn delay_button(
             .cursor(rune::Cursor::Pointer)
             .hover(t.hover)
             .child(text(label).font(ty::ROW_TITLE).color(t.text));
-        b = if action.is_none() {
-            b.fill(t.raised)
-        } else {
-            b.fill(t.bg)
-        };
+        b = b.fill(if action.is_none() { t.raised } else { t.bg });
         b = b.on_press(move |s: &mut State| match action {
             Some(delta) => s.adjust_lyric_delay(delta, per_track),
             None => s.reset_lyric_delay(per_track),
@@ -1306,11 +1316,12 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
     let Some(current) = s.playback.track() else {
         return message("Nothing playing", "Play a track to see its lyrics.", t);
     };
-    if s.lyrics.track_id.as_deref() != Some(current.id.as_str()) {
+    if s.lyrics.track_id.as_deref() != Some(current.id.as_str())
+        || matches!(s.lyrics.status, LyricsStatus::Idle | LyricsStatus::Loading)
+    {
         return message("Looking for lyrics\u{2026}", "", t);
     }
     match s.lyrics.status {
-        LyricsStatus::Idle | LyricsStatus::Loading => message("Looking for lyrics\u{2026}", "", t),
         LyricsStatus::Unavailable => message(
             "No lyrics found",
             "This track isn't in LRCLIB, NetEase Cloud Music, or Lyrics.ovh.",
@@ -1339,7 +1350,7 @@ fn panel_body(s: &State, t: &Theme, full: bool) -> El {
                 )
                 .child(retry_button(s, t))
         }
-        LyricsStatus::Ready => {
+        _ => {
             if s.lyrics.instrumental {
                 return message("Instrumental", "No lyrics for this track.", t);
             }
