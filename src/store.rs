@@ -3,7 +3,7 @@
 //! and Ferrite's cache dir. Nothing secret ever lands in settings.json.
 
 use crate::eq::{CustomPreset, EqSettings};
-use rand::RngCore;
+use rand::Rng;
 use rune::credentials::{CredentialError, Credentials};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
