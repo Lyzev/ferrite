@@ -6,10 +6,10 @@ by librespot under the cache directory. Signing out clears tokens and the accoun
 
 ## Dependency advisory triage
 
-Reviewed on 2026-12-16 against the eight open Dependabot alerts in `Cargo.lock`. None has a
-semver-compatible update (`cargo update -p <crate> --dry-run` reports no newer versions for
-the pinned ranges). Both groups are accepted as tolerable risk for this desktop client and
-should be revisited when librespot updates its dependencies.
+Reviewed on 2026-12-16 against eight Dependabot alerts in `Cargo.lock` (all reviewed and
+dismissed). None had a semver-compatible update (`cargo update -p <crate> --dry-run` reports
+no newer versions for the pinned ranges). Both groups are accepted as tolerable risk for this
+desktop client and should be revisited when librespot updates its dependencies.
 
 ### `rsa` 0.9.10 — GHSA-c38w-74pg-36hr / CVE-2023-49092 (medium, Marvin timing side channel)
 
