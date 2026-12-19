@@ -16,7 +16,7 @@ serde_json = "1"
 sha2 = "0.10"
 base64 = "0.23"
 rand = "0.10"
-dirs = "6"
+dirs = "7"
 # Pinned git rev (dev adds Spirc::add_to_queue missing from the 0.8 crates.io release).
 librespot = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rodio-backend", "with-libmdns", "rustls-tls-webpki-roots"] }
 librespot-oauth = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
