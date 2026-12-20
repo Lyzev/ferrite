@@ -33,6 +33,7 @@ fn is_local_only_event(evt: &PlayerEvt) -> bool {
             | PlayerEvt::Volume(_)
             | PlayerEvt::QueueChanged(_)
             | PlayerEvt::Failed(..)
+            | PlayerEvt::SessionActive
             | PlayerEvt::SessionInactive
     )
 }
@@ -40,6 +41,14 @@ fn is_local_only_event(evt: &PlayerEvt) -> bool {
 impl State {
     pub fn apply_player_event(&mut self, evt: PlayerEvt) {
         let force_session_save = forces_session_save(&evt);
+        // Track local Connect ownership even while a remote device is targeted;
+        // later transfers and device-picker state need to know this player is
+        // currently inactive/disconnected.
+        match &evt {
+            PlayerEvt::SessionInactive => self.playback.local_inactive = true,
+            PlayerEvt::SessionActive => self.playback.local_inactive = false,
+            _ => {}
+        }
         if !self.is_local_target() && is_local_only_event(&evt) {
             return;
         }
@@ -48,6 +57,8 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                self.playback.local_inactive = false;
+                self.playback.local_loaded = true;
                 if self
                     .status
                     .as_deref()
@@ -119,6 +130,8 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                self.playback.local_inactive = false;
+                self.playback.local_loaded = true;
                 let load_pending = self.playback.load_in_flight;
                 let current_uri = self.playback.track().map(|t| t.uri.clone());
                 let is_new_track = track_uri
@@ -180,6 +193,7 @@ impl State {
                 if seq != self.playback.load_seq {
                     return;
                 }
+                self.playback.local_loaded = true;
                 self.playback.stopped = true;
                 if !(self.playback.load_in_flight && self.playback.play_pending == Some(true)) {
                     self.settle_load(true);
@@ -222,6 +236,8 @@ impl State {
                 self.player_tx = None;
                 self.playback.restore_controls = None;
                 self.playback.player_built = false;
+                self.playback.local_inactive = false;
+                self.playback.local_loaded = false;
                 if self.is_local_target() {
                     self.playback.clear_pending();
                     self.playback.timed_out_desired = None;
@@ -244,11 +260,22 @@ impl State {
                     self.queue_loading = false;
                 }
             }
+            PlayerEvt::SessionActive => {
+                self.playback.local_inactive = false;
+                if self
+                    .status
+                    .as_deref()
+                    .is_some_and(|st| st.starts_with("Playback moved"))
+                {
+                    self.status = None;
+                }
+            }
             PlayerEvt::SessionInactive => {
                 // Another device took over: the local spirc's pending load or
                 // optimistic play/pause will not land, and a stale is_playing
                 // snapshot would make the Play button a no-op instead of
                 // retaking playback. Settle everything back to inactive/paused.
+                self.playback.local_inactive = true;
                 self.playback.clear_pending();
                 self.playback.seek_preview = None;
                 self.playback.restore_controls = None;
@@ -263,6 +290,7 @@ impl State {
             }
             PlayerEvt::Ready => {
                 self.playback.player_built = true;
+                self.playback.local_loaded = false;
                 // Give a still-pending play command its full deadline from now
                 // (the build/oauth wait was outside the command timeout).
                 if self.playback.play_pending.is_some() {
@@ -342,6 +370,7 @@ mod tests {
             PlayerEvt::Volume(1000),
             PlayerEvt::QueueChanged(vec!["spotify:track:a".to_string()]),
             PlayerEvt::Failed("failed".to_string(), 1),
+            PlayerEvt::SessionActive,
             PlayerEvt::SessionInactive,
         ];
         for evt in &local_only {
@@ -372,6 +401,7 @@ mod tests {
             PlayerEvt::QueueChanged(Vec::new()),
             PlayerEvt::BuildFailed("build failed".to_string()),
             PlayerEvt::Ready,
+            PlayerEvt::SessionActive,
             PlayerEvt::SessionInactive,
         ] {
             assert!(!forces_session_save(&evt));

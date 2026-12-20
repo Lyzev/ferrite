@@ -1643,11 +1643,13 @@ pub fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.status_set_at = None;
         changed = true;
     }
-    if s.api().is_some() && (s.player_tx.is_none() || !s.is_local_target()) {
-        // Keep poll re-entering only while remote polling is active (local playback
-        // pushes events instead). At rest the host draws no frames and would
-        // otherwise never poll again; 1s cadence drives the 5s remote fetch +
-        // seek interpolation without a wake loop.
+    if s.api().is_some()
+        && (s.player_tx.is_none() || !s.is_local_target() || s.playback.local_inactive)
+    {
+        // Keep poll re-entering while remote/device-state polling is active
+        // (including an inactive local Connect session). At rest the host draws
+        // no frames and would otherwise never poll again; 1s cadence drives the
+        // 5s remote fetch + seek interpolation without a wake loop.
         tx.wake_at(clock + 1.0);
     }
     if changed {

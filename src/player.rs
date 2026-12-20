@@ -65,7 +65,6 @@ pub enum PlayerCmd {
     AddToQueue(String),
     Shuffle(bool),
     Repeat(RepeatMode),
-    TransferHere(u64),
     Restart(PlayerCfg),
     /// Apply loudness-normalisation changes to the running player in place
     /// (no Spirc teardown, no gap in audio).
@@ -91,6 +90,8 @@ pub enum PlayerEvt {
     /// thread has exited and the UI clears `player_tx` so a later play retries.
     BuildFailed(String),
     Ready,
+    /// Our Connect device became the active session again.
+    SessionActive,
     /// Our Connect device was made inactive because another device took over.
     SessionInactive,
 }
@@ -208,29 +209,17 @@ const TAKEOVER_FAILED_MSG: &str = "Couldn't transfer playback to this computer."
 
 fn command_seq(cmd: &PlayerCmd) -> Option<u64> {
     match cmd {
-        PlayerCmd::Load { seq, .. }
-        | PlayerCmd::Restore { seq, .. }
-        | PlayerCmd::TransferHere(seq) => Some(*seq),
+        PlayerCmd::Load { seq, .. } | PlayerCmd::Restore { seq, .. } => Some(*seq),
         _ => None,
     }
 }
 
-/// Commands that act on Spirc playback and therefore need an inactive local
-/// spirc to retake the active Connect session first (or be queued until then).
+/// Transport commands that should transfer an active remote Connect session
+/// back to this computer before acting. New loads/restores activate this
+/// device directly; pause/seek/volume/shuffle/repeat must never steal the
+/// session from another device (transferring away pauses this player).
 fn is_takeover_transport(cmd: &PlayerCmd) -> bool {
-    matches!(
-        cmd,
-        PlayerCmd::Play
-            | PlayerCmd::Pause
-            | PlayerCmd::Stop
-            | PlayerCmd::Next
-            | PlayerCmd::Prev
-            | PlayerCmd::Seek(_)
-            | PlayerCmd::Load { .. }
-            | PlayerCmd::Restore { .. }
-            | PlayerCmd::Shuffle(_)
-            | PlayerCmd::Repeat(_)
-    )
+    matches!(cmd, PlayerCmd::Play | PlayerCmd::Next | PlayerCmd::Prev)
 }
 
 fn fail_pending_takeover(
@@ -589,7 +578,7 @@ async fn run(
                         pending_takeover.push(cmd);
                         if initiate {
                             takeover_deadline =
-                                Some(tokio::time::Instant::now() + Duration::from_secs(8));
+                                Some(tokio::time::Instant::now() + Duration::from_secs(4));
                             if let Err(e) = built.spirc.transfer(None) {
                                 eprintln!("takeover transfer failed: {e}");
                                 takeover_deadline = None;
@@ -721,6 +710,7 @@ async fn run(
                                 }
                                 PlayerEvent::SessionDisconnected { .. } => {
                                     local_inactive = true;
+                                    activated = false;
                                     stopped = true;
                                     takeover_deadline = None;
                                     fail_pending_takeover(
@@ -733,6 +723,7 @@ async fn run(
                                 }
                                 PlayerEvent::SessionConnected { .. } => {
                                     local_inactive = false;
+                                    activated = true;
                                     takeover_deadline = None;
                                 }
                                 _ => {}
@@ -800,13 +791,14 @@ async fn run(
                     }
                 }, if takeover_deadline.is_some() => {
                     takeover_deadline = None;
-                    fail_pending_takeover(
-                        &handle,
-                        session,
-                        &mut pending_takeover,
-                        &mut pending_takeover_seq,
-                        thread_load_seq,
-                    );
+                    // Transfer can time out when no device is active or the
+                    // connect-state update is slow. Fall back to activating this
+                    // device directly and retrying the pending transport rather
+                    // than leaving the user unable to play anywhere.
+                    if !pending_takeover.is_empty() {
+                        local_inactive = false;
+                        activate(&built.spirc, &mut activated).await;
+                    }
                 }
                 _ = tokio::time::sleep_until(retry_deadline), if awaiting_playing => {
                     awaiting_playing = false;
@@ -1073,20 +1065,6 @@ async fn handle_cmd(
             }
             Flow::Continue
         }
-        PlayerCmd::TransferHere(seq) => {
-            *thread_load_seq = seq;
-            // A fresh/inactive spirc must transfer (which activates on success);
-            // calling activate() first made librespot ignore the transfer state.
-            if let Err(e) = spirc.transfer(None) {
-                eprintln!("transfer failed: {e}");
-                emit(
-                    handle,
-                    session,
-                    PlayerEvt::Failed(TAKEOVER_FAILED_MSG.to_string(), seq),
-                );
-            }
-            Flow::Continue
-        }
         PlayerCmd::Play => {
             *was_playing = true;
             if *stopped && let Some(orig) = last_load.clone() {
@@ -1243,6 +1221,7 @@ fn forward_event(event: PlayerEvent, load_seq: u64) -> Option<PlayerEvt> {
             load_seq,
         )),
         PlayerEvent::SessionDisconnected { .. } => Some(PlayerEvt::SessionInactive),
+        PlayerEvent::SessionConnected { .. } => Some(PlayerEvt::SessionActive),
         _ => None,
     }
 }
@@ -1296,9 +1275,11 @@ mod tests {
     #[test]
     fn transport_takeover_and_command_seq() {
         assert!(is_takeover_transport(&PlayerCmd::Play));
-        assert!(is_takeover_transport(&PlayerCmd::Pause));
-        assert!(is_takeover_transport(&PlayerCmd::Stop));
-        assert!(is_takeover_transport(&PlayerCmd::Seek(1000)));
+        assert!(is_takeover_transport(&PlayerCmd::Next));
+        assert!(is_takeover_transport(&PlayerCmd::Prev));
+        assert!(!is_takeover_transport(&PlayerCmd::Pause));
+        assert!(!is_takeover_transport(&PlayerCmd::Stop));
+        assert!(!is_takeover_transport(&PlayerCmd::Seek(1000)));
         assert!(!is_takeover_transport(&PlayerCmd::Volume(0.5)));
         assert!(!is_takeover_transport(&PlayerCmd::AddToQueue(
             "spotify:track:x".to_string()
@@ -1480,7 +1461,6 @@ mod tests {
         };
         assert_eq!(command_seq(&load), Some(1));
         assert_eq!(command_seq(&restore), Some(2));
-        assert_eq!(command_seq(&PlayerCmd::TransferHere(3)), Some(3));
         for cmd in [
             PlayerCmd::Play,
             PlayerCmd::Pause,
@@ -1503,18 +1483,17 @@ mod tests {
         }
 
         assert!(is_takeover_transport(&PlayerCmd::Play));
-        assert!(is_takeover_transport(&PlayerCmd::Pause));
-        assert!(is_takeover_transport(&PlayerCmd::Stop));
         assert!(is_takeover_transport(&PlayerCmd::Next));
         assert!(is_takeover_transport(&PlayerCmd::Prev));
-        assert!(is_takeover_transport(&PlayerCmd::Seek(500)));
-        assert!(is_takeover_transport(&PlayerCmd::Shuffle(true)));
-        assert!(is_takeover_transport(&PlayerCmd::Repeat(
+        assert!(!is_takeover_transport(&PlayerCmd::Pause));
+        assert!(!is_takeover_transport(&PlayerCmd::Stop));
+        assert!(!is_takeover_transport(&PlayerCmd::Seek(500)));
+        assert!(!is_takeover_transport(&PlayerCmd::Shuffle(true)));
+        assert!(!is_takeover_transport(&PlayerCmd::Repeat(
             crate::model::RepeatMode::Context
         )));
-        assert!(is_takeover_transport(&load));
-        assert!(is_takeover_transport(&restore));
-        assert!(!is_takeover_transport(&PlayerCmd::TransferHere(1)));
+        assert!(!is_takeover_transport(&load));
+        assert!(!is_takeover_transport(&restore));
         assert!(!is_takeover_transport(&PlayerCmd::Volume(0.2)));
         assert!(!is_takeover_transport(&PlayerCmd::AddToQueue(
             "spotify:track:x".to_string()
@@ -1684,15 +1663,15 @@ mod tests {
         assert!(
             forward_event(PlayerEvent::PlayRequestIdChanged { play_request_id: 8 }, 34).is_none()
         );
-        assert!(
-            forward_event(
-                PlayerEvent::SessionConnected {
-                    connection_id: "c".to_string(),
-                    user_name: "u".to_string(),
-                },
-                35,
-            )
-            .is_none()
-        );
+        match forward_event(
+            PlayerEvent::SessionConnected {
+                connection_id: "c".to_string(),
+                user_name: "u".to_string(),
+            },
+            35,
+        ) {
+            Some(PlayerEvt::SessionActive) => {}
+            _ => panic!("expected SessionActive"),
+        }
     }
 }

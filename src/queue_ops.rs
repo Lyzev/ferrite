@@ -154,6 +154,9 @@ impl State {
                 true
             });
         });
+        // Opening/refreshing the picker must also resync which device is
+        // actually active, not just the static device list.
+        self.refresh_player();
     }
 
     pub fn add_to_queue(&mut self, uri: String) {

@@ -2,6 +2,7 @@
 
 use crate::icons;
 use crate::model::fmt_duration;
+use crate::playback::Target;
 use crate::state::State;
 use crate::theme::{Theme, ty};
 use crate::widgets;
@@ -183,8 +184,10 @@ fn refresh_button(
 
 pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
     let local = s.is_local_target();
-    // Pinned "this computer" row: always present, checked when local, plays here when remote.
-    let here = if local {
+    let local_current = local && !s.playback.local_inactive;
+    // Pinned "this computer" row: always present, checked only when this
+    // computer actually owns the active session, otherwise plays here.
+    let here = if local_current {
         el().key("device-here")
             .role("button")
             .label("This computer — Ferrite (current)")
@@ -253,27 +256,23 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
         };
         list = list.child(text(msg).font(ty::BODY).color(t.text_secondary).wrap());
     }
-    let active_id = s
-        .playback
-        .snapshot
-        .as_ref()
-        .and_then(|snap| snap.device.as_ref())
-        .map(|d| d.id.as_str());
     for dev in &s.devices {
-        let is_active = active_id == Some(dev.id.as_str());
+        // Selection/current state follows the command target, not a possibly
+        // stale snapshot device id; an inactive row is always clickable.
+        let is_current = matches!(&s.target, Target::Remote(id) if id == &dev.id);
         let id = dev.id.clone();
         let mut drow = row()
             .key(format!("device-{}", dev.id))
             .role("button")
             .label(dev.name.clone())
-            .checked(is_active)
+            .checked(is_current)
             .w_full()
             .h(44.0)
             .px(10.0)
             .gap(10.0)
             .center_y()
             .radius(8.0)
-            .fill(if is_active {
+            .fill(if is_current {
                 t.selected
             } else {
                 rune::Color::TRANSPARENT
@@ -288,7 +287,7 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
                     .single_line()
                     .truncate(),
             )
-            .child(if is_active {
+            .child(if is_current {
                 text("Current").font(ty::ROW_SECONDARY).color(t.accent)
             } else {
                 text(match dev.volume_percent {
@@ -298,7 +297,7 @@ pub(crate) fn devices_content(s: &State, t: &Theme) -> El {
                 .font(ty::ROW_SECONDARY)
                 .color(t.text_secondary)
             });
-        if is_active {
+        if is_current {
             drow = drow.disabled(true);
         } else {
             drow = drow

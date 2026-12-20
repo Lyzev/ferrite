@@ -4,7 +4,7 @@
 //! remote path until you transfer back.
 
 use crate::api::Client;
-use crate::model::{PlayerSnapshot, RepeatMode, TrackRow};
+use crate::model::{Device, PlayerSnapshot, RepeatMode, TrackRow};
 use crate::player::{PlayerCfg, PlayerCmd};
 use crate::state::State;
 use crate::store;
@@ -126,6 +126,14 @@ pub struct PlaybackState {
     /// Local playback was explicitly stopped (MPRIS Stop / player stop), not
     /// merely paused; reflected by MPRIS PlaybackStatus.
     pub stopped: bool,
+    /// The local Spirc lost active-session ownership to another Connect device.
+    pub local_inactive: bool,
+    /// The local player currently has a loaded track/session. False after a
+    /// fresh build or a build failure; Play must restore the UI snapshot then.
+    pub local_loaded: bool,
+    /// One post-command refresh must not undo an explicit target change from a
+    /// stale `/me/player` response (transfer/play commands can lag briefly).
+    pub(crate) hold_target_once: bool,
 }
 
 /// Quiet period after the last volume-wheel event before committing the
@@ -163,6 +171,51 @@ fn clear_timeout_state_if_confirmed(
 ) {
     if *timed_out_desired == Some(confirmed_playing) {
         clear_timeout_state(timed_out_desired, status);
+    }
+}
+
+/// Poll the Web API while the local player is absent, remote-targeted, or
+/// disconnected/inactive. While a local takeover command is settling, skip
+/// polling so the pre-takeover remote snapshot cannot retarget the UI.
+fn should_poll_remote(
+    player_present: bool,
+    local_target: bool,
+    local_inactive: bool,
+    local_dispatch_pending: bool,
+) -> bool {
+    if local_target && local_inactive && local_dispatch_pending {
+        return false;
+    }
+    !player_present || !local_target || local_inactive
+}
+
+/// Return the target implied by a polled snapshot device, or None when the
+/// current target already matches (or the snapshot has no usable device).
+fn reconciled_target(
+    current: &Target,
+    device: Option<&Device>,
+    ours: Option<&str>,
+) -> Option<Target> {
+    let device = device.filter(|d| !d.id.is_empty())?;
+    let next = if ours == Some(device.id.as_str()) {
+        Target::Local
+    } else {
+        Target::Remote(device.id.clone())
+    };
+    (next != *current).then_some(next)
+}
+
+/// Whether a snapshot confirms the explicitly selected command target.
+fn snapshot_matches_target(snapshot: &PlayerSnapshot, target: &Target, ours: Option<&str>) -> bool {
+    match target {
+        Target::Local => snapshot
+            .device
+            .as_ref()
+            .is_none_or(|d| ours == Some(d.id.as_str())),
+        Target::Remote(id) => snapshot
+            .device
+            .as_ref()
+            .is_some_and(|d| d.id.as_str() == id.as_str()),
     }
 }
 
@@ -626,7 +679,12 @@ impl State {
                 changed = true;
             }
         }
-        let should_poll_remote = self.player_tx.is_none() || !self.is_local_target();
+        let should_poll_remote = should_poll_remote(
+            self.player_tx.is_some(),
+            self.is_local_target(),
+            self.playback.local_inactive,
+            self.playback.play_pending.is_some() || self.playback.load_in_flight,
+        );
         if should_poll_remote
             && self.api().is_some()
             && !self.playback.loading
@@ -656,6 +714,20 @@ impl State {
                 match result {
                     Ok(snapshot) => {
                         s.status_dismissed = None;
+                        let hold_target = std::mem::take(&mut s.playback.hold_target_once);
+                        let confirmed = snapshot.as_ref().is_some_and(|snap| {
+                            snapshot_matches_target(
+                                snap,
+                                &s.target,
+                                s.settings.device_id.as_deref(),
+                            )
+                        });
+                        // A refresh fired right after a target-changing command must
+                        // not let a lagging /me/player response flip the target back
+                        // to the device we just left. The next periodic poll retries.
+                        if hold_target && !confirmed {
+                            return true;
+                        }
                         if snapshot.is_none() {
                             s.playback.anchor_ms = 0;
                             s.playback.display_ms = 0;
@@ -663,22 +735,33 @@ impl State {
                             s.playback.seek_preview = None;
                             s.playback.snapshot = None;
                             s.playback.stopped = false;
-                            if matches!(s.target, Target::Remote(_)) {
-                                // The remote target went away: fall back to this
-                                // computer (Ferrite's own Connect device).
-                                s.target = Target::Local;
-                                s.invalidate_pending();
+                            // 204 means no active playback, not that an explicitly
+                            // selected remote device vanished. Keep a Remote target;
+                            // an explicit NO_DEVICE command error falls back locally.
+                            if s.is_local_target() {
+                                s.maybe_restore_saved_session();
                             }
                             #[cfg(target_os = "linux")]
                             s.publish_mpris();
-                            s.maybe_restore_saved_session();
                         } else if let Some(snap) = &snapshot {
                             s.pending_restore = None;
-                            let device_is_ours = snap.device.as_ref().is_some_and(|d| {
-                                s.settings.device_id.as_deref() == Some(d.id.as_str())
-                            });
+                            let ours = s.settings.device_id.clone();
+                            let device_is_ours = snap
+                                .device
+                                .as_ref()
+                                .is_some_and(|d| ours.as_deref() == Some(d.id.as_str()));
+                            if device_is_ours {
+                                s.playback.local_inactive = false;
+                            }
+                            let busy =
+                                s.playback.play_pending.is_some() || s.playback.load_in_flight;
+                            let next_target = if busy {
+                                None
+                            } else {
+                                reconciled_target(&s.target, snap.device.as_ref(), ours.as_deref())
+                            };
                             let discovered_own_from_remote =
-                                matches!(s.target, Target::Remote(_)) && device_is_ours;
+                                matches!(&next_target, Some(Target::Local));
                             if discovered_own_from_remote {
                                 // Poll found Ferrite's own Connect device active while
                                 // we still targeted Remote: return to Local, drop
@@ -687,24 +770,19 @@ impl State {
                                 s.invalidate_pending_keep_local_seq();
                                 s.target = Target::Local;
                                 s.playback.restore_controls = None;
+                                s.playback.local_inactive = false;
                                 s.playback.show(snap.clone());
                                 if let Some(origin) = s.origin_from_current_snapshot() {
                                     s.playback.session_origin = Some(origin);
                                 }
                             } else {
-                                let following_remote =
-                                    s.player_tx.is_none() || matches!(s.target, Target::Remote(_));
-                                if following_remote && !device_is_ours {
-                                    if let Some(dev) = &snap.device
-                                        && !matches!(&s.target, Target::Remote(id) if id == &dev.id)
-                                    {
-                                        s.target = Target::Remote(dev.id.clone());
-                                        s.clear_saved_session();
+                                if let Some(next) = next_target {
+                                    let was_local = s.is_local_target();
+                                    s.target = next;
+                                    s.clear_saved_session();
+                                    if was_local && s.player_tx.is_some() {
+                                        s.playback.local_inactive = true;
                                     }
-                                } else if matches!(s.target, Target::Remote(_))
-                                    && s.player_tx.is_some()
-                                {
-                                    s.target = Target::Local;
                                 }
                                 if s.player_tx.is_none() || !s.is_local_target() {
                                     s.playback.show(snap.clone());
@@ -714,6 +792,12 @@ impl State {
                                         s.clear_timed_out_if_confirmed(false);
                                     }
                                 }
+                            }
+                            if s.status.as_deref().is_some_and(|st| {
+                                st.starts_with("Playback moved")
+                                    || st.starts_with("No active device")
+                            }) {
+                                s.status = None;
                             }
                             if let Some(track) = &snap.track {
                                 s.request_like_states(vec![track.uri.clone()]);
@@ -728,6 +812,7 @@ impl State {
                         }
                     }
                     Err(e) => {
+                        s.playback.hold_target_once = false;
                         if s.status_dismissed.as_deref() != Some(e.as_str()) {
                             s.status = Some(e);
                         }
@@ -779,12 +864,14 @@ impl State {
                     if s.session != session {
                         return;
                     }
+                    s.playback.hold_target_once = true;
                     s.refresh_player();
                 }
                 Err(e) => {
                     if s.session != session {
                         return;
                     }
+                    s.playback.hold_target_once = false;
                     let current = s.playback.cmd_seq == load_seq;
                     // Only settle when this command is still the newest load;
                     // a stale error must not roll back a newer load.
@@ -829,6 +916,7 @@ impl State {
     }
 
     pub(crate) fn begin_local_load(&mut self, context: Option<String>) -> Option<u64> {
+        self.invalidate_poll();
         self.capture_pending_prev();
         self.supersede_pending(true);
         let prev_load_seq = self.playback.load_seq;
@@ -1011,13 +1099,14 @@ impl State {
         }
         self.supersede_pending(true);
         if self.is_local_target() {
+            self.invalidate_poll();
             let fresh_player = self.player_tx.is_none();
             self.start_local_player();
             if !self.local_ready() {
                 return;
             }
-            if fresh_player {
-                if !self.reload_snapshot_on_fresh_player() {
+            if fresh_player || (!self.playback.local_loaded && !self.playback.load_in_flight) {
+                if !self.restore_snapshot_locally(true) {
                     self.playback.clear_pending();
                     self.status =
                         Some("Nothing to resume \u{2014} pick a track to play.".to_string());
@@ -1049,12 +1138,11 @@ impl State {
         }
     }
 
-    /// A freshly built local Spirc starts without a loaded track. If the UI
-    /// already has a snapshot (for example our Connect device was still shown
-    /// by the Web API), a bare Play would be ignored; restore that snapshot
-    /// (including controls, synthetic list context and session queue) instead
-    /// so Play starts this computer's player with the same origin.
-    fn reload_snapshot_on_fresh_player(&mut self) -> bool {
+    /// Restore the current UI snapshot into the local Spirc (including
+    /// controls, synthetic list context and session queue). Used when a fresh
+    /// local player has no loaded track, after a remote takeover, or when the
+    /// device picker switches playback to this computer.
+    fn restore_snapshot_locally(&mut self, start_playing: bool) -> bool {
         let Some(track_uri) = self.playback.track().map(|t| t.uri.clone()) else {
             return false;
         };
@@ -1104,6 +1192,7 @@ impl State {
         let seq = self.playback.load_seq;
         self.playback.pending_wanted_context = Some(self.playback.context_uri.clone());
         self.playback.load_in_flight = true;
+        self.playback.local_loaded = false;
         self.playback.session_origin = Some(SessionOrigin {
             ui_context: self.playback.context_uri.clone(),
             tracks: if context.is_some() {
@@ -1124,9 +1213,11 @@ impl State {
             repeat_track,
             seq,
         });
-        // Restore loads paused; Play resumes the freshly loaded track with the
-        // captured controls/position.
-        self.local_cmd(PlayerCmd::Play);
+        if start_playing {
+            // Restore loads paused; Play resumes the freshly loaded track with
+            // the captured controls/position.
+            self.local_cmd(PlayerCmd::Play);
+        }
         true
     }
 
@@ -1424,19 +1515,33 @@ impl State {
         self.set_repeat_mode(next);
     }
 
-    /// "Play on this computer" from the device picker (before Ferrite's device exists).
+    /// "Play on this computer" from the device picker. Loads the current
+    /// snapshot into the local Connect device directly (activating it), so it
+    /// works even when the remote device went idle or disappeared.
     pub fn play_here(&mut self) {
         self.invalidate_pending();
         self.invalidate_poll();
+        let has_track = self.playback.track().is_some();
+        let start_playing = self.playback.is_playing();
+        if has_track {
+            self.capture_pending_prev();
+            if start_playing {
+                self.supersede_pending(true);
+            }
+        }
         self.target = Target::Local;
+        self.playback.local_inactive = false;
         if let Some(origin) = self.origin_from_current_snapshot() {
             self.playback.session_origin = Some(origin);
         }
-        self.start_local_player();
-        self.local_cmd(PlayerCmd::TransferHere(self.playback.load_seq));
-        if self.audio_dirty {
-            // Delayed well past activate()'s 900ms settle + transfer send
-            // so the rebuild can't abort the transfer mid-flight.
+        if has_track {
+            self.start_local_player();
+            if !self.local_ready() {
+                return;
+            }
+            self.restore_snapshot_locally(start_playing);
+        }
+        if self.audio_dirty && self.player_tx.is_some() {
             self.schedule_player_restart_after(Duration::from_millis(2500));
         }
     }
@@ -1457,7 +1562,7 @@ impl State {
         self.playback.pending_prev_target = Some(prev_target);
         let load_seq = self.playback.cmd_seq;
         self.target = Target::Remote(device_id.clone());
-        if was_local {
+        if was_local && !self.playback.local_inactive {
             self.local_cmd(PlayerCmd::Pause);
         }
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
@@ -1486,9 +1591,11 @@ impl State {
                                 s.clear_saved_session();
                             }
                         }
+                        s.playback.hold_target_once = true;
                         s.refresh_player();
                     }
                     Err(e) => {
+                        s.playback.hold_target_once = false;
                         if s.playback.cmd_seq == load_seq {
                             // A failed transfer must not strand playback paused
                             // locally with the remote target active.
@@ -1535,9 +1642,10 @@ mod tests {
     use super::{
         PENDING_TIMEOUT_MSG, PlaybackState, SavedSession, Target, clamped_volume_percent,
         clear_timeout_state, clear_timeout_state_if_confirmed, invalidate_pending_state,
-        liked_uris_and_offset, next_repeat_mode, next_wheel_volume, restore_volume_pct,
-        same_context, saved_repeat_mode, settle_load_state, supersede_pending_state,
-        timeout_pending_state, toggled_shuffle, volume_pct, wheel_volume_delta,
+        liked_uris_and_offset, next_repeat_mode, next_wheel_volume, reconciled_target,
+        restore_volume_pct, same_context, saved_repeat_mode, settle_load_state, should_poll_remote,
+        snapshot_matches_target, supersede_pending_state, timeout_pending_state, toggled_shuffle,
+        volume_pct, wheel_volume_delta,
     };
     use crate::model::{Device, PlayerSnapshot, RepeatMode, TrackRow};
     use std::time::{Duration, Instant};
@@ -1981,6 +2089,79 @@ mod tests {
                 volume_percent: device_volume,
             }),
         }
+    }
+
+    #[test]
+    fn reconciled_target_follows_active_device_without_empty_ids() {
+        let device = |id: &str| Device {
+            id: id.to_string(),
+            name: "Device".to_string(),
+            kind: "Speaker".to_string(),
+            volume_percent: None,
+        };
+        assert_eq!(
+            reconciled_target(&Target::Local, Some(&device("phone")), Some("ours")),
+            Some(Target::Remote("phone".to_string()))
+        );
+        assert_eq!(
+            reconciled_target(
+                &Target::Remote("phone".to_string()),
+                Some(&device("ours")),
+                Some("ours")
+            ),
+            Some(Target::Local)
+        );
+        assert_eq!(
+            reconciled_target(
+                &Target::Remote("old".to_string()),
+                Some(&device("new")),
+                Some("ours")
+            ),
+            Some(Target::Remote("new".to_string()))
+        );
+        assert_eq!(
+            reconciled_target(
+                &Target::Remote("phone".to_string()),
+                Some(&device("phone")),
+                Some("ours")
+            ),
+            None
+        );
+        assert_eq!(
+            reconciled_target(
+                &Target::Remote("phone".to_string()),
+                Some(&device("")),
+                Some("ours")
+            ),
+            None
+        );
+        assert_eq!(reconciled_target(&Target::Local, None, Some("ours")), None);
+    }
+
+    #[test]
+    fn snapshot_match_requires_the_explicit_remote_target() {
+        let ours = snapshot("spotify:track:a", None, true, 0, 100, None);
+        assert!(snapshot_matches_target(&ours, &Target::Local, Some("dev")));
+        assert!(!snapshot_matches_target(
+            &ours,
+            &Target::Remote("phone".to_string()),
+            Some("dev")
+        ));
+        assert!(snapshot_matches_target(
+            &ours,
+            &Target::Remote("dev".to_string()),
+            Some("dev")
+        ));
+    }
+
+    #[test]
+    fn remote_polling_continues_while_local_session_is_inactive() {
+        assert!(should_poll_remote(false, true, false, false));
+        assert!(!should_poll_remote(true, true, false, false));
+        assert!(should_poll_remote(true, false, false, false));
+        assert!(should_poll_remote(true, true, true, false));
+        // During an in-flight local takeover, don't poll the stale remote state.
+        assert!(!should_poll_remote(true, true, true, true));
     }
 
     #[test]
