@@ -57,6 +57,7 @@ pub enum PlayerCmd {
     },
     Play,
     Pause,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Stop,
     Next,
     Prev,

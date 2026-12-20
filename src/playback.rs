@@ -1249,6 +1249,7 @@ impl State {
 
     /// MPRIS Stop semantics: actually stop the local player (not just pause),
     /// or pause+rewind on a remote target since the Web API has no stop.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn stop(&mut self) {
         if self.playback.track().is_none() && self.playback.play_pending.is_none() {
             return;
