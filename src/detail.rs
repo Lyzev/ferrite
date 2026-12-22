@@ -1,10 +1,10 @@
 use crate::model::{AlbumSummary, TrackRow, fmt_count, fmt_streams, pick_image};
-use crate::pages::{summary_row, virtual_list};
+use crate::pages::summary_row;
 use crate::state::{Detail, ListKind, State};
 use crate::theme::{Theme, ty};
 use crate::tracklist;
 use crate::widgets;
-use rune::{El, col, el, icon, row, text};
+use rune::{El, GrowthSpec, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 
 /// Request/bundle covers at least this wide so the 168pt header is sharp at 2x.
@@ -513,38 +513,170 @@ fn album_stream_summary(tracks: &[TrackRow], total: u32) -> Option<String> {
     }
 }
 
-fn artist_releases_list(s: &State, albums: &[AlbumSummary], t: &Theme) -> El {
-    let keys: Vec<String> = albums.iter().map(|a| a.id.clone()).collect();
+#[derive(Clone, Copy)]
+enum ArtistEntry {
+    TopHeader,
+    TopTrack(usize),
+    ReleasesHeader,
+    Album(usize),
+    EmptyReleases,
+}
+
+fn artist_detail_list(
+    s: &State,
+    t: &Theme,
+    top_tracks: &[TrackRow],
+    albums: &[AlbumSummary],
+    ctx: &str,
+) -> El {
+    let mut entries = Vec::with_capacity(
+        usize::from(!top_tracks.is_empty()) + top_tracks.len() + 1 + albums.len().max(1),
+    );
+    if !top_tracks.is_empty() {
+        entries.push(ArtistEntry::TopHeader);
+        entries.extend((0..top_tracks.len()).map(ArtistEntry::TopTrack));
+    }
+    entries.push(ArtistEntry::ReleasesHeader);
+    if albums.is_empty() {
+        entries.push(ArtistEntry::EmptyReleases);
+    } else {
+        entries.extend((0..albums.len()).map(ArtistEntry::Album));
+    }
+    let keys: Vec<String> = entries
+        .iter()
+        .map(|entry| match entry {
+            ArtistEntry::TopHeader => "section-top".to_string(),
+            ArtistEntry::TopTrack(idx) => format!("top-{}", top_tracks[*idx].id),
+            ArtistEntry::ReleasesHeader => "section-releases".to_string(),
+            ArtistEntry::Album(idx) => format!("album-{}", albums[*idx].id),
+            ArtistEntry::EmptyReleases => "empty-releases".to_string(),
+        })
+        .collect();
+    let row_count = entries.len();
+    let height_entries = entries.clone();
+    let entries_for_rows = entries;
+    let show_streams = top_tracks.iter().any(|track| track.streams.is_some());
+    let ctx_owned = ctx.to_string();
     let theme = *t;
-    virtual_list(
-        s,
-        ListKind::ArtistAlbums,
-        keys,
-        t,
-        "artist-albums-scroll",
-        move |s: &State, i| {
-            let a = match &s.detail {
-                Some(Detail::Artist { albums, .. }) => &albums[i],
-                _ => unreachable!(),
-            };
-            let id = a.id.clone();
-            let group = album_group_label(&a.album_group);
-            summary_row(
-                s,
-                &id,
-                pick_image(&a.images, 96),
-                &a.name,
-                &format!(
-                    "{group} • {} • {}",
-                    a.year(),
-                    plural(a.total_tracks, "track", "tracks")
-                ),
-                4.0,
-                &theme,
-            )
-            .on_press(move |s: &mut State| s.open_album(id.clone()))
+    let rows = col()
+        .key("artist-detail-rows")
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            row_count,
+            56.0,
+            move |_s: &State, i| std::borrow::Cow::Owned(keys[i].clone()),
+            move |s: &State, i| {
+                build_artist_entry(s, &theme, &ctx_owned, show_streams, entries_for_rows[i])
+            },
+        )
+        .virtual_rows_version(s.version)
+        .virtual_row_heights(move |_s: &State, i| match height_entries[i] {
+            ArtistEntry::EmptyReleases => Some(160.0),
+            _ => Some(56.0),
+        })
+        .virtual_row_heights_version(s.version)
+        .virtual_overscan(0.5, 0.25)
+        .on_visible_rows(move |s: &mut State, range| {
+            s.on_visible_list(ListKind::ArtistDetail, range)
+        });
+    col()
+        .key("artist-detail-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(rows)
+        .scroll_bar_styled(crate::theme::scroll_style(t))
+}
+
+fn build_artist_entry(
+    s: &State,
+    t: &Theme,
+    ctx: &str,
+    show_streams: bool,
+    entry: ArtistEntry,
+) -> El {
+    match entry {
+        ArtistEntry::TopHeader => {
+            let row = row()
+                .w_full()
+                .h(56.0)
+                .px(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(widgets::section_title("Top songs", t))
+                .child(el().grow(1.0));
+            if show_streams {
+                row.child(
+                    text("Streams")
+                        .font(ty::LABEL_CAPS)
+                        .color(t.text_faint)
+                        .single_line(),
+                )
+            } else {
+                row
+            }
+        }
+        ArtistEntry::TopTrack(idx) => match &s.detail {
+            Some(Detail::Artist { top_tracks, .. }) if idx < top_tracks.len() => {
+                tracklist::top_song_row(
+                    s,
+                    &top_tracks[idx],
+                    idx,
+                    ctx,
+                    t,
+                    show_streams,
+                    "artist-top",
+                )
+            }
+            _ => el(),
         },
-    )
+        ArtistEntry::ReleasesHeader => row()
+            .w_full()
+            .h(56.0)
+            .px(12.0)
+            .center_y()
+            .child(widgets::section_title("Releases", t)),
+        ArtistEntry::Album(idx) => match &s.detail {
+            Some(Detail::Artist { albums, .. }) if idx < albums.len() => {
+                let a = &albums[idx];
+                let id = a.id.clone();
+                let group = album_group_label(&a.album_group);
+                summary_row(
+                    s,
+                    &id,
+                    pick_image(&a.images, 96),
+                    &a.name,
+                    &format!(
+                        "{group} • {} • {}",
+                        a.year(),
+                        plural(a.total_tracks, "track", "tracks")
+                    ),
+                    4.0,
+                    t,
+                )
+                .on_press(move |s: &mut State| s.open_album(id.clone()))
+            }
+            _ => el(),
+        },
+        ArtistEntry::EmptyReleases => {
+            let total = match &s.detail {
+                Some(Detail::Artist { total, .. }) => *total,
+                _ => 0,
+            };
+            el().w_full().px(12.0).child(loaded_empty(
+                s,
+                t,
+                total,
+                0,
+                "No releases yet",
+                "Nothing to show for this artist.",
+            ))
+        }
+    }
 }
 
 pub fn detail_page(s: &State, t: &Theme) -> El {
@@ -696,7 +828,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
             }
             meta_parts.push(plural(*total, "release", "releases"));
             let meta = meta_line(&meta_parts);
-            let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
+            let body = col().w_full().h_full().padding(24.0).child(detail_header(
                 s,
                 t,
                 "ARTIST",
@@ -709,100 +841,8 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 albums.is_empty() && top_tracks.is_empty(),
                 None,
             ));
-            if !top_tracks.is_empty() {
-                let show_streams = top_tracks.iter().any(|track| track.streams.is_some());
-                let top_title = row()
-                    .w_full()
-                    .center_y()
-                    .child(widgets::section_title("Top songs", t))
-                    .child(el().grow(1.0));
-                let top_title = if show_streams {
-                    top_title.child(
-                        text("Streams")
-                            .font(ty::LABEL_CAPS)
-                            .color(t.text_faint)
-                            .single_line(),
-                    )
-                } else {
-                    top_title
-                };
-                let top_scroll = col()
-                    .key("artist-top-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(rune::ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(tracklist::top_song_rows(
-                        s,
-                        top_tracks,
-                        &ctx,
-                        t,
-                        "artist-top",
-                    ))
-                    .scroll_bar_styled(crate::theme::scroll_style(t));
-                let top_col = col()
-                    .key("artist-top-col")
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .child(top_title)
-                    .child(el().h(8.0))
-                    .child(top_scroll);
-                let releases_col = if albums.is_empty() {
-                    col()
-                        .key("artist-releases-col")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .child(widgets::section_title("Releases", t))
-                        .child(el().h(8.0))
-                        .child(loaded_empty(
-                            s,
-                            t,
-                            *total,
-                            albums.len(),
-                            "No releases yet",
-                            "Nothing to show for this artist.",
-                        ))
-                } else {
-                    col()
-                        .key("artist-releases-col")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .min_h(0.0)
-                        .child(widgets::section_title("Releases", t))
-                        .child(el().h(8.0))
-                        .child(artist_releases_list(s, albums, t))
-                };
-                body = body.child(el().h(20.0)).child(
-                    row()
-                        .key("artist-columns")
-                        .w_full()
-                        .grow(1.0)
-                        .min_h(0.0)
-                        .gap(24.0)
-                        .child(top_col)
-                        .child(releases_col),
-                );
-            } else if albums.is_empty() {
-                body = body.child(el().h(16.0)).child(loaded_empty(
-                    s,
-                    t,
-                    *total,
-                    albums.len(),
-                    "No releases yet",
-                    "Nothing to show for this artist.",
-                ));
-            } else {
-                body = body
-                    .child(el().h(20.0))
-                    .child(widgets::section_title("Releases", t))
-                    .child(el().h(8.0))
-                    .child(artist_releases_list(s, albums, t));
-            }
-            body
+            body.child(el().h(12.0))
+                .child(artist_detail_list(s, t, top_tracks, albums, &ctx))
         }
     }
 }

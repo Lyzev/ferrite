@@ -949,11 +949,33 @@ impl State {
                 .iter()
                 .filter_map(|a| pick_image(&a.images, 96).map(|u| (u, 48.0)))
                 .collect(),
-            ListKind::ArtistAlbums => match &self.detail {
-                Some(Detail::Artist { albums, .. }) => albums[range.clone()]
-                    .iter()
-                    .filter_map(|a| pick_image(&a.images, 96).map(|u| (u, 48.0)))
-                    .collect(),
+            ListKind::ArtistDetail => match &self.detail {
+                Some(Detail::Artist {
+                    top_tracks, albums, ..
+                }) => {
+                    let has_top = !top_tracks.is_empty();
+                    let top_first = usize::from(has_top);
+                    let releases_header = top_first + top_tracks.len();
+                    let albums_first = releases_header + 1;
+                    let mut requests = Vec::new();
+                    if has_top {
+                        let lo = range.start.max(top_first);
+                        let hi = range.end.min(top_first + top_tracks.len());
+                        for i in lo..hi {
+                            if let Some(url) = top_tracks[i - top_first].art(64) {
+                                requests.push((url, 40.0));
+                            }
+                        }
+                    }
+                    let lo = range.start.max(albums_first);
+                    let hi = range.end.min(albums_first + albums.len());
+                    for i in lo..hi {
+                        if let Some(url) = pick_image(&albums[i - albums_first].images, 96) {
+                            requests.push((url, 48.0));
+                        }
+                    }
+                    requests
+                }
                 _ => Vec::new(),
             },
         };
@@ -979,16 +1001,36 @@ impl State {
             ListKind::Artists if near_end(self.artists.len(), self.artists_total) => {
                 self.fetch_artists(self.artists.len() as u32)
             }
-            ListKind::DetailTracks | ListKind::ArtistAlbums => {
+            ListKind::DetailTracks => {
                 // Proximity is by FILTERED rows (range indexes them); the raw
                 // offset guard inside load_more_detail stops past-the-end fetches.
                 let (loaded, total) = match &self.detail {
                     Some(Detail::Playlist { tracks, total, .. })
                     | Some(Detail::Album { tracks, total, .. }) => (tracks.len(), *total),
-                    Some(Detail::Artist { albums, total, .. }) => (albums.len(), *total),
                     None => (0, 0),
+                    Some(Detail::Artist { .. }) => return false,
                 };
                 if near_end(loaded, total) {
+                    self.load_more_detail();
+                }
+            }
+            ListKind::ArtistDetail => {
+                let (loaded, total, entries) = match &self.detail {
+                    Some(Detail::Artist {
+                        top_tracks,
+                        albums,
+                        total,
+                        ..
+                    }) => {
+                        let entries = usize::from(!top_tracks.is_empty())
+                            + top_tracks.len()
+                            + 1
+                            + albums.len().max(1);
+                        (albums.len(), *total, entries)
+                    }
+                    _ => (0, 0, 0),
+                };
+                if (loaded as u32) < total && range.end + 15 >= entries {
                     self.load_more_detail();
                 }
             }

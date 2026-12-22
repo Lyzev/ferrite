@@ -89,7 +89,7 @@ pub enum ListKind {
     Albums,
     Artists,
     DetailTracks,
-    ArtistAlbums,
+    ArtistDetail,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

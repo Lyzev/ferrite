@@ -192,50 +192,21 @@ pub fn simple_rows(
     out
 }
 
-/// Compact rows for an artist's public top songs: rank, art, title/artist, and
-/// lifetime stream count. Ten rows at most, so no virtualization is needed.
-pub fn top_song_rows(
-    s: &State,
-    tracks: &[TrackRow],
-    context_uri: &str,
-    t: &Theme,
-    scope: &str,
-) -> El {
-    let playing_id = s.playback.track().map(|track| track.id.clone());
-    let show_streams = tracks.iter().any(|track| track.streams.is_some());
-    let mut out = col()
-        .key(scope.to_string())
-        .w_full()
-        .role("listbox")
-        .focus_group()
-        .focus_follows();
-    for (i, tr) in tracks.iter().enumerate() {
-        out = out.child(top_song_row(
-            s,
-            tr,
-            i,
-            context_uri,
-            playing_id.as_deref(),
-            t,
-            show_streams,
-            scope,
-        ));
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn top_song_row(
+/// Compact row for an artist's public top songs: rank, art, title/artist, and
+/// lifetime stream count. Rendered inside the artist detail virtual list.
+pub fn top_song_row(
     s: &State,
     tr: &TrackRow,
     index: usize,
     context_uri: &str,
-    playing_id: Option<&str>,
     t: &Theme,
     show_streams: bool,
     scope: &str,
 ) -> El {
-    let is_current = playing_id == Some(tr.id.as_str());
+    let is_current = s
+        .playback
+        .track()
+        .is_some_and(|playing| playing.id == tr.id);
     let actually_playing = s.playback.is_playing();
     let is_selected = s
         .selected_id
