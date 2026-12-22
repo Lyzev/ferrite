@@ -777,7 +777,10 @@ impl State {
             return;
         }
         self.detail_more_loading = true;
-        self.detail_seq += 1;
+        // Pagination shares the open request's generation: navigating away or
+        // opening another detail bumps detail_seq, but loading more must NOT
+        // cancel an in-flight refresh of the cached page (which is where
+        // artist top songs / stream counts land).
         let seq = self.detail_seq;
         let _ = rune::task::spawn("ferrite-detail-more", move || {
             let result = match kind {
