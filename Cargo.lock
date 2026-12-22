@@ -1226,7 +1226,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-io",
  "base64 0.23.1",
