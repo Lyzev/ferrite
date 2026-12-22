@@ -2,13 +2,13 @@
 //! `on_visible_rows`, and double-click plays the row's context at that track.
 
 use crate::icons;
-use crate::model::{TrackRow, fmt_duration};
+use crate::model::{TrackRow, fmt_duration, fmt_streams};
 use crate::state::{Detail, ListKind, Page, State, TrackMenu};
 use crate::theme::{Theme, ty};
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 
-pub fn column_header(t: &Theme, show_album: bool) -> El {
+pub fn column_header(t: &Theme, show_album: bool, show_streams: bool) -> El {
     row()
         .key("column-header")
         .w_full()
@@ -42,6 +42,16 @@ pub fn column_header(t: &Theme, show_album: bool) -> El {
         } else {
             el()
         })
+        .child(if show_streams {
+            row().w(110.0).justify_end().child(
+                text("Streams")
+                    .font(ty::LABEL_CAPS)
+                    .color(t.text_faint)
+                    .single_line(),
+            )
+        } else {
+            el()
+        })
         .child(el().w(32.0))
         .child(el().w(32.0))
         .child(
@@ -56,6 +66,7 @@ pub fn column_header(t: &Theme, show_album: bool) -> El {
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn tracklist(
     s: &State,
     kind: ListKind,
@@ -64,6 +75,7 @@ pub fn tracklist(
     context_uri: &str,
     t: &Theme,
     show_album: bool,
+    show_streams: bool,
 ) -> El {
     let key = match kind {
         ListKind::Liked => "liked-scroll",
@@ -120,6 +132,7 @@ pub fn tracklist(
                         playing_id.as_deref(),
                         &theme,
                         show_album,
+                        show_streams,
                         true,
                         &scope,
                     )
@@ -144,12 +157,14 @@ pub fn tracklist(
 
 /// Non-virtual column of rows (search results are capped at 10 — virtualization never
 /// pays for itself there, and nested scroll regions fight flex layout).
+#[allow(clippy::too_many_arguments)]
 pub fn simple_rows(
     s: &State,
     tracks: &[TrackRow],
     context_uri: &str,
     t: &Theme,
     show_album: bool,
+    show_streams: bool,
     show_number: bool,
     scope: &str,
 ) -> El {
@@ -169,11 +184,251 @@ pub fn simple_rows(
             playing_id.as_deref(),
             t,
             show_album,
+            show_streams,
             show_number,
             scope,
         ));
     }
     out
+}
+
+/// Compact rows for an artist's public top songs: rank, art, title/artist, and
+/// lifetime stream count. Ten rows at most, so no virtualization is needed.
+pub fn top_song_rows(
+    s: &State,
+    tracks: &[TrackRow],
+    context_uri: &str,
+    t: &Theme,
+    scope: &str,
+) -> El {
+    let playing_id = s.playback.track().map(|track| track.id.clone());
+    let show_streams = tracks.iter().any(|track| track.streams.is_some());
+    let mut out = col()
+        .key(scope.to_string())
+        .w_full()
+        .role("listbox")
+        .focus_group()
+        .focus_follows();
+    for (i, tr) in tracks.iter().enumerate() {
+        out = out.child(top_song_row(
+            s,
+            tr,
+            i,
+            context_uri,
+            playing_id.as_deref(),
+            t,
+            show_streams,
+            scope,
+        ));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn top_song_row(
+    s: &State,
+    tr: &TrackRow,
+    index: usize,
+    context_uri: &str,
+    playing_id: Option<&str>,
+    t: &Theme,
+    show_streams: bool,
+    scope: &str,
+) -> El {
+    let is_current = playing_id == Some(tr.id.as_str());
+    let actually_playing = s.playback.is_playing();
+    let is_selected = s
+        .selected_id
+        .as_ref()
+        .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
+    let is_hovered = s
+        .hovered_id
+        .as_ref()
+        .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
+    let is_focused = s
+        .focused_row
+        .as_ref()
+        .is_some_and(|f| f.scope == scope && f.id == tr.id);
+    let id = tr.id.clone();
+    let uri = tr.uri.clone();
+    let title = tr.title.clone();
+    let artist = tr.artist.clone();
+    let ctx = context_uri.to_string();
+    let scope_owned = scope.to_string();
+    let streams_text = if show_streams {
+        tr.streams
+            .map(fmt_streams)
+            .unwrap_or_else(|| "\u{2014}".to_string())
+    } else {
+        String::new()
+    };
+    let streams_some = tr.streams.is_some();
+    let art_url = tr.art(64);
+    let art = art_url.as_deref().and_then(|u| s.art.image(u).cloned());
+    let row_fill = if is_current {
+        t.selected
+    } else if is_selected {
+        t.row_selected
+    } else if is_focused {
+        t.hover
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    let row_hover = if is_current {
+        t.selected_hover
+    } else if is_selected {
+        t.row_selected
+    } else {
+        t.hover
+    };
+    let active = is_hovered || is_selected || is_focused || is_current;
+    let rank: El = if is_current && actually_playing {
+        icon(&icons::PAUSE, 14.0).color(t.accent)
+    } else if is_current {
+        icon(&icons::PLAY, 14.0).color(t.accent)
+    } else if active {
+        icon(&icons::PLAY, 14.0).color(t.text)
+    } else {
+        text((index + 1).to_string())
+            .font(ty::TIME.features(crate::theme::TIME_FEATURES))
+            .color(t.text_faint)
+    };
+    let mut art_el = el()
+        .size(40.0, 40.0)
+        .radius(4.0)
+        .clip_rounded(4.0)
+        .fill(t.art_placeholder)
+        .center();
+    art_el = match &art {
+        Some(img) => art_el.pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+        None => art_el.child(icon(&icons::MUSIC, 18.0).color(t.text_faint)),
+    };
+    let streams_el: El = if show_streams {
+        row()
+            .w(110.0)
+            .justify_end()
+            .help(format!("{streams_text} streams on Spotify"))
+            .child(
+                text(streams_text.clone())
+                    .font(ty::ROW_SECONDARY.features(crate::theme::TIME_FEATURES))
+                    .color(if streams_some {
+                        t.text_secondary
+                    } else {
+                        t.text_faint
+                    })
+                    .single_line(),
+            )
+    } else {
+        el()
+    };
+    let menu_track = tr.clone();
+    let menu_ctx = ctx.clone();
+    let row_label = if streams_some {
+        format!("{title} — {artist} — {streams_text} streams")
+    } else {
+        format!("{title} — {artist}")
+    };
+    row()
+        .key(format!("top-song-{}", tr.id))
+        .role("option")
+        .label(row_label)
+        .checked(is_current)
+        .focusable(true)
+        .cursor(rune::Cursor::Pointer)
+        .w_full()
+        .h(56.0)
+        .px(12.0)
+        .gap(10.0)
+        .center_y()
+        .radius(8.0)
+        .fill(row_fill)
+        .hover(row_hover)
+        .focus_ring(2.0, 2.0, t.accent)
+        .on_press({
+            let id = id.clone();
+            let ctx = ctx.clone();
+            let uri = uri.clone();
+            let scope = scope_owned.clone();
+            move |s: &mut State, tx: &mut rune::Tx| {
+                if tx.press_clicks() > 1 || tx.key_repeat() {
+                    return;
+                }
+                if is_current {
+                    s.toggle_play();
+                } else {
+                    s.selected_id = Some((scope.clone(), id.clone()));
+                    s.play_track_in_context(&ctx, &uri);
+                }
+            }
+        })
+        .on_double_press(|_s: &mut State| {})
+        .on_secondary_press({
+            let menu_track = menu_track.clone();
+            let menu_ctx = menu_ctx.clone();
+            move |s: &mut State, press: rune::PointerPress, _tx| {
+                open_track_menu(s, &menu_track, press, &menu_ctx, None);
+            }
+        })
+        .on_hover_change({
+            let id = id.clone();
+            let scope = scope_owned.clone();
+            move |s: &mut State, inside, _tx| {
+                if inside {
+                    s.hovered_id = Some((scope.clone(), id.clone()));
+                } else if s
+                    .hovered_id
+                    .as_ref()
+                    .is_some_and(|(sc, hid)| sc == &scope && hid == &id)
+                {
+                    s.hovered_id = None;
+                }
+            }
+        })
+        .on_focus_within_change({
+            let id = id.clone();
+            let uri = uri.clone();
+            let ctx = ctx.clone();
+            let scope = scope_owned.clone();
+            move |s: &mut State, focused, _tx| {
+                if focused {
+                    s.focused_row = Some(crate::state::FocusedRow {
+                        id: id.clone(),
+                        uri: uri.clone(),
+                        context_uri: ctx.clone(),
+                        scope: scope.clone(),
+                    });
+                } else if s
+                    .focused_row
+                    .as_ref()
+                    .is_some_and(|f| f.scope == scope && f.id == id)
+                {
+                    s.focused_row = None;
+                }
+            }
+        })
+        .child(el().w(26.0).center().child(rank))
+        .child(art_el)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(title)
+                        .font(ty::TRACK_TITLE)
+                        .color(if is_current { t.accent } else { t.text })
+                        .single_line()
+                        .truncate(),
+                )
+                .child(
+                    text(artist)
+                        .font(ty::ROW_SECONDARY)
+                        .color(t.text_secondary)
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+        .child(streams_el)
 }
 
 fn open_track_menu(
@@ -202,6 +457,7 @@ fn track_row(
     playing_id: Option<&str>,
     t: &Theme,
     show_album: bool,
+    show_streams: bool,
     show_number: bool,
     scope: &str,
 ) -> El {
@@ -234,6 +490,13 @@ fn track_row(
     let album_title = tr.album_title.clone();
     let album_id = tr.album_id.clone();
     let duration = fmt_duration(tr.duration_ms);
+    let streams_text = if show_streams {
+        tr.streams
+            .map(fmt_streams)
+            .unwrap_or_else(|| "\u{2014}".to_string())
+    } else {
+        String::new()
+    };
     let art_url = tr.art(64);
     let art = art_url.as_deref().and_then(|u| s.art.image(u).cloned());
     let art_ready = art.is_some();
@@ -290,6 +553,7 @@ fn track_row(
                 duration.clone(),
                 art_url,
             ),
+            (show_streams, streams_text.clone()),
         ),
         move || {
             let t = &theme;
@@ -615,9 +879,26 @@ fn track_row(
             } else {
                 t.hover
             };
+            let row_streams_label = if show_streams && !streams_text.is_empty() {
+                format!(" — {streams_text} streams")
+            } else {
+                String::new()
+            };
+            let streams_el: El = if show_streams {
+                row().w(110.0).justify_end().child(
+                    text(streams_text.clone())
+                        .font(ty::ROW_SECONDARY.features(crate::theme::TIME_FEATURES))
+                        .color(t.text_secondary)
+                        .single_line(),
+                )
+            } else {
+                el()
+            };
             row()
                 .role("option")
-                .label(format!("{title} — {row_artist_label}{suffix}"))
+                .label(format!(
+                    "{title} — {row_artist_label}{suffix}{row_streams_label}"
+                ))
                 .checked(is_current)
                 .focusable(true)
                 .cursor(rune::Cursor::Pointer)
@@ -710,6 +991,7 @@ fn track_row(
                         .child(artist_row),
                 )
                 .child(album_el)
+                .child(streams_el)
                 .child(heart)
                 .child(more_btn)
                 .child(

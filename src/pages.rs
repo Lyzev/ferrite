@@ -259,7 +259,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
             );
         } else {
             body = body
-                .child(tracklist::column_header(t, true))
+                .child(tracklist::column_header(t, true, false))
                 .child(widgets::empty_block(
                     "No matches in loaded songs",
                     &format!(
@@ -273,7 +273,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
         }
     } else if !query.is_empty() && filtered_count == 0 {
         body = body
-            .child(tracklist::column_header(t, true))
+            .child(tracklist::column_header(t, true, false))
             .child(widgets::empty_block(
                 "No matches",
                 &format!("Nothing in your liked songs matches \u{201c}{query_display}\u{201d}."),
@@ -292,7 +292,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
     } else {
         let ctx = s.liked_context_uri();
         body = body
-            .child(tracklist::column_header(t, true))
+            .child(tracklist::column_header(t, true, false))
             .child(tracklist::tracklist(
                 s,
                 ListKind::Liked,
@@ -301,6 +301,7 @@ pub fn liked_page(s: &State, t: &Theme) -> El {
                 &ctx,
                 t,
                 true,
+                false,
             ));
     }
     body
@@ -652,6 +653,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                 t,
                 true,
                 false,
+                false,
                 "home-recent",
             ));
         if s.home_recent.len() > 5 {
@@ -747,6 +749,7 @@ pub fn home_page(s: &State, t: &Theme) -> El {
                 crate::playback::CONTEXT_HOME_TOP_TRACKS,
                 t,
                 true,
+                false,
                 true,
                 "home-top",
             ));

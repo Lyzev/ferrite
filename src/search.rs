@@ -330,6 +330,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                     t,
                     true,
                     false,
+                    false,
                     "search-top",
                 ));
         }
@@ -347,6 +348,7 @@ pub fn search_page(s: &State, t: &Theme) -> El {
                 crate::playback::CONTEXT_SEARCH_TRACKS,
                 t,
                 true,
+                false,
                 false,
                 "search-tracks",
             ));
@@ -539,6 +541,7 @@ mod tests {
             duration_ms: 0,
             images: Vec::new(),
             played_at_label: String::new(),
+            streams: None,
         }
     }
 

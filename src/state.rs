@@ -110,6 +110,10 @@ pub enum Detail {
     },
     Artist {
         artist: ArtistSummary,
+        #[serde(default)]
+        top_tracks: Vec<TrackRow>,
+        #[serde(default)]
+        monthly_listeners: Option<u64>,
         albums: Vec<AlbumSummary>,
         total: u32,
     },
@@ -1672,6 +1676,7 @@ mod tests {
         toggle_pin_state,
     };
     use crate::model::{PlaylistSummary, RawUser, SearchResults, TrackCount};
+    use crate::state::Detail;
     use crate::store::{Settings, StartupMode};
 
     fn playlist(id: &str) -> PlaylistSummary {
@@ -1849,6 +1854,29 @@ mod tests {
         for volume in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             let playback = playback_after_sign_out(volume);
             assert!((playback.volume - fallback).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn legacy_artist_detail_cache_defaults_new_web_fields() {
+        let detail: Detail = serde_json::from_value(serde_json::json!({
+            "Artist": {
+                "artist": { "id": "a1", "name": "Artist", "images": [] },
+                "albums": [],
+                "total": 0
+            }
+        }))
+        .unwrap();
+        match detail {
+            Detail::Artist {
+                top_tracks,
+                monthly_listeners,
+                ..
+            } => {
+                assert!(top_tracks.is_empty());
+                assert_eq!(monthly_listeners, None);
+            }
+            _ => panic!("expected artist detail"),
         }
     }
 }

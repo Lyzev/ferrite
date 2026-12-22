@@ -118,19 +118,78 @@ impl State {
     fn install_detail(&mut self, kind: u8, id: &str, detail: Detail, next_offset: u32) {
         let header_url = detail_art_url(&detail);
         let uris = detail_track_uris(&detail);
+        let top_art_urls: Vec<String> = match &detail {
+            Detail::Artist { top_tracks, .. } => top_tracks
+                .iter()
+                .take(10)
+                .filter_map(|track| track.art(64))
+                .collect(),
+            _ => Vec::new(),
+        };
         self.detail_gen += 1;
         self.detail_next_offset = next_offset;
         self.mark_detail_done(kind, id);
         self.detail = Some(detail);
         self.detail_loading = false;
         self.version += 1;
-        if let (Some(url), Some(handle)) = (header_url, self.handle()) {
-            self.art.request(&url, 168.0, &handle);
+        if let Some(handle) = self.handle() {
+            if let Some(url) = header_url {
+                self.art.request(&url, 168.0, &handle);
+            }
+            for url in top_art_urls {
+                self.art.request(&url, 40.0, &handle);
+            }
         }
         self.request_like_states(uris);
     }
 
-    fn finish_detail_landing(&mut self, kind: u8, id: &str, detail: Detail, next_offset: u32) {
+    fn finish_detail_landing(&mut self, kind: u8, id: &str, mut detail: Detail, next_offset: u32) {
+        // If the public web metadata endpoint is briefly unavailable, keep the
+        // stream counts / top songs already shown from the cached detail
+        // instead of wiping them with the refresh.
+        if let Some(old) = &self.detail {
+            match (&mut detail, old) {
+                (
+                    Detail::Album {
+                        tracks: fresh_tracks,
+                        ..
+                    },
+                    Detail::Album {
+                        tracks: old_tracks, ..
+                    },
+                ) => {
+                    let old_streams: std::collections::HashMap<&str, u64> = old_tracks
+                        .iter()
+                        .filter_map(|t| t.streams.map(|n| (t.id.as_str(), n)))
+                        .collect();
+                    for track in fresh_tracks.iter_mut() {
+                        if track.streams.is_none() {
+                            track.streams = old_streams.get(track.id.as_str()).copied();
+                        }
+                    }
+                }
+                (
+                    Detail::Artist {
+                        top_tracks,
+                        monthly_listeners,
+                        ..
+                    },
+                    Detail::Artist {
+                        top_tracks: old_top,
+                        monthly_listeners: old_listeners,
+                        ..
+                    },
+                ) => {
+                    if top_tracks.is_empty() {
+                        *top_tracks = old_top.clone();
+                    }
+                    if monthly_listeners.is_none() {
+                        *monthly_listeners = *old_listeners;
+                    }
+                }
+                _ => {}
+            }
+        }
         self.detail_pending = None;
         save_detail_cache(prefetch_tag(kind), id, &detail, next_offset);
         self.install_detail(kind, id, detail, next_offset);
@@ -540,11 +599,14 @@ impl State {
                     1 => api.album(&id, 0).ok().map(|page| {
                         let next = page.raw_count;
                         let total = page.album.total_tracks;
+                        let mut tracks = page.tracks;
+                        let counts = crate::spotify_web::album_streams(&id, 0);
+                        crate::spotify_web::apply_album_streams(&mut tracks, &counts);
                         (
                             Detail::Album {
                                 album: page.album,
                                 total,
-                                tracks: page.tracks,
+                                tracks,
                             },
                             next,
                         )
@@ -554,9 +616,12 @@ impl State {
                         .and_then(|artist| {
                             api.artist_albums(&id, 0).map(|page| {
                                 let next = page.raw_count;
+                                let web = crate::spotify_web::artist_overview(&id);
                                 (
                                     Detail::Artist {
                                         artist,
+                                        top_tracks: web.top_tracks,
+                                        monthly_listeners: web.monthly_listeners,
                                         albums: page.items,
                                         total: page.total,
                                     },
@@ -627,20 +692,25 @@ impl State {
         self.detail_seq += 1;
         let seq = self.detail_seq;
         let _ = rune::task::spawn("ferrite-album", move || {
-            let result = api.album(&id, 0);
+            let result = api.album(&id, 0).map(|page| {
+                let next = page.raw_count;
+                let total = page.album.total_tracks;
+                let mut tracks = page.tracks;
+                let counts = crate::spotify_web::album_streams(&id, 0);
+                crate::spotify_web::apply_album_streams(&mut tracks, &counts);
+                (page.album, total, tracks, next)
+            });
             handle.update_if(move |s, _| {
                 if s.detail_seq != seq {
                     return false;
                 }
                 s.detail_loading = false;
                 match result {
-                    Ok(page) => {
-                        let next = page.raw_count;
-                        let total = page.album.total_tracks;
+                    Ok((album, total, tracks, next)) => {
                         let detail = Detail::Album {
-                            album: page.album,
+                            album,
                             total,
-                            tracks: page.tracks,
+                            tracks,
                         };
                         s.finish_detail_landing(1, &id, detail, next);
                     }
@@ -662,7 +732,8 @@ impl State {
             let result = api.artist(&id).and_then(|artist| {
                 api.artist_albums(&id, 0).map(|page| {
                     let raw = page.raw_count;
-                    (artist, page.items, page.total, raw)
+                    let web = crate::spotify_web::artist_overview(&id);
+                    (artist, page.items, page.total, raw, web)
                 })
             });
             handle.update_if(move |s, _| {
@@ -671,9 +742,11 @@ impl State {
                 }
                 s.detail_loading = false;
                 match result {
-                    Ok((artist, albums, total, raw)) => {
+                    Ok((artist, albums, total, raw, web)) => {
                         let detail = Detail::Artist {
                             artist,
+                            top_tracks: web.top_tracks,
+                            monthly_listeners: web.monthly_listeners,
                             albums,
                             total,
                         };
@@ -711,9 +784,12 @@ impl State {
                 0 => api
                     .playlist(&id, offset)
                     .map(|p| (p.tracks, Vec::new(), p.total, p.raw_count)),
-                1 => api
-                    .album(&id, offset)
-                    .map(|p| (p.tracks, Vec::new(), p.album.total_tracks, p.raw_count)),
+                1 => api.album(&id, offset).map(|p| {
+                    let mut tracks = p.tracks;
+                    let counts = crate::spotify_web::album_streams(&id, offset);
+                    crate::spotify_web::apply_album_streams(&mut tracks, &counts);
+                    (tracks, Vec::new(), p.album.total_tracks, p.raw_count)
+                }),
                 _ => api.artist_albums(&id, offset).map(|p| {
                     let raw = p.raw_count;
                     (Vec::new(), p.items, p.total, raw)

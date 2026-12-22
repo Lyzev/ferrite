@@ -1684,6 +1684,7 @@ mod tests {
             duration_ms: 0,
             images: Vec::new(),
             played_at_label: String::new(),
+            streams: None,
         }
     }
 

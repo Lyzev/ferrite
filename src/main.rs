@@ -36,6 +36,7 @@ mod popovers;
 mod queue_ops;
 mod search;
 mod settings;
+mod spotify_web;
 mod state;
 mod store;
 mod theme;

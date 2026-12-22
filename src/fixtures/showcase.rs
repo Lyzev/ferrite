@@ -65,6 +65,7 @@ fn track(
         duration_ms,
         images: track_art(hash),
         played_at_label: String::new(),
+        streams: None,
     }
 }
 

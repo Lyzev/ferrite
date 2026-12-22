@@ -40,6 +40,7 @@ fn fixture_track(id: &str, title: &str, artist: &str, album: &str, duration_ms: 
         duration_ms,
         images: fixture_images(art),
         played_at_label: String::new(),
+        streams: None,
     }
 }
 
@@ -272,6 +273,19 @@ pub fn scenes() -> &'static [Scene] {
                     name: "First Artist".to_string(),
                     images: fixture_images("artist1"),
                 },
+                top_tracks: [
+                    ("top-1", "First Hit", "First Artist", Some(1_284_920_301)),
+                    ("top-2", "Second Single", "First Artist", Some(429_050_304)),
+                    ("top-3", "Deep Cut", "First Artist", Some(0)),
+                ]
+                .iter()
+                .map(|(id, title, artist, count)| {
+                    let mut row = fixture_track(id, title, artist, "Night Drive", 201_000);
+                    row.streams = *count;
+                    row
+                })
+                .collect(),
+                monthly_listeners: Some(12_345_678),
                 albums: vec![AlbumSummary {
                     id: "alb-1".to_string(),
                     name: "Fixture Album".to_string(),

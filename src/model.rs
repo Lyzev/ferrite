@@ -90,6 +90,33 @@ pub struct TrackRow {
     /// Relative play time ("2h ago") on Recently-played rows; empty elsewhere.
     #[serde(default)]
     pub played_at_label: String,
+    /// Spotify public lifetime stream count when fetched (0 means under 1,000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams: Option<u64>,
+}
+
+/// Format an integer with comma thousands separators.
+pub fn fmt_count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    let first_group = digits.len() % 3;
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (i == first_group || (i > first_group && (i - first_group).is_multiple_of(3))) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Spotify reports 0 for tracks below 1,000 streams; keep that honest instead
+/// of presenting a low-play track as having zero plays ever.
+pub fn fmt_streams(n: u64) -> String {
+    if n == 0 {
+        "<1,000".to_string()
+    } else {
+        fmt_count(n)
+    }
 }
 
 impl TrackRow {
@@ -113,6 +140,7 @@ impl TrackRow {
             duration_ms,
             images: Vec::new(),
             played_at_label: String::new(),
+            streams: None,
         }
     }
 }
@@ -236,6 +264,7 @@ pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<Tra
         duration_ms: raw.duration_ms,
         images: album.map(|a| a.images.clone()).unwrap_or_default(),
         played_at_label: String::new(),
+        streams: None,
     })
 }
 
@@ -496,6 +525,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stream_counts_format_with_separators_and_honest_lower_bound() {
+        assert_eq!(fmt_count(0), "0");
+        assert_eq!(fmt_count(999), "999");
+        assert_eq!(fmt_count(1_000), "1,000");
+        assert_eq!(fmt_count(12_345), "12,345");
+        assert_eq!(fmt_count(1_845_628_809), "1,845,628,809");
+        assert_eq!(fmt_streams(0), "<1,000");
+        assert_eq!(fmt_streams(1_845_628_809), "1,845,628,809");
+    }
+
+    #[test]
+    fn legacy_track_rows_without_streams_still_deserialize() {
+        let row: TrackRow = serde_json::from_str(
+            r#"{"id":"t1","uri":"spotify:track:t1","title":"Old","artist":"A","album_title":"B","album_id":"al","artist_id":"ar","duration_ms":1000,"images":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(row.streams, None);
+        let encoded = serde_json::to_value(&row).unwrap();
+        assert!(encoded.get("streams").is_none());
+    }
+
+    #[test]
     fn fmt_duration_cases() {
         assert_eq!(fmt_duration(0), "0:00");
         assert_eq!(fmt_duration(59_000), "0:59");
@@ -553,6 +604,7 @@ mod tests {
             duration_ms: 1,
             images: Vec::new(),
             played_at_label: String::new(),
+            streams: None,
         }
     }
 

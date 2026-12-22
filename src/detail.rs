@@ -1,10 +1,11 @@
-use crate::model::pick_image;
+use crate::model::{AlbumSummary, TrackRow, fmt_count, fmt_streams, pick_image};
 use crate::pages::{summary_row, virtual_list};
 use crate::state::{Detail, ListKind, State};
 use crate::theme::{Theme, ty};
 use crate::tracklist;
 use crate::widgets;
 use rune::{El, col, el, icon, row, text};
+use rune_kit::ScrollBar as _;
 
 /// Request/bundle covers at least this wide so the 168pt header is sharp at 2x.
 pub(crate) const DETAIL_ART_MIN_WIDTH: u32 = 400;
@@ -280,6 +281,7 @@ fn append_detail_tracks(
     placeholder: &'static str,
     noun: &'static str,
     show_album: bool,
+    show_streams: bool,
     empty_title: &'static str,
     empty_body: &'static str,
 ) -> El {
@@ -303,7 +305,7 @@ fn append_detail_tracks(
             view.more_retryable,
         ))
         .child(el().h(8.0))
-        .child(tracklist::column_header(t, show_album))
+        .child(tracklist::column_header(t, show_album, show_streams))
         .child(el().h(1.0).fill(t.border).mx(12.0))
         .child(el().h(6.0));
     if !view.query.is_empty() && view.shown == 0 {
@@ -318,6 +320,7 @@ fn append_detail_tracks(
             ctx,
             t,
             show_album,
+            show_streams,
         ))
     }
 }
@@ -485,6 +488,65 @@ fn playlist_pin_button(s: &State, t: &Theme, id: &str) -> El {
         .on_press(move |s: &mut State| s.toggle_playlist_pin(&pin_id))
 }
 
+/// Sum of the loaded track stream counts, only once the whole album is loaded
+/// and every track carries a public count. A track below 1,000 streams reports
+/// 0, so the displayed total stays a lower bound ("+").
+fn album_stream_summary(tracks: &[TrackRow], total: u32) -> Option<String> {
+    if tracks.is_empty() || tracks.len() as u32 != total {
+        return None;
+    }
+    let mut sum = 0u64;
+    let mut lower_bound = false;
+    for track in tracks {
+        let count = track.streams?;
+        sum = sum.saturating_add(count);
+        lower_bound |= count == 0;
+    }
+    if lower_bound {
+        if sum == 0 {
+            Some("<1,000 streams".to_string())
+        } else {
+            Some(format!("{}+ streams", fmt_count(sum)))
+        }
+    } else {
+        Some(format!("{} streams", fmt_streams(sum)))
+    }
+}
+
+fn artist_releases_list(s: &State, albums: &[AlbumSummary], t: &Theme) -> El {
+    let keys: Vec<String> = albums.iter().map(|a| a.id.clone()).collect();
+    let theme = *t;
+    virtual_list(
+        s,
+        ListKind::ArtistAlbums,
+        keys,
+        t,
+        "artist-albums-scroll",
+        move |s: &State, i| {
+            let a = match &s.detail {
+                Some(Detail::Artist { albums, .. }) => &albums[i],
+                _ => unreachable!(),
+            };
+            let id = a.id.clone();
+            let group = album_group_label(&a.album_group);
+            summary_row(
+                s,
+                &id,
+                pick_image(&a.images, 96),
+                &a.name,
+                &format!(
+                    "{group} • {} • {}",
+                    a.year(),
+                    plural(a.total_tracks, "track", "tracks")
+                ),
+                4.0,
+                &theme,
+            )
+            .on_press(move |s: &mut State| s.open_album(id.clone()))
+        },
+    )
+}
+
 pub fn detail_page(s: &State, t: &Theme) -> El {
     let Some(detail) = &s.detail else {
         if s.detail_loading {
@@ -564,6 +626,7 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 "Search in playlist",
                 "playlist",
                 true,
+                false,
                 "No tracks yet",
                 "This playlist is empty.",
             )
@@ -579,11 +642,17 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 album.uri.clone()
             };
             let view = detail_filter_view(s, tracks, *total);
-            let meta = meta_line(&[
+            let show_streams = tracks.iter().any(|track| track.streams.is_some());
+            let streams_summary = album_stream_summary(tracks, *total);
+            let mut meta_parts = vec![
                 album.artist(),
                 album.year().to_string(),
                 plural(*total, "track", "tracks"),
-            ]);
+            ];
+            if let Some(streams) = streams_summary {
+                meta_parts.push(streams);
+            }
+            let meta = meta_line(&meta_parts);
             let body = col().w_full().h_full().padding(24.0).child(detail_header(
                 s,
                 t,
@@ -608,30 +677,116 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                 "Search in album",
                 "album",
                 false,
+                show_streams,
                 "No tracks yet",
                 "This album has no tracks listed.",
             )
         }
         Detail::Artist {
             artist,
+            top_tracks,
+            monthly_listeners,
             albums,
             total,
         } => {
             let ctx = format!("spotify:artist:{}", artist.id);
+            let mut meta_parts = Vec::new();
+            if let Some(listeners) = *monthly_listeners {
+                meta_parts.push(format!("{} monthly listeners", fmt_count(listeners)));
+            }
+            meta_parts.push(plural(*total, "release", "releases"));
+            let meta = meta_line(&meta_parts);
             let mut body = col().w_full().h_full().padding(24.0).child(detail_header(
                 s,
                 t,
                 "ARTIST",
                 &artist.name,
                 pick_image(&artist.images, DETAIL_ART_MIN_WIDTH),
-                &plural(*total, "release", "releases"),
-                Some(ctx),
+                &meta,
+                Some(ctx.clone()),
                 84.0,
                 None,
-                albums.is_empty(),
+                albums.is_empty() && top_tracks.is_empty(),
                 None,
             ));
-            if albums.is_empty() {
+            if !top_tracks.is_empty() {
+                let show_streams = top_tracks.iter().any(|track| track.streams.is_some());
+                let top_title = row()
+                    .w_full()
+                    .center_y()
+                    .child(widgets::section_title("Top songs", t))
+                    .child(el().grow(1.0));
+                let top_title = if show_streams {
+                    top_title.child(
+                        text("Streams")
+                            .font(ty::LABEL_CAPS)
+                            .color(t.text_faint)
+                            .single_line(),
+                    )
+                } else {
+                    top_title
+                };
+                let top_scroll = col()
+                    .key("artist-top-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(rune::ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(tracklist::top_song_rows(
+                        s,
+                        top_tracks,
+                        &ctx,
+                        t,
+                        "artist-top",
+                    ))
+                    .scroll_bar_styled(crate::theme::scroll_style(t));
+                let top_col = col()
+                    .key("artist-top-col")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(top_title)
+                    .child(el().h(8.0))
+                    .child(top_scroll);
+                let releases_col = if albums.is_empty() {
+                    col()
+                        .key("artist-releases-col")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(widgets::section_title("Releases", t))
+                        .child(el().h(8.0))
+                        .child(loaded_empty(
+                            s,
+                            t,
+                            *total,
+                            albums.len(),
+                            "No releases yet",
+                            "Nothing to show for this artist.",
+                        ))
+                } else {
+                    col()
+                        .key("artist-releases-col")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(widgets::section_title("Releases", t))
+                        .child(el().h(8.0))
+                        .child(artist_releases_list(s, albums, t))
+                };
+                body = body.child(el().h(20.0)).child(
+                    row()
+                        .key("artist-columns")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .gap(24.0)
+                        .child(top_col)
+                        .child(releases_col),
+                );
+            } else if albums.is_empty() {
                 body = body.child(el().h(16.0)).child(loaded_empty(
                     s,
                     t,
@@ -641,41 +796,11 @@ pub fn detail_page(s: &State, t: &Theme) -> El {
                     "Nothing to show for this artist.",
                 ));
             } else {
-                let keys: Vec<String> = albums.iter().map(|a| a.id.clone()).collect();
-                let theme = *t;
                 body = body
                     .child(el().h(20.0))
                     .child(widgets::section_title("Releases", t))
                     .child(el().h(8.0))
-                    .child(virtual_list(
-                        s,
-                        ListKind::ArtistAlbums,
-                        keys,
-                        t,
-                        "artist-albums-scroll",
-                        move |s: &State, i| {
-                            let a = match &s.detail {
-                                Some(Detail::Artist { albums, .. }) => &albums[i],
-                                _ => unreachable!(),
-                            };
-                            let id = a.id.clone();
-                            let group = album_group_label(&a.album_group);
-                            summary_row(
-                                s,
-                                &id,
-                                pick_image(&a.images, 96),
-                                &a.name,
-                                &format!(
-                                    "{group} • {} • {}",
-                                    a.year(),
-                                    plural(a.total_tracks, "track", "tracks")
-                                ),
-                                4.0,
-                                &theme,
-                            )
-                            .on_press(move |s: &mut State| s.open_album(id.clone()))
-                        },
-                    ));
+                    .child(artist_releases_list(s, albums, t));
             }
             body
         }
@@ -774,9 +899,57 @@ fn detail_header(
 #[cfg(test)]
 mod tests {
     use super::{
-        album_group_label, collapse_description, detail_more_failed_state,
+        album_group_label, album_stream_summary, collapse_description, detail_more_failed_state,
         detail_more_loading_state, detail_more_retryable_state, meta_line, plural,
     };
+    use crate::model::TrackRow;
+
+    fn album_track(id: &str, streams: Option<u64>) -> TrackRow {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "uri": format!("spotify:track:{id}"),
+            "title": id,
+            "artist": "Artist",
+            "album_title": "Album",
+            "album_id": "al",
+            "artist_id": "ar",
+            "duration_ms": 1000,
+            "images": [],
+            "streams": streams,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn album_stream_summary_sums_only_complete_loaded_albums() {
+        assert_eq!(album_stream_summary(&[], 0), None);
+        assert_eq!(
+            album_stream_summary(&[album_track("a", Some(1_200))], 2),
+            None
+        );
+        assert_eq!(
+            album_stream_summary(&[album_track("a", Some(1_200)), album_track("b", None)], 2),
+            None
+        );
+        assert_eq!(
+            album_stream_summary(
+                &[album_track("a", Some(1_200)), album_track("b", Some(3_400))],
+                2
+            ),
+            Some("4,600 streams".to_string())
+        );
+        assert_eq!(
+            album_stream_summary(&[album_track("a", Some(0))], 1),
+            Some("<1,000 streams".to_string())
+        );
+        assert_eq!(
+            album_stream_summary(
+                &[album_track("a", Some(0)), album_track("b", Some(1_000))],
+                2
+            ),
+            Some("1,000+ streams".to_string())
+        );
+    }
 
     #[test]
     fn plural_uses_singular_only_for_one() {
