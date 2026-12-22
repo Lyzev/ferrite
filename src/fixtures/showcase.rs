@@ -62,6 +62,10 @@ fn track(
         album_title: album.to_string(),
         album_id: album_id.to_string(),
         artist_id: artist_id.to_string(),
+        artists: vec![crate::model::RawArtist {
+            id: artist_id.to_string(),
+            name: artist.to_string(),
+        }],
         duration_ms,
         images: track_art(hash),
         played_at_label: String::new(),

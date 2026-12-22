@@ -7,7 +7,7 @@
 //! undocumented and can change, so every failure degrades to "no count / no
 //! top songs" without breaking the rest of the artist or album page.
 
-use crate::model::{Img, TrackRow};
+use crate::model::{Img, RawArtist, TrackRow};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -221,25 +221,26 @@ fn web_track_to_row(track: WebTrack) -> Option<TrackRow> {
     } else {
         track.uri
     };
-    let artist = track
+    let artists: Vec<RawArtist> = track
         .artists
         .items
         .iter()
-        .map(|a| a.profile.name.as_str())
-        .filter(|name| !name.is_empty())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let artist_id = track
-        .artists
-        .items
-        .first()
-        .map(|a| {
-            a.uri
+        .filter(|a| !a.profile.name.is_empty())
+        .map(|a| RawArtist {
+            id: a
+                .uri
                 .strip_prefix("spotify:artist:")
                 .unwrap_or(&a.uri)
-                .to_string()
+                .to_string(),
+            name: a.profile.name.clone(),
         })
-        .unwrap_or_default();
+        .collect();
+    let artist = artists
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let artist_id = artists.first().map(|a| a.id.clone()).unwrap_or_default();
     let (album_id, images) = track
         .album_of_track
         .map(|album| {
@@ -272,6 +273,7 @@ fn web_track_to_row(track: WebTrack) -> Option<TrackRow> {
         album_title: String::new(),
         album_id,
         artist_id,
+        artists,
         duration_ms: track.duration.total_ms,
         images,
         played_at_label: String::new(),
@@ -364,6 +366,7 @@ fn parse_embed_artist_tracks(html: &str) -> Vec<TrackRow> {
                 album_title: String::new(),
                 album_id: String::new(),
                 artist_id: String::new(),
+                artists: Vec::new(),
                 duration_ms: item.get("duration").and_then(Value::as_u64).unwrap_or(0),
                 images: Vec::new(),
                 played_at_label: String::new(),
@@ -645,6 +648,9 @@ mod tests {
         assert_eq!(first.title, "First");
         assert_eq!(first.artist, "Artist");
         assert_eq!(first.artist_id, "a1");
+        assert_eq!(first.artists.len(), 1);
+        assert_eq!(first.artists[0].id, "a1");
+        assert_eq!(first.artists[0].name, "Artist");
         assert_eq!(first.album_id, "al1");
         assert_eq!(first.duration_ms, 226_073);
         assert_eq!(first.streams, Some(1_845_628_809));

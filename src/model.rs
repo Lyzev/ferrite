@@ -85,6 +85,10 @@ pub struct TrackRow {
     pub album_title: String,
     pub album_id: String,
     pub artist_id: String,
+    /// Structured artists for per-artist links; older caches fall back to
+    /// `artist` + `artist_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artists: Vec<RawArtist>,
     pub duration_ms: u64,
     pub images: Vec<Img>,
     /// Relative play time ("2h ago") on Recently-played rows; empty elsewhere.
@@ -124,6 +128,45 @@ impl TrackRow {
         pick_image(&self.images, min_width)
     }
 
+    /// Display text for the artist line plus clickable byte ranges (artist id,
+    /// range) so multi-artist tracks link and underline each artist separately.
+    pub fn artist_links_layout(&self) -> (String, Vec<(String, std::ops::Range<usize>)>) {
+        let parts: Vec<(&str, &str)> = if self.artists.is_empty() {
+            if self.artist.is_empty() {
+                Vec::new()
+            } else {
+                vec![(self.artist.as_str(), self.artist_id.as_str())]
+            }
+        } else {
+            self.artists
+                .iter()
+                .filter(|a| !a.name.is_empty())
+                .map(|a| (a.name.as_str(), a.id.as_str()))
+                .collect()
+        };
+        let mut text = String::new();
+        let mut links = Vec::new();
+        for (name, id) in parts {
+            if !text.is_empty() {
+                text.push_str(", ");
+            }
+            let start = text.len();
+            text.push_str(name);
+            let end = text.len();
+            if !id.is_empty() {
+                links.push((id.to_string(), start..end));
+            }
+        }
+        if text.is_empty() && !self.artist.is_empty() {
+            let mut links = Vec::new();
+            if !self.artist_id.is_empty() {
+                links.push((self.artist_id.clone(), 0..self.artist.len()));
+            }
+            return (self.artist.clone(), links);
+        }
+        (text, links)
+    }
+
     pub fn unavailable(id: String, uri: String, duration_ms: u64) -> Self {
         Self::placeholder(id, uri, duration_ms, "Unavailable track")
     }
@@ -137,6 +180,7 @@ impl TrackRow {
             album_title: String::new(),
             album_id: String::new(),
             artist_id: String::new(),
+            artists: Vec::new(),
             duration_ms,
             images: Vec::new(),
             played_at_label: String::new(),
@@ -238,11 +282,15 @@ pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<Tra
         return None; // local/unavailable item with no id — nothing to play or key by
     }
     let album = raw.album.as_ref().or(album_fallback);
-    let artist = raw
+    let artists: Vec<RawArtist> = raw
         .artists
         .iter()
+        .filter(|a| !a.name.is_empty())
+        .cloned()
+        .collect();
+    let artist = artists
+        .iter()
         .map(|a| a.name.as_str())
-        .filter(|n| !n.is_empty())
         .collect::<Vec<_>>()
         .join(", ");
     Some(TrackRow {
@@ -261,6 +309,7 @@ pub fn row_from(raw: &RawTrack, album_fallback: Option<&RawAlbum>) -> Option<Tra
             .first()
             .map(|a| a.id.clone())
             .unwrap_or_default(),
+        artists,
         duration_ms: raw.duration_ms,
         images: album.map(|a| a.images.clone()).unwrap_or_default(),
         played_at_label: String::new(),
@@ -542,8 +591,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(row.streams, None);
+        assert!(row.artists.is_empty());
+        let (text, links) = row.artist_links_layout();
+        assert_eq!(text, "A");
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].0, "ar");
+        assert_eq!(links[0].1, 0..1);
         let encoded = serde_json::to_value(&row).unwrap();
         assert!(encoded.get("streams").is_none());
+        assert!(encoded.get("artists").is_none());
     }
 
     #[test]
@@ -601,6 +657,7 @@ mod tests {
             album_title: album.to_string(),
             album_id: String::new(),
             artist_id: String::new(),
+            artists: Vec::new(),
             duration_ms: 1,
             images: Vec::new(),
             played_at_label: String::new(),
@@ -978,6 +1035,17 @@ mod tests {
         assert_eq!(row.title, "Song");
         assert_eq!(row.artist, "A, B");
         assert_eq!(row.artist_id, "a1");
+        assert_eq!(row.artists.len(), 2);
+        assert_eq!(row.artists[0].id, "a1");
+        assert_eq!(row.artists[1].id, "a3");
+        assert_eq!(row.artists[1].name, "B");
+        let (text, links) = row.artist_links_layout();
+        assert_eq!(text, "A, B");
+        assert_eq!(links.len(), 2);
+        assert_eq!(&text[links[0].1.clone()], "A");
+        assert_eq!(&text[links[1].1.clone()], "B");
+        assert_eq!(links[0].0, "a1");
+        assert_eq!(links[1].0, "a3");
         assert_eq!(row.album_title, "");
         assert_eq!(row.album_id, "");
         assert!(row.images.is_empty());

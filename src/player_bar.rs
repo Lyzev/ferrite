@@ -35,7 +35,6 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
             } else {
                 tr.title.clone()
             };
-            let artist = tr.artist.clone();
             let device_suffix = match remote_dev {
                 Some(dev) => {
                     let name: String = dev.name.chars().take(28).collect();
@@ -120,12 +119,7 @@ pub fn bar(s: &State, t: &Theme, layer: &mut Vec<El>) -> El {
                                 .min_w(0.0)
                                 .center_y()
                                 .child(
-                                    text(artist)
-                                        .font(ty::ROW_SECONDARY)
-                                        .color(t.text_secondary)
-                                        .min_w(0.0)
-                                        .single_line()
-                                        .truncate()
+                                    widgets::artist_links_text(tr, ty::ROW_SECONDARY, t)
                                         .shrink_by(1.0),
                                 )
                                 .child(

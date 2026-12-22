@@ -37,6 +37,7 @@ fn fixture_track(id: &str, title: &str, artist: &str, album: &str, duration_ms: 
         album_title: album.to_string(),
         album_id: format!("album-{id}"),
         artist_id: String::new(),
+        artists: Vec::new(),
         duration_ms,
         images: fixture_images(art),
         played_at_label: String::new(),

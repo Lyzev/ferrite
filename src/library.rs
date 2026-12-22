@@ -836,6 +836,7 @@ mod tests {
             album_title: String::new(),
             album_id: String::new(),
             artist_id: String::new(),
+            artists: Vec::new(),
             duration_ms: 0,
             images: Vec::new(),
             played_at_label: String::new(),

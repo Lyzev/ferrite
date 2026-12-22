@@ -3,9 +3,52 @@
 //! with art, flat text rows, and the empty/loading/error line.
 
 use crate::icons;
+use crate::model::TrackRow;
 use crate::state::State;
 use crate::theme::{Theme, ty};
-use rune::{El, Icon, col, el, icon, row, text};
+use rune::tok::TextStyle;
+use rune::{El, Icon, Link, LinkPaint, col, el, icon, row, text};
+
+/// Render an artist line with one inline link per artist so hover underlines
+/// only the hovered name and clicking opens that specific artist.
+pub(crate) fn artist_links_text(tr: &TrackRow, style: TextStyle, t: &Theme) -> El {
+    let (artist_text, links) = tr.artist_links_layout();
+    artist_links_el(&artist_text, &links, style, t)
+}
+
+pub(crate) fn artist_links_el(
+    artist_text: &str,
+    links: &[(String, std::ops::Range<usize>)],
+    style: TextStyle,
+    t: &Theme,
+) -> El {
+    let mut label = text(artist_text.to_string())
+        .font(style)
+        .color(t.text_secondary)
+        .min_w(0.0)
+        .single_line()
+        .truncate();
+    for (id, range) in links {
+        let name = artist_text
+            .get(range.clone())
+            .unwrap_or_default()
+            .to_string();
+        let help = format!("Open artist {name}");
+        label = label.link(
+            Link::new(range.clone(), id.clone())
+                .label(help.clone())
+                .help(help)
+                .hover(LinkPaint::new().underline(t.text))
+                .focused(LinkPaint::new().underline(t.text)),
+        );
+    }
+    label.on_link(|s: &mut State, id: &str, tx: &mut rune::Tx| {
+        if tx.press_clicks() > 1 || tx.key_repeat() {
+            return;
+        }
+        s.open_artist(id.to_string());
+    })
+}
 
 pub(crate) fn initial(name: &str) -> String {
     name.trim()

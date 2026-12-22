@@ -5,6 +5,7 @@ use crate::icons;
 use crate::model::{TrackRow, fmt_duration, fmt_streams};
 use crate::state::{Detail, ListKind, Page, State, TrackMenu};
 use crate::theme::{Theme, ty};
+use crate::widgets;
 use rune::{El, GrowthSpec, ScrollSpec, col, el, icon, row, text};
 use rune_kit::ScrollBar as _;
 
@@ -391,13 +392,7 @@ pub fn top_song_row(
                         .single_line()
                         .truncate(),
                 )
-                .child(
-                    text(artist)
-                        .font(ty::ROW_SECONDARY)
-                        .color(t.text_secondary)
-                        .single_line()
-                        .truncate(),
-                ),
+                .child(widgets::artist_links_text(tr, ty::ROW_SECONDARY, t)),
         )
         .child(streams_el)
 }
@@ -442,9 +437,7 @@ fn track_row(
         .hovered_id
         .as_ref()
         .is_some_and(|(sc, id)| sc == scope && id == &tr.id);
-    let artist_hover_key = format!("{scope}|{}#{index}|artist", tr.id);
     let album_hover_key = format!("{scope}|{}#{index}|album", tr.id);
-    let artist_hovered = s.hovered_link.as_deref() == Some(artist_hover_key.as_str());
     let album_hovered = s.hovered_link.as_deref() == Some(album_hover_key.as_str());
     let is_focused = s
         .focused_row
@@ -455,9 +448,8 @@ fn track_row(
     let id = tr.id.clone();
     let uri = tr.uri.clone();
     let title = tr.title.clone();
-    let artist = tr.artist.clone();
+    let (artist_text, artist_links) = tr.artist_links_layout();
     let played_label = tr.played_at_label.clone();
-    let artist_id = tr.artist_id.clone();
     let album_title = tr.album_title.clone();
     let album_id = tr.album_id.clone();
     let duration = fmt_duration(tr.duration_ms);
@@ -514,12 +506,11 @@ fn track_row(
             (
                 t.dark,
                 title.clone(),
-                artist.clone(),
+                artist_text.clone(),
                 played_label.clone(),
-                artist_id.clone(),
+                artist_links.clone(),
                 album_title.clone(),
                 album_id.clone(),
-                artist_hovered,
                 album_hovered,
                 duration.clone(),
                 art_url,
@@ -716,51 +707,16 @@ fn track_row(
             } else {
                 el().size(32.0, 32.0)
             };
-            let artist_link: El = if artist_id.is_empty() {
-                text(artist.clone())
-                    .font(ty::ROW_SECONDARY)
-                    .color(t.text_secondary)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .single_line()
-                    .truncate()
-            } else {
-                let aid = artist_id.clone();
-                let mut label_el = text(artist.clone())
-                    .font(ty::ROW_SECONDARY)
-                    .color(t.text_secondary)
-                    .single_line()
-                    .truncate();
-                if artist_hovered {
-                    label_el =
-                        label_el.text_decoration(rune::TextDecoration::underline(0..artist.len()));
-                }
-                let hover_key = artist_hover_key.clone();
-                el().key("artist-link")
-                    .role("button")
-                    .label(format!("View artist {artist}"))
-                    .focusable(true)
-                    .press_on_return()
-                    .focus_ring(2.0, 2.0, t.accent)
-                    .cursor(rune::Cursor::Pointer)
-                    .w_fit()
+            let artist_link: El =
+                el().w_fit()
                     .max_w_full()
                     .min_w(0.0)
-                    .child(label_el)
-                    .on_hover_change(move |s: &mut State, inside, _tx| {
-                        if inside {
-                            s.hovered_link = Some(hover_key.clone());
-                        } else if s.hovered_link.as_deref() == Some(hover_key.as_str()) {
-                            s.hovered_link = None;
-                        }
-                    })
-                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                        if tx.press_clicks() > 1 || tx.key_repeat() {
-                            return;
-                        }
-                        s.open_artist(aid.clone());
-                    })
-            };
+                    .child(widgets::artist_links_el(
+                        &artist_text,
+                        &artist_links,
+                        ty::ROW_SECONDARY,
+                        t,
+                    ));
             let mut artist_row = row()
                 .w_full()
                 .min_w(0.0)
@@ -830,9 +786,9 @@ fn track_row(
                     })
             };
             let row_artist_label = if played_label.is_empty() {
-                artist.clone()
+                artist_text.clone()
             } else {
-                format!("{artist} \u{00b7} {played_label}")
+                format!("{artist_text} \u{00b7} {played_label}")
             };
             let row_fill = if is_current {
                 t.selected
