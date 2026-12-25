@@ -106,6 +106,26 @@ fn restore_liked_row(liked: &mut Vec<TrackRow>, pos: usize, row: TrackRow) -> bo
     true
 }
 
+/// Insert a newly liked row at the top of Liked Songs (Spotify lists newest first).
+/// Returns false when the URI is already present (no duplicate row or count bump).
+fn insert_liked_row(liked: &mut Vec<TrackRow>, row: TrackRow) -> bool {
+    if liked.iter().any(|t| t.uri == row.uri) {
+        return false;
+    }
+    liked.insert(0, row);
+    true
+}
+
+/// Remove a locally inserted liked row after a failed save.
+fn remove_liked_row(liked: &mut Vec<TrackRow>, uri: &str) -> bool {
+    if let Some(pos) = liked.iter().position(|t| t.uri == uri) {
+        liked.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
 /// Undo the offset shift from an optimistic unlike if nothing else moved it.
 fn restore_offset_on_rollback(offset: u32, offset_before: u32, shifted: bool) -> u32 {
     if shifted && offset_before > 0 && offset == offset_before - 1 {
@@ -156,8 +176,14 @@ impl State {
             return;
         }
         if !self.liked.is_empty() {
-            // Already populated in memory (fixture seeding / completed fetch).
-            self.liked_cache_done = true;
+            // Already populated in memory (fixture seeding, or an optimistic
+            // like that cancelled the cold cache parse). Keep the rows visible
+            // and hydrate the rest from the server in the background.
+            if self.api().is_none() {
+                self.liked_cache_done = true;
+                return;
+            }
+            self.fetch_liked(0);
             return;
         }
         let Some(handle) = self.handle() else {
@@ -225,6 +251,11 @@ impl State {
     /// Queue a Liked cache save on the FIFO writer thread instead of
     /// serializing + writing on the UI thread inside the update closure.
     fn enqueue_liked_save(&self) {
+        // Never overwrite a complete cache with a partial/optimistic-only list:
+        // hydration lands first and saves the reconciled snapshot.
+        if !self.liked_cache_done {
+            return;
+        }
         let msg = LikedSaveMsg {
             total: self.liked_total,
             offset: self.liked_server_offset,
@@ -268,6 +299,7 @@ impl State {
                 s.liked_loading = false;
                 match result {
                     Ok((tracks, total)) => {
+                        s.liked_cache_done = true;
                         s.liked_gen += 1;
                         s.liked_server_offset = offset + 50;
                         if offset == 0 {
@@ -537,6 +569,42 @@ impl State {
         });
     }
 
+    /// Best available metadata for the track being liked, searched across every
+    /// surface that can initiate a like (player bar, detail rows, lists).
+    pub(crate) fn track_row_for_uri(&self, uri: &str) -> Option<TrackRow> {
+        let pick = |rows: &[TrackRow]| rows.iter().find(|t| t.uri == uri).cloned();
+        if let Some(row) = self.playback.track().filter(|t| t.uri == uri) {
+            return Some(row.clone());
+        }
+        if let Some(detail) = &self.detail {
+            let rows = match detail {
+                crate::state::Detail::Playlist { tracks, .. }
+                | crate::state::Detail::Album { tracks, .. } => Some(tracks.as_slice()),
+                crate::state::Detail::Artist { top_tracks, .. } => Some(top_tracks.as_slice()),
+            };
+            if let Some(row) = rows.and_then(pick) {
+                return Some(row);
+            }
+        }
+        for rows in [
+            self.liked.as_slice(),
+            self.home_recent.as_slice(),
+            self.home_top_tracks.as_slice(),
+            self.queue_tracks.as_slice(),
+            self.search_results.tracks.as_slice(),
+        ] {
+            if let Some(row) = pick(rows) {
+                return Some(row);
+            }
+        }
+        if let Some(row) = &self.queue_current
+            && row.uri == uri
+        {
+            return Some(row.clone());
+        }
+        None
+    }
+
     pub fn toggle_like(&mut self, uri: String) {
         // Unknown state renders as "loading" — toggling it would guess wrong.
         let Some(was) = toggle_start_state(
@@ -545,6 +613,15 @@ impl State {
         ) else {
             return;
         };
+        let row_to_like = if !was {
+            self.track_row_for_uri(&uri).map(|mut row| {
+                // Liked Songs is not a recently-played surface.
+                row.played_at_label.clear();
+                row
+            })
+        } else {
+            None
+        };
         *self.like_gen.entry(uri.clone()).or_insert(0) += 1;
         // Every unlike invalidates in-flight Liked fetches, even when the row
         // isn't locally loaded yet (a pre-removal landing would resurrect it).
@@ -552,10 +629,12 @@ impl State {
         self.liked_cache_seq += 1;
         self.liked_cache_loading = false;
         self.liked_loading = false;
-        // Unliking from Liked Songs must also remove the row (and its cache entry),
-        // or it reappears next launch as if still liked.
+        // Unliking from Liked Songs removes the row immediately; liking inserts
+        // it at the top right away so navigating to Liked Songs shows it without
+        // waiting on the network. Both roll back on request failure.
         let mut removed: Option<(usize, TrackRow)> = None;
         let mut shifted = false;
+        let mut inserted = false;
         let offset_before = self.liked_server_offset;
         if was && let Some(pos) = self.liked.iter().position(|t| t.uri == uri) {
             let row = self.liked.remove(pos);
@@ -579,6 +658,19 @@ impl State {
         if was && removed.is_none() {
             // Unloaded liked track: reflect the removal in the optimistic count.
             self.liked_total = self.liked_total.saturating_sub(1);
+        }
+        if !was
+            && let Some(row) = row_to_like
+            && insert_liked_row(&mut self.liked, row)
+        {
+            inserted = true;
+            self.liked_total = self.liked_total.saturating_add(1);
+            self.liked_raw_total = self.liked_raw_total.saturating_add(1);
+            // Prepending shifts every server row down by one: also advance the
+            // consumed offset so the next page starts at the right boundary.
+            self.liked_server_offset = self.liked_server_offset.saturating_add(1);
+            self.liked_gen += 1;
+            self.enqueue_liked_save();
         }
         self.like_state.insert(uri.clone(), !was);
         self.version += 1;
@@ -620,37 +712,40 @@ impl State {
                         was,
                         counted_new_unlisted,
                     );
-                }
-                if let Err(e) = &result {
-                    s.liked_gen += 1;
+                } else if let Err(e) = &result {
                     s.like_state.insert(uri.clone(), was);
-                    if !was && let Some(pos) = s.liked.iter().position(|t| t.uri == uri) {
-                        s.liked.remove(pos);
-                        let (new_offset, _) = offset_after_removal_at(s.liked_server_offset, pos);
-                        s.liked_server_offset = new_offset;
+                    if was {
+                        if let Some((pos, row)) = removed
+                            && restore_liked_row(&mut s.liked, pos, row)
+                        {
+                            s.liked_server_offset = restore_offset_on_rollback(
+                                s.liked_server_offset,
+                                offset_before,
+                                shifted,
+                            );
+                        }
+                    } else if inserted && remove_liked_row(&mut s.liked, &uri) {
+                        // Undo the optimistic prepend and its offset/count bump.
+                        s.liked_raw_total = s.liked_raw_total.saturating_sub(1);
+                        s.liked_server_offset = s.liked_server_offset.saturating_sub(1);
                     }
-                    if let Some((pos, row)) = removed
-                        && restore_liked_row(&mut s.liked, pos, row)
-                    {
-                        s.liked_server_offset = restore_offset_on_rollback(
-                            s.liked_server_offset,
-                            offset_before,
-                            shifted,
-                        );
-                    }
+                    s.liked_gen += 1;
                     s.version += 1;
                     s.status = Some(e.clone());
                 }
                 recompute_liked_total(s);
                 s.enqueue_liked_save();
                 // Resume LAST (after rollback): drain a blocked fetch intent,
-                // else continue load-all at the reconciled offset.
+                // else continue load-all at the reconciled offset, else hydrate
+                // an unloaded cache after an optimistic toggle.
                 if let Some(recorded) = s.liked_pending_offset.take() {
                     let off = resolve_pending_offset(recorded, s.liked_server_offset);
                     s.fetch_liked(off);
                 } else if s.liked_load_all && !s.liked_loading {
                     let off = s.liked_server_offset;
                     s.fetch_liked(off);
+                } else if !s.liked_cache_done && !s.liked_loading {
+                    s.fetch_liked(0);
                 }
             });
         });
@@ -822,8 +917,9 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::{
-        offset_after_removal_at, raw_total_after_toggle_success, recompute_liked_total_value,
-        resolve_pending_offset, restore_liked_row, restore_offset_on_rollback, toggle_start_state,
+        insert_liked_row, offset_after_removal_at, raw_total_after_toggle_success,
+        recompute_liked_total_value, remove_liked_row, resolve_pending_offset, restore_liked_row,
+        restore_offset_on_rollback, toggle_start_state,
     };
     use crate::model::TrackRow;
 
@@ -842,6 +938,35 @@ mod tests {
             played_at_label: String::new(),
             streams: None,
         }
+    }
+
+    #[test]
+    fn optimistic_liked_insert_prepends_without_duplicating_and_removes_on_rollback() {
+        let mut liked = vec![row("spotify:track:a"), row("spotify:track:b")];
+        assert!(insert_liked_row(&mut liked, row("spotify:track:new")));
+        assert_eq!(
+            liked.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(),
+            vec!["spotify:track:new", "spotify:track:a", "spotify:track:b"]
+        );
+        assert!(!insert_liked_row(&mut liked, row("spotify:track:a")));
+        assert_eq!(liked.len(), 3);
+        assert!(remove_liked_row(&mut liked, "spotify:track:new"));
+        assert!(!remove_liked_row(&mut liked, "spotify:track:missing"));
+        assert_eq!(
+            liked.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(),
+            vec!["spotify:track:a", "spotify:track:b"]
+        );
+    }
+
+    #[test]
+    fn liked_total_includes_optimistic_prepend_in_partial_and_full_views() {
+        // Partial view: raw server total and consumed offset both advance with
+        // the prepended row, keeping the display total +1.
+        assert_eq!(recompute_liked_total_value(50, 0, 51, 101, 0), 101);
+        // Fully loaded view: the inserted row is in loaded_len.
+        assert_eq!(recompute_liked_total_value(11, 0, 11, 11, 0), 11);
+        // Rollback returns to the original counts.
+        assert_eq!(recompute_liked_total_value(50, 0, 50, 100, 0), 100);
     }
 
     #[test]

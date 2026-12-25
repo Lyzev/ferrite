@@ -195,6 +195,14 @@ impl State {
         self.install_detail(kind, id, detail, next_offset);
     }
 
+    /// Persist the currently visible detail after an optimistic local edit.
+    pub(crate) fn persist_current_detail_cache(&self) {
+        if let Some(detail) = &self.detail {
+            let (kind, id) = Self::detail_identity(detail);
+            save_detail_cache(prefetch_tag(kind), &id, detail, self.detail_next_offset);
+        }
+    }
+
     fn detail_open_error(&mut self, message: String) {
         if self.detail.is_none() {
             self.detail_error = Some(message);

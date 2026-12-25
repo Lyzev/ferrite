@@ -1,7 +1,7 @@
 //! Queue + playlist membership operations: queue jumps, lazy queue metadata,
 //! add/remove playlist tracks, device refresh.
 
-use crate::model::TrackRow;
+use crate::model::{PlaylistSummary, TrackRow};
 use crate::player::PlayerCmd;
 use crate::state::State;
 use crate::store;
@@ -29,14 +29,43 @@ fn local_queue_jump_uris(labelled: &[TrackRow], all_uris: &[String], index: usiz
     uris
 }
 
-fn refresh_viewing_playlist(s: &mut State, playlist_id: &str) {
-    let viewing = s.page == crate::state::Page::Detail
-        && matches!(
-            &s.detail,
-            Some(crate::state::Detail::Playlist { id, .. }) if id.as_str() == playlist_id
-        );
-    if viewing {
-        s.open_playlist(playlist_id.to_string());
+/// Remove every occurrence of `uri` from a loaded playlist detail, preserving
+/// original indices so a rollback restores the exact order.
+fn remove_playlist_rows(tracks: &mut Vec<TrackRow>, uri: &str) -> Vec<(usize, TrackRow)> {
+    let mut removed = Vec::new();
+    for i in (0..tracks.len()).rev() {
+        if tracks[i].uri == uri {
+            removed.push((i, tracks.remove(i)));
+        }
+    }
+    removed.reverse();
+    removed
+}
+
+fn restore_playlist_rows(tracks: &mut Vec<TrackRow>, removed: Vec<(usize, TrackRow)>) {
+    for (pos, row) in removed {
+        let at = pos.min(tracks.len());
+        tracks.insert(at, row);
+    }
+}
+
+fn adjust_playlist_summary(
+    playlists: &mut [PlaylistSummary],
+    playlist_id: &str,
+    add: bool,
+    count: u32,
+) {
+    let Some(playlist) = playlists.iter_mut().find(|p| p.id == playlist_id) else {
+        return;
+    };
+    for total in [&mut playlist.items.total, &mut playlist.tracks.total] {
+        if *total > 0 {
+            *total = if add {
+                total.saturating_add(count)
+            } else {
+                total.saturating_sub(count)
+            };
+        }
     }
 }
 
@@ -181,6 +210,32 @@ impl State {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
+        let row = self.track_row_for_uri(&uri);
+        let mut added_to_detail = false;
+        let mut count_changed = false;
+        let mut detail_changed = false;
+        if let Some(crate::state::Detail::Playlist {
+            id, tracks, total, ..
+        }) = &mut self.detail
+            && id == &playlist_id
+        {
+            count_changed = true;
+            detail_changed = true;
+            let fully_loaded = tracks.len() as u32 >= *total;
+            *total = total.saturating_add(1);
+            if fully_loaded && let Some(row) = row {
+                tracks.push(row);
+                added_to_detail = true;
+            }
+        }
+        adjust_playlist_summary(&mut self.playlists, &playlist_id, true, 1);
+        if detail_changed {
+            if added_to_detail {
+                self.detail_gen += 1;
+            }
+            self.version += 1;
+            self.persist_current_detail_cache();
+        }
         let session = self.session;
         let _ = rune::task::spawn("ferrite-add-to-playlist", move || {
             let result = api.add_to_playlist(&playlist_id, std::slice::from_ref(&uri));
@@ -192,9 +247,33 @@ impl State {
                     Ok(()) => {
                         s.status = Some(format!("Added to {playlist_name}"));
                         s.status_set_at = Some(Instant::now());
-                        refresh_viewing_playlist(s, &playlist_id);
                     }
-                    Err(e) => s.status = Some(e),
+                    Err(e) => {
+                        if added_to_detail {
+                            if let Some(crate::state::Detail::Playlist {
+                                id, tracks, total, ..
+                            }) = &mut s.detail
+                                && id == &playlist_id
+                            {
+                                if let Some(pos) = tracks.iter().rposition(|t| t.uri == uri) {
+                                    tracks.remove(pos);
+                                }
+                                *total = total.saturating_sub(1);
+                                s.detail_gen += 1;
+                                s.persist_current_detail_cache();
+                            }
+                        } else if count_changed
+                            && let Some(crate::state::Detail::Playlist { id, total, .. }) =
+                                &mut s.detail
+                            && id == &playlist_id
+                        {
+                            *total = total.saturating_sub(1);
+                            s.persist_current_detail_cache();
+                        }
+                        adjust_playlist_summary(&mut s.playlists, &playlist_id, false, 1);
+                        s.version += 1;
+                        s.status = Some(e);
+                    }
                 }
             });
         });
@@ -204,6 +283,40 @@ impl State {
         let (Some(api), Some(handle)) = (self.api(), self.handle()) else {
             return;
         };
+        let mut removed = Vec::new();
+        let mut offset_shift = 0u32;
+        let mut count_changed = false;
+        let viewing = matches!(
+            &self.detail,
+            Some(crate::state::Detail::Playlist { id, .. }) if id == &playlist_id
+        );
+        if viewing && let Some(crate::state::Detail::Playlist { tracks, .. }) = &mut self.detail {
+            removed = remove_playlist_rows(tracks, &uri);
+        }
+        if !removed.is_empty()
+            && let Some(crate::state::Detail::Playlist { total, .. }) = &mut self.detail
+        {
+            count_changed = true;
+            *total = total.saturating_sub(removed.len() as u32);
+            offset_shift = removed
+                .iter()
+                .filter(|(pos, _)| (*pos as u32) < self.detail_next_offset)
+                .count() as u32;
+            self.detail_next_offset = self.detail_next_offset.saturating_sub(offset_shift);
+            self.detail_gen += 1;
+            self.focused_row = None;
+            self.persist_current_detail_cache();
+            self.version += 1;
+        }
+        if count_changed {
+            adjust_playlist_summary(
+                &mut self.playlists,
+                &playlist_id,
+                false,
+                removed.len() as u32,
+            );
+        }
+        let removed_count = removed.len() as u32;
         let session = self.session;
         let _ = rune::task::spawn("ferrite-remove-from-playlist", move || {
             let result = api.remove_from_playlist(&playlist_id, std::slice::from_ref(&uri));
@@ -212,8 +325,31 @@ impl State {
                     return;
                 }
                 match result {
-                    Ok(()) => refresh_viewing_playlist(s, &playlist_id),
-                    Err(e) => s.status = Some(e),
+                    Ok(()) => {}
+                    Err(e) => {
+                        if count_changed {
+                            if let Some(crate::state::Detail::Playlist {
+                                id, tracks, total, ..
+                            }) = &mut s.detail
+                                && id == &playlist_id
+                            {
+                                *total = total.saturating_add(removed_count);
+                                restore_playlist_rows(tracks, removed);
+                                s.detail_next_offset =
+                                    s.detail_next_offset.saturating_add(offset_shift);
+                                s.detail_gen += 1;
+                                s.persist_current_detail_cache();
+                            }
+                            adjust_playlist_summary(
+                                &mut s.playlists,
+                                &playlist_id,
+                                true,
+                                removed_count,
+                            );
+                            s.version += 1;
+                        }
+                        s.status = Some(e);
+                    }
                 }
             });
         });
@@ -291,8 +427,10 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::local_queue_jump_uris;
-    use crate::model::TrackRow;
+    use super::{
+        adjust_playlist_summary, local_queue_jump_uris, remove_playlist_rows, restore_playlist_rows,
+    };
+    use crate::model::{PlaylistSummary, RawUser, TrackCount, TrackRow};
 
     fn row(uri: &str) -> TrackRow {
         TrackRow {
@@ -309,6 +447,43 @@ mod tests {
             played_at_label: String::new(),
             streams: None,
         }
+    }
+
+    #[test]
+    fn playlist_row_removal_restores_original_order_and_summary_counts() {
+        let mut tracks = vec![
+            row("spotify:track:a"),
+            row("spotify:track:b"),
+            row("spotify:track:a"),
+        ];
+        let removed = remove_playlist_rows(&mut tracks, "spotify:track:a");
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed[0].0, 0);
+        assert_eq!(removed[1].0, 2);
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].uri, "spotify:track:b");
+        restore_playlist_rows(&mut tracks, removed);
+        assert_eq!(
+            tracks.iter().map(|t| t.uri.as_str()).collect::<Vec<_>>(),
+            vec!["spotify:track:a", "spotify:track:b", "spotify:track:a"]
+        );
+
+        let mut playlists = vec![PlaylistSummary {
+            id: "p1".to_string(),
+            name: "Mix".to_string(),
+            owner: RawUser::default(),
+            images: Vec::new(),
+            tracks: TrackCount { total: 3 },
+            items: TrackCount { total: 3 },
+        }];
+        adjust_playlist_summary(&mut playlists, "p1", false, 2);
+        assert_eq!(playlists[0].track_total(), 1);
+        adjust_playlist_summary(&mut playlists, "p1", true, 2);
+        assert_eq!(playlists[0].track_total(), 3);
+        adjust_playlist_summary(&mut playlists, "missing", false, 2);
+        assert_eq!(playlists[0].track_total(), 3);
+        adjust_playlist_summary(&mut playlists, "p1", false, 99);
+        assert_eq!(playlists[0].track_total(), 0);
     }
 
     #[test]
