@@ -2,10 +2,9 @@ use crate::model::{AlbumSummary, ArtistSummary, PlaylistSummary, TrackRow};
 use crate::state::State;
 use crate::store;
 
-const CACHE_TTL_SECS: u64 = 3600;
-
-/// Load a disk-cached list into `slot` if present; returns true when fresh enough
-/// that no network fetch is needed this launch.
+/// Load a disk-cached list into `slot` if present. The caller paints these rows
+/// immediately and then revalidates page 0 in the background (stale-while-revalidate),
+/// so fresh-looking caches never freeze out newer server state.
 fn load_cache<T: serde::de::DeserializeOwned>(
     name: &str,
     slot: &mut Vec<T>,
@@ -14,10 +13,9 @@ fn load_cache<T: serde::de::DeserializeOwned>(
     let Some(cached) = store::load_json_cache::<store::CachedList<T>>(name) else {
         return false;
     };
-    let fresh = store::now_unix().saturating_sub(cached.saved_at) < CACHE_TTL_SECS;
     *total = cached.total;
     *slot = cached.items;
-    fresh
+    true
 }
 
 /// One Liked cache save handed to the FIFO writer thread.
@@ -207,8 +205,6 @@ impl State {
                 s.liked_loading = false;
                 match loaded {
                     Some(cached) => {
-                        let fresh =
-                            store::now_unix().saturating_sub(cached.saved_at) < CACHE_TTL_SECS;
                         s.liked_total = cached.total;
                         s.liked_server_offset =
                             if cached.server_offset == 0 && !cached.items.is_empty() {
@@ -230,13 +226,8 @@ impl State {
                                 s.like_state.insert(t.uri.clone(), true);
                             }
                         }
-                        if fresh && (!s.liked.is_empty() || s.liked_total == 0) {
-                            s.version += 1;
-                            return true;
-                        }
-                        if !s.liked.is_empty() {
-                            s.version += 1;
-                        }
+                        s.version += 1;
+                        // Always revalidate the cached page while it stays visible.
                         s.fetch_liked(0);
                     }
                     None => {
@@ -369,6 +360,7 @@ impl State {
             ) {
                 self.warm_pinned_playlist_art();
                 self.version += 1;
+                self.fetch_playlists(0);
                 return;
             }
             if !self.playlists.is_empty() {
@@ -422,6 +414,7 @@ impl State {
         if self.albums.is_empty() && !self.albums_loading {
             if load_cache::<AlbumSummary>("albums", &mut self.albums, &mut self.albums_total) {
                 self.version += 1;
+                self.fetch_albums(0);
                 return;
             }
             if !self.albums.is_empty() {
@@ -473,6 +466,7 @@ impl State {
         if self.artists.is_empty() && !self.artists_loading {
             if load_cache::<ArtistSummary>("artists", &mut self.artists, &mut self.artists_total) {
                 self.version += 1;
+                self.fetch_artists(0);
                 return;
             }
             if !self.artists.is_empty() {
